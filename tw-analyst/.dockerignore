@@ -1,0 +1,12 @@
+# 不放進映像檔：本機資料、報告、密碼與個人設定（執行時由 docker-compose.yml 掛載）
+.env
+config/*.local.yaml
+data/
+reports/
+.venv/
+tests/
+**/__pycache__/
+**/*.pyc
+*.egg-info/
+src/*.egg-info/
+.pytest_cache/

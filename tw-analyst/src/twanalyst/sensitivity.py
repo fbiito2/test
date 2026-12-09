@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import math
-import sqlite3
 from dataclasses import dataclass
 
 import numpy as np
@@ -14,6 +13,7 @@ import pandas as pd
 from twanalyst.config import Config, Factor, Hypothesis
 from twanalyst.prices import PriceSeries
 from twanalyst.signals import load_series
+from twanalyst.store import Connection
 
 
 @dataclass
@@ -32,7 +32,7 @@ class SensitivityResult:
     latest_week: str | None
 
 
-def factor_weekly(conn: sqlite3.Connection, f: Factor) -> pd.Series:
+def factor_weekly(conn: Connection, f: Factor) -> pd.Series:
     s = load_series(conn, f.source, f.series)
     if s.empty:
         return s
@@ -78,7 +78,7 @@ def verdict(sign: int, beta: float | None, t: float | None, n: int, min_n: int) 
     return "與假設相反" if significant else "相反但不顯著"
 
 
-def run(conn: sqlite3.Connection, cfg: Config, series: dict[str, PriceSeries]) -> list[SensitivityResult]:
+def run(conn: Connection, cfg: Config, series: dict[str, PriceSeries]) -> list[SensitivityResult]:
     lookback = int(cfg.s("lookback_weeks", default=156))
     min_n = int(cfg.s("min_weeks_for_sensitivity", default=52))
     cache: dict[str, pd.Series] = {}

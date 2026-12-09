@@ -1,0 +1,46 @@
+# tw-analyst 在 NAS（Synology Container Manager 的「專案」）或任何 Docker 主機上常駐執行：
+#   db  ：PostgreSQL 16，資料存在 Docker volume「pgdata」
+#   app ：twanalyst schedule，依 config/settings.yaml 的 schedule 定時收集、產生週報、備份
+# 密碼與金鑰放在同一個資料夾的 .env（從 .env.example 複製；.env 不會進 git）。
+# 用法見 README「在 Synology NAS 上常駐執行」。
+version: "3.8"   # 舊版 docker-compose 需要這一行；新版會提示這行可以省略，不影響執行
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: twanalyst
+      POSTGRES_DB: twanalyst
+      POSTGRES_PASSWORD: ${TWANALYST_DB_PASSWORD}
+      # 字串依位元組排序（和 SQLite 相同），兩種資料庫的查詢結果順序一致；只在第一次建立資料庫時生效
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # 想從筆電直接連到這個資料庫（例如 db-copy 搬資料）時，把下面兩行的 # 拿掉；
+    # 用 5433 是為了不和 NAS 上其他使用 5432 的服務衝突。
+    # ports:
+    #   - "5433:5432"
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - db
+    environment:
+      TWANALYST_DATABASE_URL: postgresql://twanalyst@db:5432/twanalyst
+      PGPASSWORD: ${TWANALYST_DB_PASSWORD}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      TWANALYST_MODEL: ${TWANALYST_MODEL}
+      FINMIND_TOKEN: ${FINMIND_TOKEN}
+    volumes:
+      - ./config:/app/config      # 設定檔（含 *.local.yaml）直接改 NAS 上的檔案即可
+      - ./data:/app/data          # 備份 data/backups/
+      - ./reports:/app/reports    # 週報
+    # 容器預設以 root 執行，寫出的週報與備份擁有者是 root。若在筆電上無法刪改這些檔案，
+    # 拿掉下一行的 #，把 uid、gid 換成 NAS 帳號的數字（SSH 登入 NAS 後執行 id 查詢）。
+    # user: "uid:gid"
+    command: ["schedule"]
+
+volumes:
+  pgdata:

@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import math
-import sqlite3
 from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 
 from twanalyst.config import FredSeries
+from twanalyst.store import Connection, read_df
 
 
-def load_series(conn: sqlite3.Connection, source: str, series_id: str) -> pd.Series:
-    df = pd.read_sql_query("SELECT date, value FROM series_obs WHERE source=? AND series_id=? AND value IS NOT NULL "
-                           "ORDER BY date", conn, params=(source, series_id))
+def load_series(conn: Connection, source: str, series_id: str) -> pd.Series:
+    df = read_df(conn, "SELECT date, value FROM series_obs WHERE source=? AND series_id=? AND value IS NOT NULL "
+                       "ORDER BY date", (source, series_id))
     if df.empty:
         return pd.Series(dtype=float)
     return pd.Series(df["value"].astype(float).values, index=pd.to_datetime(df["date"]), name=series_id)
@@ -75,14 +75,14 @@ def monthly_stats(s: pd.Series, transform: str, as_of: date) -> dict | None:
             "stale_days": (as_of - last_ts.date()).days}
 
 
-def fred_stats(conn: sqlite3.Connection, fs: FredSeries, as_of: date, lookback_weeks: int) -> dict | None:
+def fred_stats(conn: Connection, fs: FredSeries, as_of: date, lookback_weeks: int) -> dict | None:
     s = load_series(conn, "fred", fs.id)
     if fs.freq == "monthly":
         return monthly_stats(s, fs.transform, as_of)
     return daily_stats(s, fs.transform, as_of, lookback_weeks, fs.smooth_days)
 
 
-def gpr_stats(conn: sqlite3.Connection, as_of: date, lookback_weeks: int) -> dict:
+def gpr_stats(conn: Connection, as_of: date, lookback_weeks: int) -> dict:
     out: dict = {}
     d = daily_stats(load_series(conn, "gpr", "GPRD"), "diff", as_of, lookback_weeks, smooth_days=7)
     if d:
@@ -97,7 +97,7 @@ def gpr_stats(conn: sqlite3.Connection, as_of: date, lookback_weeks: int) -> dic
     return out
 
 
-def theme_stats(conn: sqlite3.Connection, key: str, recent_days: int = 7, base_days: int = 90) -> dict | None:
+def theme_stats(conn: Connection, key: str, recent_days: int = 7, base_days: int = 90) -> dict | None:
     """新聞熱度 = 符合主題的文章數 ÷ GDELT 當天監測文章總數。比較最近 7 天與之前（最多 90 天）的平均。
     GDELT 偶有整天缺資料的情況，缺的日子不補 0、直接略過。"""
     count = load_series(conn, "gdelt", f"{key}:count")
@@ -129,16 +129,16 @@ def theme_stats(conn: sqlite3.Connection, key: str, recent_days: int = 7, base_d
     return out
 
 
-def headlines(conn: sqlite3.Connection, key: str, as_of: date, limit: int, max_age_days: int = 10) -> list[dict]:
+def headlines(conn: Connection, key: str, as_of: date, limit: int, max_age_days: int = 10) -> list[dict]:
     since = (as_of - timedelta(days=max_age_days)).strftime("%Y%m%d")
     rows = conn.execute("SELECT title, seendate, domain, language, sourcecountry, url FROM articles "
-                        "WHERE theme=? AND seendate>=? ORDER BY seendate DESC LIMIT ?",
+                        "WHERE theme=? AND seendate>=? ORDER BY seendate DESC, url LIMIT ?",
                         (key, since, limit)).fetchall()
     return [dict(r) for r in rows if r["title"]]
 
 
-def polymarket_rows(conn: sqlite3.Connection, as_of: date) -> list[dict]:
-    rows = [dict(r) for r in conn.execute("SELECT * FROM pm_markets WHERE active=1 ORDER BY volume DESC").fetchall()]
+def polymarket_rows(conn: Connection, as_of: date) -> list[dict]:
+    rows = [dict(r) for r in conn.execute("SELECT * FROM pm_markets WHERE active=1 ORDER BY volume DESC, market_id").fetchall()]
     for r in rows:
         s = load_series(conn, "polymarket", r["market_id"])
         prev = value_before(s, pd.Timestamp(as_of - timedelta(days=7)), max_gap_days=3) if not s.empty else None
@@ -167,7 +167,7 @@ def level_change(s: pd.Series, days: int) -> float | None:
     return None if prev in (None, 0) else float(s.iloc[-1] / prev - 1)
 
 
-def market_stats(conn: sqlite3.Connection) -> dict:
+def market_stats(conn: Connection) -> dict:
     out: dict = {}
     for key, (src, sid) in {"taiex": ("twse", "TAIEX"), "taiex_tri": ("finmind", "TRI:TAIEX"),
                             "tpex": ("tpex", "TPEX_INDEX"), "tpex_tri": ("finmind", "TRI:TPEx")}.items():
@@ -195,17 +195,17 @@ def market_stats(conn: sqlite3.Connection) -> dict:
     return out
 
 
-def latest_valuation(conn: sqlite3.Connection, code: str) -> dict | None:
+def latest_valuation(conn: Connection, code: str) -> dict | None:
     r = conn.execute("SELECT * FROM valuation WHERE code=? ORDER BY date DESC LIMIT 1", (code,)).fetchone()
     return dict(r) if r else None
 
 
-def latest_revenue(conn: sqlite3.Connection, code: str) -> dict | None:
+def latest_revenue(conn: Connection, code: str) -> dict | None:
     r = conn.execute("SELECT * FROM revenue WHERE code=? ORDER BY ym DESC LIMIT 1", (code,)).fetchone()
     return dict(r) if r else None
 
 
-def upcoming_events(conn: sqlite3.Connection, code: str, as_of: date, days: int = 45) -> list[dict]:
+def upcoming_events(conn: Connection, code: str, as_of: date, days: int = 45) -> list[dict]:
     rows = conn.execute("SELECT date, kind, source, ref_price, cash_amount, note FROM price_events "
                         "WHERE code=? AND date>? AND date<=? ORDER BY date",
                         (code, as_of.isoformat(), (as_of + timedelta(days=days)).isoformat())).fetchall()
@@ -218,7 +218,7 @@ def upcoming_events(conn: sqlite3.Connection, code: str, as_of: date, days: int 
     return out
 
 
-def industry_revenue(conn: sqlite3.Connection, focus: list[str], min_companies: int = 10, top: int = 3) -> dict:
+def industry_revenue(conn: Connection, focus: list[str], min_companies: int = 10, top: int = 3) -> dict:
     """最新一期月營收的產業加總年增率（以加總營收計算，避免小公司比率失真）。"""
     row = conn.execute("SELECT MAX(ym) AS ym FROM revenue").fetchone()
     if not row or not row["ym"]:
@@ -226,8 +226,8 @@ def industry_revenue(conn: sqlite3.Connection, focus: list[str], min_companies: 
     ym = row["ym"]
 
     def agg(period: str) -> pd.DataFrame:
-        df = pd.read_sql_query("SELECT industry, revenue, last_year_revenue FROM revenue WHERE ym=? "
-                               "AND revenue IS NOT NULL AND last_year_revenue>0", conn, params=(period,))
+        df = read_df(conn, "SELECT industry, revenue, last_year_revenue FROM revenue WHERE ym=? "
+                           "AND revenue IS NOT NULL AND last_year_revenue>0", (period,))
         if df.empty:
             return pd.DataFrame(columns=["n", "revenue", "last_year_revenue", "yoy"])
         g = df.groupby("industry").agg(n=("revenue", "size"), revenue=("revenue", "sum"),
@@ -238,8 +238,8 @@ def industry_revenue(conn: sqlite3.Connection, focus: list[str], min_companies: 
     cur = agg(ym)
     prev_ym = (pd.Period(ym, "M") - 1).strftime("%Y-%m")
     prev = agg(prev_ym)
-    total_df = pd.read_sql_query("SELECT SUM(revenue) AS r, SUM(last_year_revenue) AS l, COUNT(*) AS n FROM revenue "
-                                 "WHERE ym=? AND revenue IS NOT NULL AND last_year_revenue>0", conn, params=(ym,))
+    total_df = read_df(conn, "SELECT SUM(revenue) AS r, SUM(last_year_revenue) AS l, COUNT(*) AS n FROM revenue "
+                             "WHERE ym=? AND revenue IS NOT NULL AND last_year_revenue>0", (ym,))
     total = None
     if not total_df.empty and total_df["l"].iloc[0]:
         total = {"yoy": float(total_df["r"].iloc[0] / total_df["l"].iloc[0] - 1), "n": int(total_df["n"].iloc[0])}
@@ -255,7 +255,7 @@ def industry_revenue(conn: sqlite3.Connection, focus: list[str], min_companies: 
     return {"ym": ym, "total": total, "items": [item(i) for i in chosen]}
 
 
-def ptt_stats(conn: sqlite3.Connection, code: str) -> dict | None:
+def ptt_stats(conn: Connection, code: str) -> dict | None:
     s = load_series(conn, "ptt", f"mention:{code}")
     if s.empty:
         return None

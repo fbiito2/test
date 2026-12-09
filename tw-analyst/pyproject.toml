@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+postgres = ["psycopg[binary]>=3.2"]
 
 [project.scripts]
 twanalyst = "twanalyst.cli:main"

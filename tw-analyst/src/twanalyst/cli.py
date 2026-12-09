@@ -1,25 +1,35 @@
-"""命令列介面：twanalyst collect | factpack | report | score | status"""
+"""命令列介面：twanalyst collect | factpack | report | score | status | db-copy | backup | schedule"""
 
 from __future__ import annotations
 
 import argparse
 import functools
 import json
+import re
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
-from twanalyst import factpack, journal, progress, store
+from twanalyst import factpack, journal, pg, progress, store
 from twanalyst.collect import SOURCES, run_collect
 from twanalyst.config import ConfigError, load_config
-from twanalyst.context import Context, taipei_today
+from twanalyst.context import TAIPEI, Context, taipei_today
 from twanalyst.http import HttpClient
+
+
+def _open_db(target: str):
+    try:
+        return store.connect(target)
+    except Exception as e:  # 連不上 PostgreSQL、沒裝驅動、檔案無法寫入等：給看得懂的訊息
+        raise ConfigError(f"無法開啟資料庫（{store.describe(target)}）：{e}") from e
 
 
 def _setup(args) -> tuple:
     cfg = load_config(args.config_dir, args.data_dir, args.reports_dir)
     for w in cfg.warnings:
         print(f"[設定警示] {w}", file=sys.stderr)
-    conn = store.connect(cfg.db_path)
+    conn = _open_db(cfg.database)
     return cfg, conn
 
 
@@ -85,14 +95,14 @@ def cmd_report(args) -> int:
         n += 1
     path.write_text(md, encoding="utf-8")
 
-    cur = conn.execute(
+    report_id = store.insert_returning_id(
+        conn,
         "INSERT INTO reports(created_at, as_of, model, served_model, fallback_ran, input_tokens, output_tokens, cost_usd, "
         "factpack_json, output_json, markdown_path, dry_run) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (store.utcnow(), fp.as_of, cfg.model or None, synth.served_model if synth else None,
          int(synth.fallback_ran) if synth else None, synth.input_tokens if synth else None,
          synth.output_tokens if synth else None, synth.cost_usd if synth else None, fp.to_json(),
          json.dumps(output, ensure_ascii=False) if output else None, str(path), int(args.dry_run)))
-    report_id = cur.lastrowid
     conn.commit()
 
     if output and validation:
@@ -128,14 +138,14 @@ def cmd_score(args) -> int:
 
 def cmd_status(args) -> int:
     cfg, conn = _setup(args)
-    print(f"資料庫：{cfg.db_path}")
+    print(f"資料庫：{store.describe(cfg.database)}")
     print(f"模型：{cfg.model or '（未設定：請設定 TWANALYST_MODEL 或 settings.local.yaml 的 model）'}")
     print(f"觀察標的：{', '.join(f'{t.code} {t.name}' for t in cfg.targets)}")
     print("\n各來源最近一次收集：")
     for st in factpack.source_status(conn):
         print(f"  {st['source']:<11} {st['last_status']:<8} {st['last_run']}  {st['message'][:120]}")
     print("\n資料涵蓋：")
-    for src, n, lo, hi in conn.execute("SELECT source, COUNT(*), MIN(date), MAX(date) FROM series_obs GROUP BY source"):
+    for src, n, lo, hi in conn.execute("SELECT source, COUNT(*), MIN(date), MAX(date) FROM series_obs GROUP BY source ORDER BY source"):
         print(f"  {src:<11} {n:>8} 筆  {lo} ~ {hi}")
     srcs = [r[0] for r in conn.execute("SELECT DISTINCT source FROM prices ORDER BY source")]
     print(f"\n觀察標的的資料累積（價格來源：{'、'.join(srcs) or '尚無'}）：")
@@ -148,6 +158,114 @@ def cmd_status(args) -> int:
     if due:
         line += f"；最早 {due} 期滿（收集到那天的收盤價之後，下次 report 或 score 會驗證）"
     print(line)
+    return 0
+
+
+def cmd_db_copy(args) -> int:
+    if not args.source and not args.to:
+        raise ConfigError("請指定 --from（匯入到目前的資料庫）或 --to（從目前的資料庫匯出），或兩個都指定")
+    cfg = load_config(args.config_dir, args.data_dir, args.reports_dir)
+    src_target, dst_target = args.source or cfg.database, args.to or cfg.database
+    if store.same_target(src_target, dst_target):
+        raise ConfigError("來源和目的是同一個資料庫")
+    src = _open_db(src_target)
+    try:
+        dst = _open_db(dst_target)
+        try:
+            print(f"從 {store.describe(src_target)}\n到 {store.describe(dst_target)}")
+            try:
+                counts = store.copy_all(src, dst)
+            except ValueError as e:
+                print(f"沒有複製：{e}", file=sys.stderr)
+                return 1
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    for t, n in counts.items():
+        print(f"  {t:<12} {n:>8} 筆")
+    return 0
+
+
+_BACKUP_NAME = re.compile(r"twanalyst-\d{8}-\d{6}\.db")
+
+
+def cmd_backup(args) -> int:
+    cfg = load_config(args.config_dir, args.data_dir, args.reports_dir)
+    out_dir = Path(args.dir) if args.dir else cfg.data_dir / "backups"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / f"twanalyst-{datetime.now(TAIPEI):%Y%m%d-%H%M%S}.db"
+    partial = out_dir / f"{final.name}.partial"
+    src = _open_db(cfg.database)
+    try:
+        dst = _open_db(str(partial))
+        try:
+            counts = store.copy_all(src, dst)
+            dst.execute("PRAGMA journal_mode=DELETE")  # 存成單一檔案，方便複製保存
+        finally:
+            dst.close()
+        partial.replace(final)
+    except BaseException:
+        for p in (partial, Path(f"{partial}-wal"), Path(f"{partial}-shm")):
+            p.unlink(missing_ok=True)
+        raise
+    finally:
+        src.close()
+    print(f"已備份 {store.describe(cfg.database)}（{sum(counts.values())} 筆）→ {final}")
+    if args.keep > 0:
+        old = sorted(p for p in out_dir.iterdir() if _BACKUP_NAME.fullmatch(p.name))[:-args.keep]
+        for p in old:
+            p.unlink()
+        if old:
+            print(f"已刪除較舊的備份 {len(old)} 個（保留最新 {args.keep} 個）")
+    return 0
+
+
+def _wait_for_db(target: str, log, timeout: float = 180, interval: float = 5) -> None:
+    """排程啟動時資料庫可能還沒好（例如和 PostgreSQL 容器同時啟動）：PostgreSQL 最多等 timeout 秒，SQLite 不等。"""
+    deadline = time.monotonic() + (timeout if pg.is_url(target) else 0)
+    while True:
+        try:
+            store.connect(target).close()
+            return
+        except Exception as e:
+            if time.monotonic() >= deadline:
+                raise ConfigError(f"無法開啟資料庫（{store.describe(target)}）：{e}") from e
+            log(f"[排程] 等待資料庫（{store.describe(target)}）：{' '.join(str(e).split())}")
+            time.sleep(interval)
+
+
+def _check_jobs(jobs) -> None:
+    """排程工作的 args 在啟動時就用同一套參數規則檢查，打錯字不必等到排定的時間才發現。"""
+    parser = build_parser()
+    for j in jobs:
+        try:
+            ns = parser.parse_args(list(j.args))
+        except SystemExit as e:  # argparse 已把原因印到 stderr
+            raise ConfigError(f"排程工作 {j.name} 的 args 不是有效的 twanalyst 指令：{' '.join(j.args)}") from e
+        if ns.cmd == "schedule":
+            raise ConfigError(f"排程工作 {j.name} 不能再執行 schedule")
+
+
+def cmd_schedule(args) -> int:
+    import signal
+
+    from twanalyst import schedule
+
+    cfg = load_config(args.config_dir, args.data_dir, args.reports_dir)
+    jobs = schedule.parse_jobs(cfg.s("schedule", default=schedule.DEFAULT_JOBS))
+    _check_jobs(jobs)
+    cli_args = [x for flag, v in (("--config-dir", args.config_dir), ("--data-dir", args.data_dir),
+                                  ("--reports-dir", args.reports_dir)) if v for x in (flag, str(v))]
+    # 容器停止時（docker stop 送 SIGTERM）直接結束；PID 1 沒有處理函式的話訊號會被忽略
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    log = functools.partial(print, flush=True)
+    _wait_for_db(cfg.database, log)  # 先確認資料庫連得上，設定有錯就在啟動時講清楚
+    log(f"[排程] 資料庫：{store.describe(cfg.database)}")
+    for j in jobs:
+        days = "、".join(schedule.DAY_NAMES[d] for d in sorted(j.days))
+        log(f"[排程] {j.name}：{days} {'、'.join(t.strftime('%H:%M') for t in j.times)} → twanalyst {' '.join(j.args)}")
+    schedule.run_forever(jobs, schedule.subprocess_runner(cli_args), log)
     return 0
 
 
@@ -180,6 +298,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     st = sub.add_parser("status", help="顯示資料與判斷狀態")
     st.set_defaults(func=cmd_status)
+
+    dc = sub.add_parser("db-copy", help="把整個資料庫複製到另一個（SQLite ⇄ PostgreSQL；搬家用）")
+    dc.add_argument("--from", dest="source", help="來源：SQLite 檔案路徑或 postgresql://… 網址（預設為目前設定的資料庫）")
+    dc.add_argument("--to", help="目的，格式同上，必須是空的（預設為目前設定的資料庫）")
+    dc.set_defaults(func=cmd_db_copy)
+
+    bk = sub.add_parser("backup", help="把目前的資料庫備份成一個 SQLite 檔（預設放在 data/backups/）")
+    bk.add_argument("--dir", help="備份目錄")
+    bk.add_argument("--keep", type=int, default=8, help="只保留最新的幾個備份（0 表示全部保留；預設 8）")
+    bk.set_defaults(func=cmd_backup)
+
+    sc = sub.add_parser("schedule", help="常駐執行，依 settings 的 schedule 定時收集與產生週報（給 NAS 容器用）")
+    sc.set_defaults(func=cmd_schedule)
     return p
 
 
@@ -190,3 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         print(f"設定錯誤：{e}", file=sys.stderr)
         return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

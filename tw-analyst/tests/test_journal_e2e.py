@@ -184,7 +184,7 @@ def _argv(cfg, *rest):
 
 
 def test_cli_report_paths(cfg, monkeypatch):
-    c = store.connect(cfg.db_path)
+    c = store.connect(cfg.database)
     populate(c, cfg)
     c.close()
 
@@ -205,7 +205,7 @@ def test_cli_report_paths(cfg, monkeypatch):
 
     monkeypatch.setattr(synth_mod, "synthesize", fake_synthesize)
     assert cli.main(_argv(cfg, "report")) == 0
-    c = store.connect(cfg.db_path)
+    c = store.connect(cfg.database)
     rows = c.execute("SELECT dry_run, output_json IS NOT NULL AS has_out FROM reports ORDER BY id").fetchall()
     assert [(r["dry_run"], r["has_out"]) for r in rows] == [(1, 0), (0, 0), (0, 1)]
     preds = c.execute("SELECT code, prob_up, start_date FROM predictions").fetchall()

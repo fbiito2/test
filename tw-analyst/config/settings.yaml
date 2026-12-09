@@ -1,5 +1,12 @@
 # 一般設定。可另建 settings.local.yaml 覆蓋部分欄位（字典逐鍵合併、清單整個取代；.local.yaml 不會進 git）。
 
+# 資料庫
+# 留空：用 SQLite 檔 data/twanalyst.db，不必安裝任何東西。
+# PostgreSQL：填 postgresql://帳號@主機:埠/資料庫名稱，並安裝驅動 pip install -e ".[postgres]"。
+#   環境變數 TWANALYST_DATABASE_URL 優先於這裡。密碼不要寫在這裡（也不要寫進網址）：
+#   用環境變數 PGPASSWORD，或 PostgreSQL 的密碼檔 ~/.pgpass。
+database_url: ""
+
 # AI 彙整（每週報告）
 # model：Claude 模型 ID。請在 settings.local.yaml 填寫，或設定環境變數 TWANALYST_MODEL（優先）。
 model: ""
@@ -66,3 +73,13 @@ fred_series:
   - {id: UNRATE,       label: "美國失業率",           unit: "%",        transform: diff, freq: monthly}
   - {id: PAYEMS,       label: "美國非農就業人數",     unit: "千人",     transform: diff, freq: monthly}
   - {id: INDPRO,       label: "美國工業生產指數",     unit: "指數",     transform: pct,  freq: monthly}
+
+# 常駐排程（twanalyst schedule 使用，例如在 NAS 的容器裡；用系統排程就不必理會）。
+# 時間是台北時間；days 用 mon tue wed thu fri sat sun，可寫範圍 mon-fri 或逗號分隔；args 是 twanalyst 的參數。
+# times 一定要加引號："08:00"（不加引號時 YAML 會把 20:00 讀成數字 1200，程式會拒絕啟動）。
+# run_at_start：排程啟動時先跑一次（NAS 重開機或停機後，補收當天還拿得到的快照）。
+# 錯過的時間（前一個工作還在跑、停機）在 1 小時內會補跑，更早的不補，只記錄在輸出裡。
+schedule:
+  - {name: collect, days: mon-fri, times: ["08:00", "20:00"], args: [collect, --only, "twse,tpex"], run_at_start: true}
+  - {name: report,  days: sat,     times: ["09:00"],          args: [report, --collect]}
+  - {name: backup,  days: sun,     times: ["06:00"],          args: [backup]}   # 備份到 data/backups/，保留最新 8 個

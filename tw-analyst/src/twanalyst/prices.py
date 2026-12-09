@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import bisect
 import math
-import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 import pandas as pd
+
+from twanalyst.store import Connection, read_df
 
 EVENT_PRIORITY = {"finmind": 0, "tpex_exright": 1, "twse_twt48u": 2}
 MIN_BASE_RATE_WINDOWS = 52  # 基準率至少要這麼多個（重疊的）視窗才計算
@@ -75,17 +76,16 @@ class PriceSeries:
         return (w / w.shift(1) - 1).dropna()
 
 
-def load_prices(conn: sqlite3.Connection, code: str) -> pd.DataFrame:
-    df = pd.read_sql_query("SELECT date, close, ref_next, source FROM prices WHERE code=? AND close>0 ORDER BY date",
-                           conn, params=(code,))
+def load_prices(conn: Connection, code: str) -> pd.DataFrame:
+    df = read_df(conn, "SELECT date, close, ref_next, source FROM prices WHERE code=? AND close>0 ORDER BY date", (code,))
     if df.empty:
         return df
     df["date"] = pd.to_datetime(df["date"])
     return df.set_index("date")
 
 
-def load_events(conn: sqlite3.Connection, code: str) -> list[dict]:
-    rows = conn.execute("SELECT * FROM price_events WHERE code=? ORDER BY date", (code,)).fetchall()
+def load_events(conn: Connection, code: str) -> list[dict]:
+    rows = conn.execute("SELECT * FROM price_events WHERE code=? ORDER BY date, kind, source", (code,)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -155,7 +155,7 @@ def compute_series(code: str, prices: pd.DataFrame, events: list[dict], max_abs_
     return PriceSeries(code=code, daily=daily, warnings=warnings, unadjusted_note=note)
 
 
-def price_series(conn: sqlite3.Connection, code: str) -> PriceSeries:
+def price_series(conn: Connection, code: str) -> PriceSeries:
     return compute_series(code, load_prices(conn, code), load_events(conn, code))
 
 

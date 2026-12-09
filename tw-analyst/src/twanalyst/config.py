@@ -115,6 +115,17 @@ class Config:
         return self.data_dir / "twanalyst.db"
 
     @property
+    def database(self) -> str:
+        """要連的資料庫：TWANALYST_DATABASE_URL（優先）或 settings 的 database_url；都沒設就用 data/twanalyst.db（SQLite）。"""
+        url = (os.environ.get("TWANALYST_DATABASE_URL") or self.settings.get("database_url") or "").strip()
+        if not url:
+            return str(self.db_path)
+        if not url.startswith(("postgresql://", "postgres://")):
+            # 不印出內容：網址裡可能有密碼
+            raise ConfigError("TWANALYST_DATABASE_URL／database_url 要以 postgresql:// 開頭（不使用 PostgreSQL 就留空）")
+        return url
+
+    @property
     def model(self) -> str:
         return (os.environ.get("TWANALYST_MODEL") or self.settings.get("model") or "").strip()
 

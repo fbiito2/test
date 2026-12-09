@@ -7,18 +7,18 @@
 
 from __future__ import annotations
 
-import sqlite3
 import unicodedata
 
 from twanalyst.config import Config
 from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
 from twanalyst.sensitivity import SensitivityResult, run as run_sensitivity
+from twanalyst.store import Connection
 
 # 交易日曆：這兩個 OpenAPI 端點每次都回傳「當月每個交易日」，所以漏收一天，同月之後的收集仍會補上那天的日期。
 CALENDAR_SERIES = {"twse": ("twse", "TAIEX"), "tpex": ("tpex", "TPEX_INDEX")}
 
 
-def trading_calendar(conn: sqlite3.Connection, market: str) -> list[str]:
+def trading_calendar(conn: Connection, market: str) -> list[str]:
     source, series_id = CALENDAR_SERIES[market]
     rows = conn.execute("SELECT date FROM series_obs WHERE source=? AND series_id=? AND value IS NOT NULL ORDER BY date",
                         (source, series_id)).fetchall()
@@ -35,7 +35,7 @@ def missing_days(price_dates: list[str], calendar: list[str]) -> list[str]:
     return [d for d in calendar if first <= d <= last and d not in have]
 
 
-def accumulation(conn: sqlite3.Connection, cfg: Config, series: dict[str, PriceSeries] | None = None,
+def accumulation(conn: Connection, cfg: Config, series: dict[str, PriceSeries] | None = None,
                  sensitivity: list[SensitivityResult] | None = None) -> dict:
     horizon = int(cfg.s("horizon_weeks", default=4))
     lookback = int(cfg.s("lookback_weeks", default=156))

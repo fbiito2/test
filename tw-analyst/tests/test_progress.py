@@ -93,7 +93,7 @@ def test_factpack_and_report_show_gaps_and_progress(conn, cfg):
 
 
 def test_status_prints_progress_and_next_due(cfg, capsys):
-    c = store.connect(cfg.db_path)
+    c = store.connect(cfg.database)
     populate_snapshots(c)
     c.execute("INSERT INTO reports(id, as_of, dry_run) VALUES (1, '2026-12-05', 0)")
     journal.record_predictions(c, 1, [{"code": "2330", "prob_up": 0.55, "base_rate": None, "start_date": "2026-12-04"}], 4)

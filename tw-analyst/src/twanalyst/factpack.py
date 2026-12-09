@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 
@@ -20,6 +19,7 @@ from twanalyst.config import Config
 from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
 from twanalyst.sensitivity import SensitivityResult, run as run_sensitivity
 from twanalyst.signals import finite
+from twanalyst.store import Connection
 
 # ---------- 數字格式 ----------
 
@@ -130,8 +130,8 @@ class _Ids:
 # ---------- 組裝 ----------
 
 
-def source_status(conn: sqlite3.Connection) -> list[dict]:
-    rows = conn.execute("SELECT source, MAX(finished_at) AS last_run FROM runs GROUP BY source").fetchall()
+def source_status(conn: Connection) -> list[dict]:
+    rows = conn.execute("SELECT source, MAX(finished_at) AS last_run FROM runs GROUP BY source ORDER BY source").fetchall()
     out = []
     for r in rows:
         last = conn.execute("SELECT status, message FROM runs WHERE source=? ORDER BY id DESC LIMIT 1",
@@ -143,7 +143,7 @@ def source_status(conn: sqlite3.Connection) -> list[dict]:
     return out
 
 
-def previous_report(conn: sqlite3.Connection) -> dict | None:
+def previous_report(conn: Connection) -> dict | None:
     r = conn.execute("SELECT id, as_of, output_json FROM reports WHERE dry_run=0 AND output_json IS NOT NULL "
                      "ORDER BY id DESC LIMIT 1").fetchone()
     if not r:
@@ -154,7 +154,7 @@ def previous_report(conn: sqlite3.Connection) -> dict | None:
             "targets": [{"code": t.get("code"), "prob_up_4w": t.get("prob_up_4w")} for t in out.get("targets", [])]}
 
 
-def build(conn: sqlite3.Connection, cfg: Config, as_of: date) -> FactPack:
+def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
     ids = _Ids()
     facts: list[Fact] = []
     warnings: list[str] = list(cfg.warnings)

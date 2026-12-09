@@ -12,7 +12,7 @@
 
 ## 快速開始
 
-這是在你自己電腦上執行的命令列程式，沒有網頁介面。設定好排程後，它每個交易日收集資料，每週在 `reports/` 產生一份 Markdown 週報（例如 `reports/2026-12-12.md`），用 VS Code（Ctrl+Shift+V 預覽）或任何 Markdown 檢視器打開來讀。
+這是在你自己電腦上執行的命令列程式，沒有網頁介面。設定好排程後，它每個交易日收集資料，每週在 `reports/` 產生一份 Markdown 週報（例如 `reports/2026-12-12.md`），用 VS Code（Ctrl+Shift+V 預覽）或任何 Markdown 檢視器打開來讀。想讓它在 NAS 上一直執行（PostgreSQL＋內建排程），見「[在 Synology NAS 上常駐執行](#在-synology-nas-上常駐執行)」。
 
 **1. 取得程式碼**（目前在 `claude/awesome-noether-tf3x9u` 分支，還沒合併到 master）
 
@@ -105,13 +105,15 @@ source .venv/bin/activate          # Windows：.venv\Scripts\activate
 pip install -e ".[dev]"
 ```
 
+要用 PostgreSQL 時改成 `pip install -e ".[dev,postgres]"`（見「[資料庫](#資料庫sqlite-或-postgresql)」）。
+
 ## 設定
 
 設定檔在 `config/`：
 
 | 檔案 | 內容 |
 |---|---|
-| `settings.yaml` | 模型、FRED 序列、各來源的請求間隔、預測期間（4 週）、中性區間等 |
+| `settings.yaml` | 模型、資料庫連線、常駐排程、FRED 序列、各來源的請求間隔、預測期間（4 週）、中性區間等 |
 | `watchlist.yaml` | 觀察標的（代號一定要加引號，例如 `"0050"`，否則 YAML 會把它讀成數字） |
 | `themes.yaml` | GDELT 新聞主題與查詢語法 |
 | `exposure.yaml` | 傳導變數（因子）與每檔標的的曝險假設 |
@@ -128,6 +130,8 @@ ant auth status      # 確認登入狀態
 ```
 
 安裝 `ant`：macOS 用 `brew install anthropics/tap/ant`；有 Go 的話 `go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`；Linux／WSL 請照 [官方 CLI 快速入門](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)。也可以改用 API 金鑰（在 [Console](https://platform.claude.com/settings/keys) 建立）並設定 `ANTHROPIC_API_KEY`。
+
+**限制花費（建議）**：在 [Console](https://platform.claude.com) 為本工具另建一個工作區（workspace），設定每月花費上限，金鑰從這個工作區建立（放在 NAS 上的金鑰尤其建議這樣做）。達到上限時 API 會拒絕請求，週報會存成 `-ai-failed` 並寫明原因。整個組織的上限在 [Spend limits](https://platform.claude.com/spending/spend-limits) 設定。
 
 > 如果你在同一台電腦也用 Claude Code：當 Claude Code 提示它自己的登入即將到期或已失效時，請先在 Claude Code 執行 `/login`，否則它可能改用 `ant auth login` 的登入，費用會計入 Console 組織。
 
@@ -168,6 +172,9 @@ twanalyst report --dry-run           # 不呼叫 AI，只產生資料段落
 twanalyst report                     # 呼叫 Claude 產生週報：reports/<日期>.md
 twanalyst report --collect           # 先收集再產生報告
 twanalyst score                      # 只做到期判斷的驗證
+twanalyst db-copy --from 舊.db       # 把另一個資料庫（SQLite 檔或 postgresql:// 網址）匯入目前的資料庫
+twanalyst backup                     # 備份成 data/backups/ 裡的 SQLite 檔
+twanalyst schedule                   # 常駐執行：依 settings 的 schedule 定時收集、產生週報、備份
 ```
 
 `report` 每次都會先驗證已到期的判斷。AI 步驟失敗（例如沒有憑證、網路錯誤、模型拒答）時，仍會存下只有資料段落的報告（檔名 `-ai-failed`，開頭寫著失敗原因），並回傳結束碼 2。
@@ -207,7 +214,110 @@ Register-ScheduledTask -TaskName "twanalyst-report" -Action $report -Trigger $we
 0 9 * * 6       cd /path/to/tw-analyst && mkdir -p reports && .venv/bin/twanalyst report --collect >> reports/cron.log 2>&1
 ```
 
-電腦沒開機的時間，排程不會執行。
+電腦沒開機的時間，排程不會執行。用系統排程時，也可以每週加一次 `twanalyst backup`（見「[資料庫](#資料庫sqlite-或-postgresql)」）。
+
+**一直開著的機器（例如 NAS）**：不必設定系統排程，執行 `twanalyst schedule` 即可。它依 `config/settings.yaml` 的 `schedule` 自己定時執行（預設就是上面的收集與週報，另外每週日 06:00 備份），錯過的時間在 1 小時內會補跑。NAS 的做法見「[在 Synology NAS 上常駐執行](#在-synology-nas-上常駐執行)」。
+
+## 資料庫：SQLite 或 PostgreSQL
+
+預設用 SQLite：資料存在 `data/twanalyst.db`，不必另外安裝。要把資料放在另一台機器上（例如 NAS），或讓多台電腦共用同一份資料，改用 PostgreSQL：
+
+1. 安裝驅動：`pip install -e ".[postgres]"`（Windows：`.venv\Scripts\python -m pip install -e ".[postgres]"`）。
+2. 設定連線位置（擇一；環境變數優先）：環境變數 `TWANALYST_DATABASE_URL`，或 `config/settings.local.yaml` 的 `database_url`。格式是 `postgresql://帳號@主機:埠/資料庫`，例如 `postgresql://twanalyst@192.168.1.20:5433/twanalyst`。
+3. 密碼不要寫進網址或設定檔：用環境變數 `PGPASSWORD`，或 PostgreSQL 的密碼檔（macOS／Linux 是 `~/.pgpass`，權限設成 600；Windows 是 `%APPDATA%\postgresql\pgpass.conf`；每行 `主機:埠:資料庫:帳號:密碼`）。
+4. `twanalyst status` 第一行會顯示目前用的資料庫（不含密碼）。資料表在第一次連線時自動建立。
+
+用本 repo 的 `docker-compose.yml`（見下一節）會自動建好資料庫。要在現有的 PostgreSQL 上自己建立，用管理者帳號執行：
+
+```sql
+CREATE ROLE twanalyst LOGIN PASSWORD '自己設的密碼';
+CREATE DATABASE twanalyst OWNER twanalyst TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C';
+```
+
+`LC_COLLATE 'C'` 讓文字依位元組排序，和 SQLite 相同。2026-12-09 用同一份真實資料測試：兩種資料庫產生的事實包與週報相同（只差產生時間）。
+
+**搬家與備份**
+
+```bash
+twanalyst db-copy --from data/twanalyst.db   # 把 SQLite 檔的資料匯入目前設定的資料庫（目的必須是空的）
+twanalyst db-copy --to 匯出.db                # 把目前的資料庫整個複製成一個 SQLite 檔
+twanalyst backup                              # 備份成 data/backups/twanalyst-<日期時間>.db，保留最新 8 個（--keep 可調）
+```
+
+`--from`、`--to` 都可以是 SQLite 檔案路徑或 `postgresql://` 網址，沒寫的一邊就是目前設定的資料庫。備份檔是單一的 SQLite 檔，要還原時用 `db-copy --from <備份檔>` 匯入一個空的資料庫。
+
+> 不要把 SQLite 檔放在 NAS 的共用資料夾、再從筆電透過網路開啟：本工具用 SQLite 的 WAL 模式，它要求所有連線都在同一台機器上，不能在網路檔案系統上運作。要共用就用 PostgreSQL。
+
+## 在 Synology NAS 上常駐執行
+
+用本 repo 的 `Dockerfile` 與 `docker-compose.yml`，在 NAS 上跑兩個容器：
+
+- `db`：PostgreSQL 16，資料存在 Docker volume `pgdata`。
+- `app`：`twanalyst schedule`，依 `config/settings.yaml` 的 `schedule` 定時執行（台北時間，不受 NAS 時區影響）：週一到週五 08:00、20:00 收集證交所與櫃買中心（容器啟動時也先收一次）、週六 09:00 `report --collect`、週日 06:00 `backup`。每個工作是獨立的子程序，某次失敗只會記在記錄裡，排程照常繼續；錯過的時間在 1 小時內會補跑。
+
+需要 DSM 7.2 以上與 Container Manager（不是每個機型都支援，請查 Synology 的適用機型清單）。2026-12-09 在 x86-64 的 Docker（Engine 29、Compose v5）實測過：建置、資料庫初始化、排程、等待資料庫啟動、匯入、備份、停止容器。**沒有測過的部分**：Container Manager 的操作畫面（以下步驟的介面用語以你的 DSM 為準），以及 ARM 處理器的機型（所需的 Python 套件都有 ARM64 版本）。
+
+**1. 把程式放到 NAS**：例如共用資料夾 `docker` 底下的 `tw-analyst`（`/volume1/docker/tw-analyst`），從筆電把 `tw-analyst` 資料夾複製過去（`.venv` 不必複製）。裡面要有 `data`、`reports` 兩個資料夾，沒有就建立空的。
+
+**2. 建立 `.env`**：把 `.env.example` 複製成同一個資料夾裡的 `.env`，填入：
+
+- `TWANALYST_DB_PASSWORD`：自己設一組長密碼（只在第一次建立資料庫時使用）。
+- `ANTHROPIC_API_KEY`：容器裡沒辦法用 `ant auth login` 的瀏覽器登入，要用 API 金鑰；建議為 NAS 另建工作區與金鑰並設定花費上限（見「[Claude API 憑證](#claude-api-憑證)」）。
+- `TWANALYST_MODEL`：模型 ID（也可以寫在 `config/settings.local.yaml`）。
+
+**3. 建立專案並啟動**：在 Container Manager 的「專案」新增專案，路徑選這個資料夾，使用資料夾裡的 `docker-compose.yml`（畫面若要求上傳，就上傳這個檔案），建置後啟動。第一次建置會下載基底映像檔與 Python 套件，需要一點時間。
+
+也可以 SSH 登入 NAS（需先在 DSM 控制台開啟 SSH）後執行：
+
+```bash
+cd /volume1/docker/tw-analyst
+sudo docker compose up -d --build     # 如果系統說沒有 compose 這個指令，改用 sudo docker-compose up -d --build
+```
+
+**4. 確認有在跑**：`app` 容器的記錄應該會出現：
+
+```
+[排程] 資料庫：PostgreSQL twanalyst@db:5432/twanalyst
+[排程] collect：mon、tue、wed、thu、fri 08:00、20:00 → twanalyst collect --only twse,tpex
+[排程] report：sat 09:00 → twanalyst report --collect
+[排程] backup：sun 06:00 → twanalyst backup
+（接著是第一次收集的輸出）
+[排程] 下一次：2026-12-10 08:00（台北時間）collect
+```
+
+要手動執行指令時，SSH 登入後在專案資料夾執行，例如 `sudo docker compose exec app twanalyst status`、`sudo docker compose exec app twanalyst report --dry-run`。週報寫在 NAS 的 `reports/` 資料夾，從筆電用網路芳鄰打開來讀。
+
+**從筆電搬資料過來**（筆電已經收集過資料才需要）：用下面的步驟取代上面的第 3 步。匯入的目的資料庫必須是空的，而 `app` 一啟動就會開始收集，所以要先匯入、再啟動 `app`。
+
+1. 停掉筆電上的排程，把筆電的 `data/twanalyst.db` 複製到 NAS 專案的 `data/` 資料夾。
+2. SSH 登入 NAS，在專案資料夾執行：
+
+   ```bash
+   sudo docker compose up -d db                                            # 只啟動資料庫
+   sudo docker compose run --rm app db-copy --from /app/data/twanalyst.db  # 匯入
+   sudo docker compose up -d --build                                       # 啟動排程
+   ```
+
+如果 `app` 已經啟動過，資料庫不是空的，匯入會被拒絕。若 NAS 上還沒有要保留的資料，可以先執行 `sudo docker compose down -v`（**會刪除容器與資料庫裡的全部資料**），再從第 2 步開始。
+
+**之後的維護**
+
+- 改設定：直接改 NAS 上的 `config/*.local.yaml`。收集與週報每次執行都會重新讀設定；`schedule` 只在啟動時讀，改了要重新啟動 `app` 容器。
+- 更新程式：替換資料夾裡的程式後重新建置（Container Manager 專案的建置，或 `sudo docker compose up -d --build`）。
+- 備份：每週日的 `backup` 寫到 NAS 的 `data/backups/`（保留最新 8 個）。請把這個資料夾納入 NAS 的備份工作（例如 Hyper Backup），或定期複製到別台機器。資料庫本身在 Docker volume 裡，`docker compose down -v` 會把它刪掉。
+- 改資料庫密碼：`sudo docker compose exec db psql -U twanalyst -c "ALTER ROLE twanalyst PASSWORD '新密碼'"`，再改 `.env` 的 `TWANALYST_DB_PASSWORD` 並重新啟動 `app`。`.env` 的密碼只在第一次建立資料庫時使用，之後只改 `.env` 不會改到資料庫。
+- 從筆電直接連 NAS 的資料庫：把 `docker-compose.yml` 裡 `ports` 兩行的 `#` 拿掉後重新啟動；筆電安裝 `.[postgres]`，設定 `TWANALYST_DATABASE_URL=postgresql://twanalyst@<NAS 的 IP>:5433/twanalyst` 與 `PGPASSWORD`。
+
+**排解問題**
+
+| 記錄裡看到 | 原因與處理 |
+|---|---|
+| `db`：`Database is uninitialized and superuser password is not specified.` | 沒讀到 `.env`，或 `TWANALYST_DB_PASSWORD` 是空的。確認 `.env` 和 `docker-compose.yml` 在同一個資料夾 |
+| `app`：一直出現「等待資料庫」 | `db` 沒有正常啟動，看 `db` 的記錄。等了 3 分鐘仍連不上時 `app` 會結束，由 Docker 重新啟動 |
+| `app`：`設定錯誤：settings 的 schedule …` | `schedule` 寫錯（例如時間沒加引號），改好後重新啟動 `app` |
+| 週報檔名有 `-ai-failed` | 檔案開頭寫著原因，例如沒設定模型或金鑰、達到花費上限 |
+| 筆電上不能刪改 `reports/` 裡的檔案 | 容器預設以 root 寫檔。照 `docker-compose.yml` 裡 `user:` 那行的說明改成 NAS 帳號 |
+
 
 ## 不用 FinMind：每天收集、慢慢累積
 
@@ -221,7 +331,7 @@ Register-ScheduledTask -TaskName "twanalyst-report" -Action $report -Trigger $we
 
 漏收某天時，個股報酬會從前一筆收盤直接算到下一筆（合併成一段），所以長期報酬仍然連續；但那天的資料本身沒有了，期間若有除權息，還原也可能不準確。`twanalyst status` 與週報的警示會列出漏收的交易日（用加權指數、櫃買指數的日期當交易日曆比對；個股暫停交易的日子也會列出來）。
 
-**為什麼一天兩次：** 官方的更新時間尚未確認。2026-12-09 實測：台北時間 17:21、18:14、18:29 查詢時，證交所仍是前一個交易日（12/08）的資料，回應標頭的 `Last-Modified` 是 12/09 清晨 05:20 左右；櫃買中心 17:21 已經是當天的資料。一個交易日的資料，最早也要到下一個交易日收盤後才會被新的一天取代，所以早上 08:00 那次會收到前一個交易日的資料（只要它在當天早上 8 點前已經更新）。晚上 20:00 那次是備援：早上剛好遇到網站暫時錯誤（例如櫃買中心曾短暫回 HTTP 525），或資料比平常晚更新時，由它補上。
+**為什麼一天兩次：** 官方的更新時間尚未確認。2026-12-09 實測：台北時間 17:21、18:14、18:29、20:19 查詢時，證交所仍是前一個交易日（12/08）的資料，回應標頭的 `Last-Modified` 是 12/09 清晨 05:20 左右；櫃買中心 17:21 已經是當天的資料。一個交易日的資料，最早也要到下一個交易日收盤後才會被新的一天取代，所以早上 08:00 那次會收到前一個交易日的資料（只要它在當天早上 8 點前已經更新）。晚上 20:00 那次是備援：早上剛好遇到網站暫時錯誤（例如櫃買中心曾短暫回 HTTP 525），或資料比平常晚更新時，由它補上。
 
 ### 資料累積的時間表
 
@@ -283,7 +393,7 @@ Register-ScheduledTask -TaskName "twanalyst-report" -Action $report -Trigger $we
 
 ## 費用
 
-每份報告呼叫一次 Claude。實際的輸入、輸出 token 數會印在終端機並寫在報告開頭；設定了 `pricing_usd_per_mtok` 才會顯示估計費用。觀察標的越多、新聞主題越多，事實包越大，費用越高。可以先用 `twanalyst factpack --out fp.json` 看事實包大小。
+每份報告呼叫一次 Claude。實際的輸入、輸出 token 數會印在終端機並寫在報告開頭；設定了 `pricing_usd_per_mtok` 才會顯示估計費用。觀察標的越多、新聞主題越多，事實包越大，費用越高。可以先用 `twanalyst factpack --out fp.json` 看事實包大小。要限制每月花費，見「[Claude API 憑證](#claude-api-憑證)」。
 
 ## 限制
 
@@ -304,12 +414,19 @@ Register-ScheduledTask -TaskName "twanalyst-report" -Action $report -Trigger $we
 pytest -q
 ```
 
+用 PostgreSQL 跑整套測試（**這個資料庫的內容會被清空**，請用專門的測試資料庫）：
+
+```bash
+TWANALYST_TEST_DATABASE_URL=postgresql://帳號@127.0.0.1:5432/twanalyst_test PGPASSWORD=<密碼> pytest -q
+```
+
 測試全部離線執行：使用 `tests/fixtures/` 的真實開放資料片段（證交所、櫃買中心、FRED、GPR、GDELT 數值）與合成資料，FinMind 與 PTT 只用合成資料。來源與授權見 [`tests/fixtures/README.md`](tests/fixtures/README.md)。
 
 ```
 src/twanalyst/
   sources/      各資料來源（fred, gpr, gdelt, polymarket, twse, tpex, finmind, ptt）
-  store.py      SQLite（data/twanalyst.db，不進 git）
+  store.py      資料表；SQLite（預設，data/twanalyst.db，不進 git）或 PostgreSQL
+  pg.py         PostgreSQL 連線（和 sqlite3 相同的用法）
   prices.py     還原報酬、週資料、基準率
   signals.py    各種統計量
   sensitivity.py 曝險假設的歷史檢驗
@@ -319,6 +436,8 @@ src/twanalyst/
   report.py     Markdown 週報
   journal.py    判斷紀錄與驗證
   cli.py        命令列
+  schedule.py   常駐排程（twanalyst schedule）
+Dockerfile、docker-compose.yml、.env.example   NAS／Docker 部署
 ```
 
 ## 資料來源與授權

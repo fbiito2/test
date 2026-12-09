@@ -6,10 +6,10 @@ Brier = (p − y)²，y = 1 表示 4 週後還原報酬 > 0。越低越好。
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import date, timedelta
 
 from twanalyst import store
+from twanalyst.store import Connection
 from twanalyst.prices import price_series
 
 
@@ -22,14 +22,18 @@ def label_for(prob: float, band: tuple[float, float]) -> str:
     return "中性"
 
 
-def record_predictions(conn: sqlite3.Connection, report_id: int, preds: list[dict], horizon_weeks: int) -> int:
+def record_predictions(conn: Connection, report_id: int, preds: list[dict], horizon_weeks: int) -> int:
     """preds：[{code, prob_up, base_rate, start_date}]；start_date 為報告時該標的最後一個收盤日。"""
     n = 0
     for p in preds:
         if not p.get("start_date"):
             continue
-        conn.execute("INSERT OR REPLACE INTO predictions(report_id, code, prob_up, base_rate, start_date, horizon_days) "
-                     "VALUES (?,?,?,?,?,?)",
+        # 同一份報告重記時整列換新（和 INSERT OR REPLACE 相同：驗證欄位清空），兩種資料庫都支援這個寫法
+        conn.execute("INSERT INTO predictions(report_id, code, prob_up, base_rate, start_date, horizon_days) "
+                     "VALUES (?,?,?,?,?,?) ON CONFLICT(report_id, code) DO UPDATE SET "
+                     "prob_up=excluded.prob_up, base_rate=excluded.base_rate, start_date=excluded.start_date, "
+                     "horizon_days=excluded.horizon_days, end_date=NULL, outcome_return=NULL, outcome_up=NULL, "
+                     "brier=NULL, base_brier=NULL, scored_at=NULL",
                      (report_id, p["code"], float(p["prob_up"]), p.get("base_rate"), p["start_date"],
                       int(horizon_weeks) * 7))
         n += 1
@@ -37,8 +41,8 @@ def record_predictions(conn: sqlite3.Connection, report_id: int, preds: list[dic
     return n
 
 
-def score_pending(conn: sqlite3.Connection, today: date | None = None) -> list[dict]:
-    rows = conn.execute("SELECT * FROM predictions WHERE scored_at IS NULL ORDER BY start_date").fetchall()
+def score_pending(conn: Connection, today: date | None = None) -> list[dict]:
+    rows = conn.execute("SELECT * FROM predictions WHERE scored_at IS NULL ORDER BY start_date, report_id, code").fetchall()
     cache = {}
     scored = []
     for r in rows:
@@ -65,14 +69,14 @@ def score_pending(conn: sqlite3.Connection, today: date | None = None) -> list[d
     return scored
 
 
-def next_due(conn: sqlite3.Connection) -> str | None:
-    """待驗證判斷中最早的期滿日（起算日 + 驗證天數）。"""
-    r = conn.execute("SELECT MIN(date(start_date, '+' || horizon_days || ' days')) AS d "
-                     "FROM predictions WHERE scored_at IS NULL").fetchone()
-    return r["d"] if r else None
+def next_due(conn: Connection) -> str | None:
+    """待驗證判斷中最早的期滿日（起算日 + 驗證天數）。日期運算在 Python 做，兩種資料庫的 SQL 寫法不同。"""
+    rows = conn.execute("SELECT start_date, horizon_days FROM predictions WHERE scored_at IS NULL").fetchall()
+    due = [date.fromisoformat(str(r["start_date"])[:10]) + timedelta(days=int(r["horizon_days"])) for r in rows]
+    return min(due).isoformat() if due else None
 
 
-def _summary(rows: list[sqlite3.Row], band: tuple[float, float]) -> dict:
+def _summary(rows: list, band: tuple[float, float]) -> dict:
     n = len(rows)
     if n == 0:
         return {"n": 0}
@@ -87,7 +91,7 @@ def _summary(rows: list[sqlite3.Row], band: tuple[float, float]) -> dict:
             "n_vs_half": sum(1 for r in rows if r["base_rate"] is None)}  # 當時沒有基準率、改和 0.5 比較的筆數
 
 
-def track_record(conn: sqlite3.Connection, band: tuple[float, float]) -> dict:
+def track_record(conn: Connection, band: tuple[float, float]) -> dict:
     rows = conn.execute("SELECT * FROM predictions WHERE scored_at IS NOT NULL").fetchall()
     out = {"overall": _summary(rows, band), "by_code": {}}
     for code in sorted({r["code"] for r in rows}):
@@ -96,7 +100,7 @@ def track_record(conn: sqlite3.Connection, band: tuple[float, float]) -> dict:
     return out
 
 
-def recent_scored(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+def recent_scored(conn: Connection, limit: int = 20) -> list[dict]:
     rows = conn.execute("SELECT p.*, r.as_of FROM predictions p JOIN reports r ON r.id=p.report_id "
-                        "WHERE p.scored_at IS NOT NULL ORDER BY p.end_date DESC LIMIT ?", (limit,)).fetchall()
+                        "WHERE p.scored_at IS NOT NULL ORDER BY p.end_date DESC, p.report_id DESC, p.code LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
