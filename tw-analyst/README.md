@@ -181,7 +181,7 @@ twanalyst score                      # 只做到期判斷的驗證
 ```powershell
 $dir = "C:\path\to\test\tw-analyst"
 $exe = "$dir\.venv\Scripts\twanalyst.exe"
-$set = New-ScheduledTaskSettingsSet -StartWhenAvailable   # 錯過排定時間（例如沒開機）時，之後補跑
+$set = New-ScheduledTaskSettingsSet -StartWhenAvailable   # 排定時間過了（例如當時沒開機）仍可啟動
 
 # 每個交易日 08:00、20:00 收集證交所與櫃買中心
 $days = "Monday","Tuesday","Wednesday","Thursday","Friday"
