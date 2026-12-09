@@ -1,7 +1,8 @@
 """判斷日誌：記錄每次報告的機率判斷，期滿後用還原報酬驗證，算 Brier 分數並與基準率比較。
 
 Brier = (p − y)²，y = 1 表示 4 週後還原報酬 > 0。越低越好。
-基準 Brier 用同一檔標的過去 3 年的 4 週上漲比例當作機率；技能分數 = 1 − Brier / 基準 Brier（> 0 代表勝過基準）。"""
+基準 Brier 用判斷當時同一檔標的的基準率（最近最多 3 年的 4 週上漲比例）當作機率；當時還算不出基準率（歷史不足）則用 0.5。
+技能分數 = 1 − Brier / 基準 Brier（> 0 代表勝過基準）。"""
 
 from __future__ import annotations
 
@@ -64,6 +65,13 @@ def score_pending(conn: sqlite3.Connection, today: date | None = None) -> list[d
     return scored
 
 
+def next_due(conn: sqlite3.Connection) -> str | None:
+    """待驗證判斷中最早的期滿日（起算日 + 驗證天數）。"""
+    r = conn.execute("SELECT MIN(date(start_date, '+' || horizon_days || ' days')) AS d "
+                     "FROM predictions WHERE scored_at IS NULL").fetchone()
+    return r["d"] if r else None
+
+
 def _summary(rows: list[sqlite3.Row], band: tuple[float, float]) -> dict:
     n = len(rows)
     if n == 0:
@@ -75,7 +83,8 @@ def _summary(rows: list[sqlite3.Row], band: tuple[float, float]) -> dict:
     avg_p = sum(r["prob_up"] for r in rows) / n
     up_rate = sum(r["outcome_up"] for r in rows) / n
     return {"n": n, "brier": brier, "base_brier": base, "skill": (1 - brier / base) if base > 0 else None,
-            "calls": len(calls), "hits": hits, "avg_prob": avg_p, "up_rate": up_rate}
+            "calls": len(calls), "hits": hits, "avg_prob": avg_p, "up_rate": up_rate,
+            "n_vs_half": sum(1 for r in rows if r["base_rate"] is None)}  # 當時沒有基準率、改和 0.5 比較的筆數
 
 
 def track_record(conn: sqlite3.Connection, band: tuple[float, float]) -> dict:

@@ -12,7 +12,7 @@
 
 ## 快速開始
 
-這是在你自己電腦上執行的命令列程式，沒有網頁介面。每週執行一次，它會在 `reports/` 產生一份 Markdown 週報（例如 `reports/2026-12-12.md`），用 VS Code（Ctrl+Shift+V 預覽）或任何 Markdown 檢視器打開來讀。
+這是在你自己電腦上執行的命令列程式，沒有網頁介面。設定好排程後，它每個交易日收集資料，每週在 `reports/` 產生一份 Markdown 週報（例如 `reports/2026-12-12.md`），用 VS Code（Ctrl+Shift+V 預覽）或任何 Markdown 檢視器打開來讀。
 
 **1. 取得程式碼**（目前在 `claude/awesome-noether-tf3x9u` 分支，還沒合併到 master）
 
@@ -45,9 +45,12 @@ python3 -m venv .venv
   pricing_usd_per_mtok: {input: <輸入單價>, output: <輸出單價>}
   ```
 
-**4.（建議）FinMind token**：沒有它，個股只有「當天收盤」，報酬、基準率與歷史檢驗要等每天收集累積約一年。有它，會從 2019 年起補齊歷史（額度用完時，下次執行會接著補）。Windows 用 `setx FINMIND_TOKEN "<token>"`；macOS／Linux 在 `~/.zshrc` 或 `~/.bashrc` 加上 `export FINMIND_TOKEN="<token>"`。
+**4. 個股歷史從哪來：二選一**
 
-**5. 每週執行一次**
+- **不用 FinMind**（只用證交所／櫃買中心 OpenAPI）：OpenAPI 每次只給當天的資料，歷史要靠每天收集慢慢累積，所以第 5 步要多一個「每個交易日收集」的排程。前幾週的報告裡，報酬、基準率與歷史檢驗會是空的，隨資料累積陸續出現（時間表見「[不用 FinMind：每天收集、慢慢累積](#不用-finmind每天收集慢慢累積)」）。
+- **用 FinMind**：設定 token 後，第一次會從 2019 年起補齊歷史（額度用完時，下次執行會接著補）。Windows 用 `setx FINMIND_TOKEN "<token>"`；macOS／Linux 在 `~/.zshrc` 或 `~/.bashrc` 加上 `export FINMIND_TOKEN="<token>"`。
+
+**5. 先手動跑一次，再設定排程**
 
 ```powershell
 .venv\Scripts\twanalyst report --collect      # Windows
@@ -59,11 +62,17 @@ python3 -m venv .venv
 
 先收集資料、再呼叫 Claude，最後一行會印出報告檔案的路徑。想先不花 API 費用看看資料：先跑 `collect`、再跑 `report --dry-run`（前面一樣加 `.venv\Scripts\twanalyst` 或 `.venv/bin/twanalyst`），會產生只有資料、沒有 AI 段落的報告。
 
-**怎麼讀週報**：先看「一句話總結」與「本週主要變化」，再看三個情境的機率、「全球 → 台股 傳導路徑」，最後看每檔標的的上漲機率和基準率差多少、反方證據與失效條件。〔M3〕這類編號連到報告最後的事實原文，可以核對 AI 的每個說法。用了幾週之後，「過往判斷驗證」會告訴你 AI 的機率有沒有比基準率準。
+接著設定排程（指令見「[排程](#排程)」）：
+
+- 每週一次 `report --collect`（例如週六早上）。
+- 另外每個交易日跑兩次 `collect --only twse,tpex`（例如 08:00 與 20:00）。不用 FinMind 時一定要設，個股價格只能這樣累積。
+- 隨時可以用 `twanalyst status` 看資料累積到哪裡、有沒有漏收的交易日。
+
+**怎麼讀週報**：先看「一句話總結」與「本週主要變化」，再看三個情境的機率、「全球 → 台股 傳導路徑」，最後看每檔標的的上漲機率和基準率差多少、反方證據與失效條件。〔M3〕這類編號連到報告最後的事實原文，可以核對 AI 的每個說法。第一批判斷 4 週後期滿，之後「過往判斷驗證」會累積 AI 的機率準不準（還沒有基準率時和 0.5 比較，有了之後和基準率比較）。
 
 ## 為什麼國際情勢要接到台股
 
-台股（尤其權值股）跟全球的連動很直接：美股科技股、美債殖利率、美元與新台幣、油價、地緣風險、外資流向，以及 AI 與半導體需求。本工具在 `config/exposure.yaml` 寫下每檔標的對這些「傳導變數」的**曝險假設**（例如「那斯達克上漲 → 台積電上漲」），再用過去約 3 年的週資料檢驗每個假設，結果放進事實包。AI 必須說明全球變化經由哪個變數影響哪檔標的；與歷史資料相反的假設不能當主要論點。
+台股（尤其權值股）跟全球的連動很直接：美股科技股、美債殖利率、美元與新台幣、油價、地緣風險、外資流向，以及 AI 與半導體需求。本工具在 `config/exposure.yaml` 寫下每檔標的對這些「傳導變數」的**曝險假設**（例如「那斯達克上漲 → 台積電上漲」），再用歷史週資料（最多約 3 年）檢驗每個假設，結果放進事實包。AI 必須說明全球變化經由哪個變數影響哪檔標的；與歷史資料相反的假設不能當主要論點。
 
 ## 資料來源
 
@@ -81,7 +90,7 @@ python3 -m venv .venv
 幾個刻意的設計：
 
 - **證交所、櫃買中心只用 OpenAPI。** 兩個網站的使用條款都禁止以爬蟲等自動化方式下載網站資料，政府資料開放平台上的資料除外。請不要加上抓取一般網頁的程式。
-- **FinMind 是選用的，但建議申請。** 證交所與櫃買中心的 OpenAPI 只提供「當日快照」，沒有歷史資料；沒有 FinMind 時，歷史要靠每天執行 `collect` 慢慢累積，敏感度檢驗與基準率需要約一年以上的週資料才會出現。另外，證交所 OpenAPI 沒有附日期的三大法人總表，所以本工具的上市三大法人買賣超只來自 FinMind。到 FinMind 官網註冊即可取得 token。
+- **FinMind 是選用的。** 證交所與櫃買中心的 OpenAPI 只提供「當日快照」，沒有歷史資料；沒有 FinMind 時，歷史要靠每天執行 `collect` 慢慢累積，曝險假設的歷史檢驗與基準率要累積約一年的週資料才會出現（見「[不用 FinMind](#不用-finmind每天收集慢慢累積)」）。另外，證交所 OpenAPI 沒有附日期的三大法人總表，所以本工具的上市三大法人買賣超與融資餘額只來自 FinMind。到 FinMind 官網註冊即可取得 token。
 - **PTT 預設關閉。** PTT 的 [robots.txt](https://www.ptt.cc/robots.txt) 有內容使用聲明（Content-Signal，例如 `ai-train=no`），並封鎖多個 AI 爬蟲。若你閱讀後決定啟用（`settings.local.yaml` 設 `ptt: {enabled: true}`），本工具只讀看板索引頁、只儲存每日計數，不保存也不把標題或內文交給 AI。
 - **全球社群媒體（X、Reddit 等）目前沒有納入**（需要另外申請各平台的 API 並遵守其條款）。全球「風向」目前由 GDELT 的新聞報導量與語氣，以及 Polymarket 的市場機率代表。
 
@@ -153,7 +162,7 @@ export FINMIND_TOKEN="<你的 token>"
 ```bash
 twanalyst collect                    # 收集全部來源（第一次較久；GDELT 每 6 秒才能請求一次）
 twanalyst collect --only fred,gpr    # 只收集部分來源：fred,gpr,polymarket,twse,tpex,finmind,ptt,gdelt
-twanalyst status                     # 各來源狀態、資料涵蓋範圍、判斷驗證進度
+twanalyst status                     # 各來源狀態、資料累積進度與漏收的交易日、判斷驗證進度
 twanalyst factpack --out fp.json     # 輸出 AI 會拿到的事實包
 twanalyst report --dry-run           # 不呼叫 AI，只產生資料段落
 twanalyst report                     # 呼叫 Claude 產生週報：reports/<日期>.md
@@ -161,15 +170,80 @@ twanalyst report --collect           # 先收集再產生報告
 twanalyst score                      # 只做到期判斷的驗證
 ```
 
-`report` 每次都會先驗證已到期的判斷。AI 步驟失敗（例如沒有憑證、網路錯誤、模型拒答）時，仍會存下只有資料段落的報告（檔名 `-ai-failed`），並回傳結束碼 2。
+`report` 每次都會先驗證已到期的判斷。AI 步驟失敗（例如沒有憑證、網路錯誤、模型拒答）時，仍會存下只有資料段落的報告（檔名 `-ai-failed`，開頭寫著失敗原因），並回傳結束碼 2。
 
-**建議每週跑一次**，例如每週六早上（台股與美股都已收盤）：
+### 排程
 
-```cron
-0 9 * * 6  cd /path/to/tw-analyst && .venv/bin/twanalyst report --collect >> reports/cron.log 2>&1
+週報建議每週跑一次，例如週六早上（台股與美股都已收盤）。另外每個交易日收集兩次證交所與櫃買中心的資料：不用 FinMind 時，個股價格只能這樣累積；用 FinMind 時，上櫃三大法人仍只來自櫃買中心的單日快照，一樣要每天收集才會連續（原因與時間見下一節）。重複收集同一天只會覆蓋，不會重複。
+
+**Windows**（PowerShell；`$dir` 改成你的 `tw-analyst` 路徑）：
+
+```powershell
+$dir = "C:\path\to\test\tw-analyst"
+$exe = "$dir\.venv\Scripts\twanalyst.exe"
+$set = New-ScheduledTaskSettingsSet -StartWhenAvailable   # 錯過排定時間（例如沒開機）時，之後補跑
+
+# 每個交易日 08:00、20:00 收集證交所與櫃買中心
+$days = "Monday","Tuesday","Wednesday","Thursday","Friday"
+$collect = New-ScheduledTaskAction -Execute $exe -Argument "collect --only twse,tpex" -WorkingDirectory $dir
+$twice = @(
+  $(New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek $days -At 8am),
+  $(New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek $days -At 8pm)
+)
+Register-ScheduledTask -TaskName "twanalyst-collect" -Action $collect -Trigger $twice -Settings $set
+
+# 每週六 09:00 收集全部來源並產生週報
+$report = New-ScheduledTaskAction -Execute $exe -Argument "report --collect" -WorkingDirectory $dir
+$weekly = New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek Saturday -At 9am
+Register-ScheduledTask -TaskName "twanalyst-report" -Action $report -Trigger $weekly -Settings $set
 ```
 
-證交所與櫃買中心 OpenAPI 只有當日快照：如果沒有 FinMind，建議另外每個交易日晚上跑一次 `twanalyst collect --only twse,tpex`，讓價格歷史連續。
+排程執行時的輸出不會存下來。要確認有跑，可以先手動觸發一次 `Start-ScheduledTask -TaskName "twanalyst-collect"`，再執行 `twanalyst status` 看「各來源最近一次收集」的時間有沒有更新。週報需要 Claude 憑證：排程中讀不到憑證時，報告會存成 `-ai-failed` 並寫明原因。
+
+**macOS／Linux**（`crontab -e`；`mkdir -p reports` 是因為 `reports/` 不存在時，`>>` 寫不進記錄檔，整行指令都不會執行）：
+
+```cron
+0 8,20 * * 1-5  cd /path/to/tw-analyst && mkdir -p reports && .venv/bin/twanalyst collect --only twse,tpex >> reports/collect.log 2>&1
+0 9 * * 6       cd /path/to/tw-analyst && mkdir -p reports && .venv/bin/twanalyst report --collect >> reports/cron.log 2>&1
+```
+
+電腦沒開機的時間，排程不會執行。
+
+## 不用 FinMind：每天收集、慢慢累積
+
+### 為什麼要每天收集
+
+證交所與櫃買中心 OpenAPI 每次回傳的範圍（2026-12-09 實際查詢的結果）：
+
+| 每次只有一個交易日：漏收的那天補不回來 | 每次是當月每個交易日：同一個月內補得回來 | 其他 |
+|---|---|---|
+| 證交所個股收盤、本益比／殖利率／淨值比；櫃買個股收盤（含次日參考價）、本益比、上櫃三大法人；櫃買除權息參考價（查到的是下一個交易日的清單） | 證交所加權指數與成交金額（FMTQIK）、櫃買指數 | 月營收（最新一個月）、證交所除權息預告（含最近已過與即將到來的日期） |
+
+漏收某天時，個股報酬會從前一筆收盤直接算到下一筆（合併成一段），所以長期報酬仍然連續；但那天的資料本身沒有了，期間若有除權息，還原也可能不準確。`twanalyst status` 與週報的警示會列出漏收的交易日（用加權指數、櫃買指數的日期當交易日曆比對；個股暫停交易的日子也會列出來）。
+
+**為什麼一天兩次：** 官方的更新時間尚未確認。2026-12-09 實測：台北時間 17:21、18:14、18:29 查詢時，證交所仍是前一個交易日（12/08）的資料，回應標頭的 `Last-Modified` 是 12/09 清晨 05:20 左右；櫃買中心 17:21 已經是當天的資料。一個交易日的資料，最早也要到下一個交易日收盤後才會被新的一天取代，所以早上 08:00 那次會收到前一個交易日的資料（只要它在當天早上 8 點前已經更新）。晚上 20:00 那次是備援：早上剛好遇到網站暫時錯誤（例如櫃買中心曾短暫回 HTTP 525），或資料比平常晚更新時，由它補上。
+
+### 資料累積的時間表
+
+依程式中的門檻，從開始每天收集算起（每週都要有資料；週報從第一週就可以開始跑）：
+
+| 大約多久 | 報告裡多了什麼 |
+|---|---|
+| 1 週 | 1 週還原報酬 |
+| 4 週 | 4 週還原報酬；第一批判斷期滿，「過往判斷驗證」開始有 Brier 分數 |
+| 12 週 | 12 週還原報酬 |
+| 約半年（120 個交易日） | 距高點的跌幅（未滿一年時只涵蓋已收集的期間，報告會註明） |
+| 53 週 | 曝險假設的歷史檢驗結果（每個假設需要 52 週的週報酬；之前都是「資料不足」） |
+| 56 週 | 基準率（需要 52 個 4 週視窗）；之後的新判斷改和基準率比較 |
+| 不會出現 | 上市三大法人（外資買賣超）與融資餘額只有 FinMind 有；用到它們的曝險假設會一直是「資料不足」 |
+
+`twanalyst status` 會列出每檔標的目前的天數、週數、漏收天數，以及離歷史檢驗與基準率還要幾週。
+
+### 在基準率出現之前
+
+- AI 被要求：基準率還算不出來時以 0.5 為錨點；歷史檢驗是「資料不足」的曝險假設只能當作未經驗證的假設，不能寫成已被資料支持。
+- 判斷驗證時，沒有基準率的判斷是和固定的 0.5 比較。0.5 是很寬鬆的比較對象：勝過它不代表勝過真正的基準率。週報的「過往判斷驗證」會列出有幾筆是和 0.5 比較的。
+- 每週一份報告、每份看 4 週，期間彼此重疊，各標的也一起漲跌，所以獨立樣本比筆數少得多。前幾個月的分數波動會很大，請看長期累積的結果，不要只看幾週。
 
 ## 怎麼讀報告
 
@@ -189,14 +263,14 @@ twanalyst score                      # 只做到期判斷的驗證
 ### 機率與驗證
 
 - `prob_up_4w`：從該標的最後收盤日起算，**4 週後還原報酬（含除權息）大於 0** 的機率。
-- **基準率**：同一檔標的過去 3 年（156 週）中，任意 4 週期間上漲的比例；不足 52 個視窗就不計算。AI 被要求在沒有強證據時貼近基準率。
+- **基準率**：同一檔標的最近最多 156 週（約 3 年）中，每個週五起算 4 週後上漲的比例；不足 52 個視窗就不計算（只靠每天收集時，約需 56 週的資料）。AI 被要求在沒有強證據時貼近基準率；還沒有基準率時以 0.5 為錨點，驗證時也和 0.5 比較。
 - 標籤：機率 ≥ 0.55 為「偏多」、≤ 0.45 為「偏空」，其餘為「中性」（不列入命中率）。區間可在 `neutral_band` 調整。
 - **Brier 分數** = (機率 − 結果)²，結果上漲為 1、否則為 0；越低越好。
 - **技能分數** = 1 − Brier ÷ 基準率 Brier。大於 0 代表比「每次都報基準率」好；累積到數十筆以上才有參考價值。
 
 ### 曝險假設與歷史檢驗
 
-每個假設用過去 156 週的**同週**資料做單變數迴歸（標的週報酬 ~ 因子週變化），報告 β、t 值、相關係數，並判斷「支持／方向一致但不顯著／與假設相反／相反但不顯著」。要注意：
+每個假設用最近最多 156 週的**同週**資料做單變數迴歸（標的週報酬 ~ 因子週變化），報告 β、t 值、相關係數，並判斷「支持／方向一致但不顯著／與假設相反／相反但不顯著」；不足 52 週時結果是「資料不足」。要注意：
 
 - 這是「過去一起動」的程度，**不是預測**：本週的因子變化不代表下週的報酬。
 - 週資料以週五為界。台股週五收盤時美股還沒開盤，所以美股週五的變動會反映在台股的下一週；同週對齊會低估這類連動。

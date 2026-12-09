@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from twanalyst import progress
 from twanalyst.config import Config
 from twanalyst.factpack import FactPack, num, pct, pp
 from twanalyst.journal import label_for
@@ -182,6 +183,11 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
         out += [f"- 已驗證 {o['n']} 筆；平均 Brier {o['brier']:.3f}，基準率 Brier {o['base_brier']:.3f}，"
                 f"技能分數 {num(o.get('skill'), 2, True)}（> 0 代表勝過基準率）",
                 f"- 非中性判斷 {o['calls']} 筆，命中 {o['hits']} 筆；平均機率 {o['avg_prob']:.2f}，實際上漲比例 {o['up_rate']:.2f}"]
+        if o.get("n_vs_half"):
+            out += [f"- 其中 {o['n_vs_half']} 筆判斷當時還算不出基準率（歷史資料不足），是和固定 0.5 比較；"
+                    "0.5 是很寬鬆的比較對象，勝過它不代表勝過真正的基準率。"]
+        out += [f"- 各期間重疊（每週一份、每份看 {fp.horizon_weeks} 週），各標的也彼此連動，"
+                "所以獨立樣本比筆數少，筆數少時分數波動很大。"]
     else:
         out += [f"- 尚無到期可驗證的判斷（待驗證 {track.get('pending', 0)} 筆）。"]
     out += [""]
@@ -190,6 +196,10 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
     rows = [[st["source"], st["last_status"], st["last_run"] or "—", st["last_ok"] or "—", st["message"] or ""]
             for st in fp.source_status]
     out += [table(["來源", "最近狀態", "最近執行", "最近成功", "訊息"], rows), ""]
+    prog = s.get("progress")
+    if prog:
+        out += ["### 資料累積進度", "", table(progress.HEADERS, progress.table_rows(prog)), ""]
+        out += [f"- {n}" for n in progress.notes(prog)] + [""]
     warns = list(fp.warnings) + (validation.warnings if validation else [])
     if warns:
         out += ["<details><summary>警示（" + str(len(warns)) + "）</summary>", ""] + [f"- {w}" for w in warns] + ["", "</details>", ""]

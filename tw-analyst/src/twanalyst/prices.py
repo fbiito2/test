@@ -18,6 +18,7 @@ from datetime import date, timedelta
 import pandas as pd
 
 EVENT_PRIORITY = {"finmind": 0, "tpex_exright": 1, "twse_twt48u": 2}
+MIN_BASE_RATE_WINDOWS = 52  # 基準率至少要這麼多個（重疊的）視窗才計算
 
 
 @dataclass
@@ -158,8 +159,10 @@ def price_series(conn: sqlite3.Connection, code: str) -> PriceSeries:
     return compute_series(code, load_prices(conn, code), load_events(conn, code))
 
 
-def base_rate(ps: PriceSeries, horizon_weeks: int, lookback_weeks: int, min_windows: int = 52) -> tuple[float | None, int]:
-    """過去 lookback_weeks 週中，任一週五起算 horizon_weeks 週後還原報酬 > 0 的比例（重疊視窗）。"""
+def base_rate(ps: PriceSeries, horizon_weeks: int, lookback_weeks: int,
+              min_windows: int = MIN_BASE_RATE_WINDOWS) -> tuple[float | None, int]:
+    """最近最多 lookback_weeks 週中，任一週五起算 horizon_weeks 週後還原報酬 > 0 的比例（重疊視窗）。
+    回傳 (比例, 視窗數)；視窗數不足 min_windows 時比例為 None。"""
     w = ps.weekly_index()
     if w.dropna().empty:
         return None, 0

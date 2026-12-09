@@ -8,6 +8,10 @@ from urllib.parse import urlsplit
 
 import requests
 
+# 520–525 是 Cloudflare 回報它與來源主機之間的錯誤（例如 2026-12-09 櫃買中心 OpenAPI 曾回 525，
+# 十幾秒後再請求就正常），視為暫時性錯誤重試。
+RETRY_STATUSES = (429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525)
+
 
 class HttpError(RuntimeError):
     def __init__(self, url: str, status: int | None, message: str):
@@ -48,7 +52,7 @@ class HttpClient:
         self._last_request[host] = self.clock()
 
     def get(self, url: str, params: dict | None = None, headers: dict | None = None,
-            retry_statuses: Iterable[int] = (429, 500, 502, 503, 504),
+            retry_statuses: Iterable[int] = RETRY_STATUSES,
             max_retries: int | None = None) -> requests.Response:
         """GET；只對 retry_statuses 與連線錯誤重試，其他 4xx/5xx 直接拋出 HttpError。
         重試用盡時：最後一次是 HTTP 錯誤就帶該狀態碼，連線錯誤則 status 為 None。"""

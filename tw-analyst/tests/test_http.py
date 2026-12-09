@@ -49,6 +49,13 @@ def test_retries_connection_errors_then_succeeds():
     assert sleeps == [1.0]
 
 
+def test_cloudflare_origin_error_is_retried():
+    sleeps = []
+    c = make([FakeResp(525, "error code: 525"), FakeResp(200, "ok")], sleeps)
+    assert c.get("https://x.test/a").text == "ok"
+    assert sleeps == [1.0]
+
+
 def test_4xx_not_retried():
     sleeps = []
     c = make([FakeResp(403, "banned")], sleeps)

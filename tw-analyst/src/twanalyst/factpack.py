@@ -15,9 +15,9 @@ from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 
-from twanalyst import journal, signals
+from twanalyst import journal, progress, signals
 from twanalyst.config import Config
-from twanalyst.prices import PriceSeries, base_rate, price_series
+from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
 from twanalyst.sensitivity import SensitivityResult, run as run_sensitivity
 from twanalyst.signals import finite
 
@@ -319,12 +319,15 @@ def build(conn: sqlite3.Connection, cfg: Config, as_of: date) -> FactPack:
                     rel[k] = (a - b) if finite(a) and finite(b) else None
                 text += f"；相對 {bench}：1週 {pp(rel['1w'])}、4週 {pp(rel['4w'])}"
             idx = ps.daily["index"]
-            year = idx.loc[idx.index[-1] - pd.Timedelta(days=365):]
+            year_start = idx.index[-1] - pd.Timedelta(days=365)
+            year = idx.loc[year_start:]
             from_high = float(idx.iloc[-1] / year.max() - 1) if len(year) >= 120 else None
             if finite(from_high):
-                text += f"；距 52 週還原高點 {pct(from_high)}"
-            text += (f"；過去3年「4週後上漲」基準率 {pct(br, 0, False)}（{br_n} 個視窗）" if finite(br)
-                     else f"；基準率資料不足（{br_n} 個視窗）")
+                # 資料還不滿一年時，高點只涵蓋已收集的期間
+                span = "52 週" if idx.index[0] <= year_start else f"已收集的 {len(year)} 個交易日"
+                text += f"；距{span}還原高點 {pct(from_high)}"
+            text += (f"；「{horizon}週後上漲」基準率 {pct(br, 0, False)}（最近 {br_n} 個週五起算的重疊視窗）" if finite(br)
+                     else f"；基準率尚無（只有 {br_n} 個視窗，需 {MIN_BASE_RATE_WINDOWS} 個）")
             if ps.unadjusted_note:
                 text += f"。註：{ps.unadjusted_note}"
             fid = add("S", "target", text, t.code)
@@ -405,6 +408,16 @@ def build(conn: sqlite3.Connection, cfg: Config, as_of: date) -> FactPack:
             if row["code"] == r.code:
                 row["related_fact_ids"].append(fid)
 
+    # --- 資料累積進度與漏收的交易日 ---
+    prog = progress.accumulation(conn, cfg, series, results)
+    sections["progress"] = prog
+    for row in prog["targets"]:
+        if row["missing"]:
+            warnings.append(f"{row['name']}({row['code']}) 有 {len(row['missing'])} 個交易日沒有收盤價"
+                            f"（{progress.missing_text(row['missing'])}）：多半是那天沒有收集到"
+                            "（OpenAPI 只有當日快照，補不回來；個股暫停交易也會這樣）。"
+                            "跨過這些日子的報酬會合併成一段計算，期間若有除權息，還原可能不準確")
+
     # --- 過往判斷 ---
     track = journal.track_record(conn, band)
     prev = previous_report(conn)
@@ -413,6 +426,8 @@ def build(conn: sqlite3.Connection, cfg: Config, as_of: date) -> FactPack:
         text = (f"[紀錄] 已驗證 {o['n']} 筆判斷：平均 Brier {o['brier']:.3f}，基準率 Brier {o['base_brier']:.3f}"
                 f"（技能分數 {num(o['skill'], 2, True)}）；非中性判斷 {o['calls']} 筆、命中 {o['hits']} 筆；"
                 f"平均給出機率 {o['avg_prob']:.2f}，實際上漲比例 {o['up_rate']:.2f}")
+        if o.get("n_vs_half"):
+            text += f"；其中 {o['n_vs_half']} 筆當時沒有基準率，以 0.5 比較"
         add("J", "journal", text)
         for code, s in track["by_code"].items():
             if s["n"] >= 3:

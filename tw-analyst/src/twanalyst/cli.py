@@ -8,7 +8,7 @@ import json
 import sys
 from pathlib import Path
 
-from twanalyst import factpack, journal, store
+from twanalyst import factpack, journal, progress, store
 from twanalyst.collect import SOURCES, run_collect
 from twanalyst.config import ConfigError, load_config
 from twanalyst.context import Context, taipei_today
@@ -137,12 +137,17 @@ def cmd_status(args) -> int:
     print("\n資料涵蓋：")
     for src, n, lo, hi in conn.execute("SELECT source, COUNT(*), MIN(date), MAX(date) FROM series_obs GROUP BY source"):
         print(f"  {src:<11} {n:>8} 筆  {lo} ~ {hi}")
-    for code, n, lo, hi, srcs in conn.execute(
-            "SELECT code, COUNT(*), MIN(date), MAX(date), GROUP_CONCAT(DISTINCT source) FROM prices GROUP BY code"):
-        print(f"  股價 {code:<6} {n:>6} 筆  {lo} ~ {hi}（{srcs}）")
+    srcs = [r[0] for r in conn.execute("SELECT DISTINCT source FROM prices ORDER BY source")]
+    print(f"\n觀察標的的資料累積（價格來源：{'、'.join(srcs) or '尚無'}）：")
+    for line in progress.lines(progress.accumulation(conn, cfg)):
+        print(line)
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
     tr = journal.track_record(conn, band)
-    print(f"\n判斷：已驗證 {tr['overall']['n']} 筆，待驗證 {tr['pending']} 筆")
+    line = f"\n判斷：已驗證 {tr['overall']['n']} 筆，待驗證 {tr['pending']} 筆"
+    due = journal.next_due(conn)
+    if due:
+        line += f"；最早 {due} 期滿（收集到那天的收盤價之後，下次 report 或 score 會驗證）"
+    print(line)
     return 0
 
 
