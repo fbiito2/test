@@ -1,0 +1,93 @@
+"""判斷日誌：記錄每次報告的機率判斷，期滿後用還原報酬驗證，算 Brier 分數並與基準率比較。
+
+Brier = (p − y)²，y = 1 表示 4 週後還原報酬 > 0。越低越好。
+基準 Brier 用同一檔標的過去 3 年的 4 週上漲比例當作機率；技能分數 = 1 − Brier / 基準 Brier（> 0 代表勝過基準）。"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import date, timedelta
+
+from twanalyst import store
+from twanalyst.prices import price_series
+
+
+def label_for(prob: float, band: tuple[float, float]) -> str:
+    lo, hi = band
+    if prob >= hi:
+        return "偏多"
+    if prob <= lo:
+        return "偏空"
+    return "中性"
+
+
+def record_predictions(conn: sqlite3.Connection, report_id: int, preds: list[dict], horizon_weeks: int) -> int:
+    """preds：[{code, prob_up, base_rate, start_date}]；start_date 為報告時該標的最後一個收盤日。"""
+    n = 0
+    for p in preds:
+        if not p.get("start_date"):
+            continue
+        conn.execute("INSERT OR REPLACE INTO predictions(report_id, code, prob_up, base_rate, start_date, horizon_days) "
+                     "VALUES (?,?,?,?,?,?)",
+                     (report_id, p["code"], float(p["prob_up"]), p.get("base_rate"), p["start_date"],
+                      int(horizon_weeks) * 7))
+        n += 1
+    conn.commit()
+    return n
+
+
+def score_pending(conn: sqlite3.Connection, today: date | None = None) -> list[dict]:
+    rows = conn.execute("SELECT * FROM predictions WHERE scored_at IS NULL ORDER BY start_date").fetchall()
+    cache = {}
+    scored = []
+    for r in rows:
+        start = date.fromisoformat(r["start_date"])
+        end = start + timedelta(days=int(r["horizon_days"]))
+        if r["code"] not in cache:
+            cache[r["code"]] = price_series(conn, r["code"])
+        ps = cache[r["code"]]
+        if ps.last_date is None or ps.last_date < end:
+            continue  # 尚未到期或資料還沒更新到期滿日
+        ret = ps.ret_between(start, end)
+        if ret is None:
+            continue
+        y = 1 if ret > 0 else 0
+        p = float(r["prob_up"])
+        b = r["base_rate"] if r["base_rate"] is not None else 0.5
+        brier, base_brier = (p - y) ** 2, (b - y) ** 2
+        conn.execute("UPDATE predictions SET end_date=?, outcome_return=?, outcome_up=?, brier=?, base_brier=?, scored_at=? "
+                     "WHERE report_id=? AND code=?",
+                     (end.isoformat(), ret, y, brier, base_brier, store.utcnow(), r["report_id"], r["code"]))
+        scored.append({"report_id": r["report_id"], "code": r["code"], "prob_up": p, "return": ret, "up": y,
+                       "brier": brier, "base_brier": base_brier})
+    conn.commit()
+    return scored
+
+
+def _summary(rows: list[sqlite3.Row], band: tuple[float, float]) -> dict:
+    n = len(rows)
+    if n == 0:
+        return {"n": 0}
+    brier = sum(r["brier"] for r in rows) / n
+    base = sum(r["base_brier"] for r in rows) / n
+    calls = [r for r in rows if label_for(r["prob_up"], band) != "中性"]
+    hits = sum(1 for r in calls if (r["prob_up"] > 0.5) == bool(r["outcome_up"]))
+    avg_p = sum(r["prob_up"] for r in rows) / n
+    up_rate = sum(r["outcome_up"] for r in rows) / n
+    return {"n": n, "brier": brier, "base_brier": base, "skill": (1 - brier / base) if base > 0 else None,
+            "calls": len(calls), "hits": hits, "avg_prob": avg_p, "up_rate": up_rate}
+
+
+def track_record(conn: sqlite3.Connection, band: tuple[float, float]) -> dict:
+    rows = conn.execute("SELECT * FROM predictions WHERE scored_at IS NOT NULL").fetchall()
+    out = {"overall": _summary(rows, band), "by_code": {}}
+    for code in sorted({r["code"] for r in rows}):
+        out["by_code"][code] = _summary([r for r in rows if r["code"] == code], band)
+    out["pending"] = conn.execute("SELECT COUNT(*) AS n FROM predictions WHERE scored_at IS NULL").fetchone()["n"]
+    return out
+
+
+def recent_scored(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+    rows = conn.execute("SELECT p.*, r.as_of FROM predictions p JOIN reports r ON r.id=p.report_id "
+                        "WHERE p.scored_at IS NOT NULL ORDER BY p.end_date DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]

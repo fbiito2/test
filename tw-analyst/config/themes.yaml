@@ -1,0 +1,35 @@
+# GDELT DOC 2.0 新聞主題。query 語法見 https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/
+# - 片語用雙引號；OR 必須包在括號內；括號外的詞為 AND。
+# - GDELT 會把 65 種語言的報導機器翻譯後一起搜尋，所以英文查詢也涵蓋中文媒體。
+# - sourcecountry:taiwan 只看台灣媒體。
+themes:
+  - key: ai_semis
+    label: "AI 晶片與資料中心需求"
+    query: '("AI chips" OR "AI servers" OR "data center" OR "AI capex")'
+  - key: export_controls
+    label: "晶片出口管制"
+    query: '("export controls" OR "entity list" OR "chip ban")'
+  - key: taiwan_strait
+    label: "台海情勢"
+    query: 'Taiwan ("Taiwan Strait" OR "military drills" OR blockade)'
+  - key: us_tariffs
+    label: "美國關稅"
+    query: '(tariff OR tariffs) (Taiwan OR semiconductor OR semiconductors)'
+  - key: fed_policy
+    label: "聯準會利率政策"
+    query: '"Federal Reserve" ("rate cut" OR "rate hike" OR "interest rates")'
+  - key: china_economy
+    label: "中國經濟"
+    query: '("Chinese economy" OR "China economy" OR "China stimulus")'
+  - key: global_recession
+    label: "全球衰退疑慮"
+    query: '(recession OR "economic slowdown")'
+  - key: shipping
+    label: "航運與運價"
+    query: '("freight rates" OR "shipping rates" OR "container shipping")'
+  - key: tsmc
+    label: "台積電相關報導"
+    query: 'TSMC'
+  - key: tw_market_media
+    label: "台灣媒體股市報導"
+    query: 'sourcecountry:taiwan (stocks OR "stock market" OR TAIEX)'

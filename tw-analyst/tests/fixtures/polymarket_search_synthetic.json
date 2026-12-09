@@ -1,0 +1,33 @@
+{
+ "events": [
+  {
+   "id": "900001", "slug": "synthetic-event-a", "title": "Synthetic event A", "active": true, "closed": false,
+   "markets": [
+    {"id": "1001", "question": "Synthetic question A1?", "outcomes": "[\"Yes\", \"No\"]",
+     "outcomePrices": "[\"0.25\", \"0.75\"]", "volumeNum": 250000.0, "active": true, "closed": false,
+     "endDate": "2027-01-01T04:59:00Z", "oneWeekPriceChange": 0.03},
+    {"id": "1002", "question": "Synthetic question A2 (low volume)?", "outcomes": "[\"Yes\", \"No\"]",
+     "outcomePrices": "[\"0.40\", \"0.60\"]", "volumeNum": 500.0, "active": true, "closed": false,
+     "endDate": "2027-06-30T04:00:00Z"},
+    {"id": "1003", "question": "Synthetic question A3 (closed)?", "outcomes": "[\"Yes\", \"No\"]",
+     "outcomePrices": "[\"1\", \"0\"]", "volumeNum": 900000.0, "active": true, "closed": true,
+     "endDate": "2026-01-01T00:00:00Z"}
+   ]
+  },
+  {
+   "id": "900002", "slug": "synthetic-event-b-closed", "title": "Synthetic closed event", "active": true, "closed": true,
+   "markets": [
+    {"id": "2001", "question": "Synthetic resolved question?", "outcomes": "[\"Yes\", \"No\"]",
+     "outcomePrices": "[\"0\", \"1\"]", "volumeNum": 5000000.0, "active": true, "closed": true}
+   ]
+  },
+  {
+   "id": "900003", "slug": "synthetic-event-c", "title": "Synthetic non-binary event", "active": true, "closed": false,
+   "markets": [
+    {"id": "3001", "question": "Synthetic up or down?", "outcomes": "[\"Up\", \"Down\"]",
+     "outcomePrices": "[\"0.5\", \"0.5\"]", "volumeNum": 300000.0, "active": true, "closed": false}
+   ]
+  }
+ ],
+ "pagination": {"hasMore": false, "totalResults": 3}
+}

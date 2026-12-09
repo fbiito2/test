@@ -1,0 +1,106 @@
+"""用歷史週資料檢驗曝險假設：標的週報酬對因子週變化做單變數迴歸（同週、非預測）。
+
+結果只說明「過去同一週內，兩者一起動的方向與強度」，不代表因子可以預測下一週。"""
+
+from __future__ import annotations
+
+import math
+import sqlite3
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from twanalyst.config import Config, Factor, Hypothesis
+from twanalyst.prices import PriceSeries
+from twanalyst.signals import load_series
+
+
+@dataclass
+class SensitivityResult:
+    code: str
+    factor: str
+    factor_label: str
+    sign: int
+    mechanism: str
+    n: int
+    beta: float | None
+    t: float | None
+    corr: float | None
+    verdict: str
+    latest_factor_change: float | None
+    latest_week: str | None
+
+
+def factor_weekly(conn: sqlite3.Connection, f: Factor) -> pd.Series:
+    s = load_series(conn, f.source, f.series)
+    if s.empty:
+        return s
+    r = s.resample("W-FRI")
+    w = r.last() if f.agg == "last" else r.mean() if f.agg == "mean" else r.sum(min_count=1)
+    if f.transform == "diff":
+        x = w.diff()
+    elif f.transform == "pct":
+        x = w / w.shift(1) - 1
+    else:
+        x = w
+    return x.replace([np.inf, -np.inf], np.nan).dropna()
+
+
+def ols(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float] | None:
+    """回傳 (beta, t, corr)；樣本不足或 x 沒有變異時回傳 None。"""
+    n = len(x)
+    if n < 3:
+        return None
+    xm, ym = x.mean(), y.mean()
+    sxx = float(((x - xm) ** 2).sum())
+    syy = float(((y - ym) ** 2).sum())
+    if sxx == 0 or syy == 0:
+        return None
+    beta = float(((x - xm) * (y - ym)).sum() / sxx)
+    alpha = ym - beta * xm
+    resid = y - alpha - beta * x
+    s2 = float((resid ** 2).sum()) / (n - 2)
+    se = math.sqrt(s2 / sxx) if s2 > 0 else 0.0
+    t = beta / se if se > 0 else math.copysign(math.inf, beta)
+    corr = float(((x - xm) * (y - ym)).sum() / math.sqrt(sxx * syy))
+    return beta, float(t), corr
+
+
+def verdict(sign: int, beta: float | None, t: float | None, n: int, min_n: int) -> str:
+    if n < min_n or beta is None or t is None:
+        return "資料不足"
+    significant = abs(t) >= 2
+    if sign == 0:
+        return ("資料顯示正向" if beta > 0 else "資料顯示負向") + ("（顯著）" if significant else "（不顯著）")
+    if sign * beta > 0:
+        return "支持" if significant else "方向一致但不顯著"
+    return "與假設相反" if significant else "相反但不顯著"
+
+
+def run(conn: sqlite3.Connection, cfg: Config, series: dict[str, PriceSeries]) -> list[SensitivityResult]:
+    lookback = int(cfg.s("lookback_weeks", default=156))
+    min_n = int(cfg.s("min_weeks_for_sensitivity", default=52))
+    cache: dict[str, pd.Series] = {}
+    out: list[SensitivityResult] = []
+    for h in cfg.hypotheses:
+        f = cfg.factors[h.factor]
+        if f.key not in cache:
+            cache[f.key] = factor_weekly(conn, f)
+        x_all = cache[f.key]
+        ps = series.get(h.code)
+        y_all = ps.weekly_returns() if ps is not None else pd.Series(dtype=float)
+        latest = float(x_all.iloc[-1]) if not x_all.empty else None
+        latest_week = x_all.index[-1].date().isoformat() if not x_all.empty else None
+        df = pd.concat({"x": x_all, "y": y_all}, axis=1).dropna().iloc[-lookback:]
+        res = ols(df["x"].to_numpy(), df["y"].to_numpy()) if len(df) >= 3 else None
+        beta, t, corr = res if res else (None, None, None)
+        out.append(SensitivityResult(code=h.code, factor=f.key, factor_label=f.label, sign=h.sign,
+                                     mechanism=h.mechanism, n=len(df), beta=beta, t=t, corr=corr,
+                                     verdict=verdict(h.sign, beta, t, len(df), min_n),
+                                     latest_factor_change=latest, latest_week=latest_week))
+    return out
+
+
+def hypothesis_for(cfg: Config, code: str) -> list[Hypothesis]:
+    return [h for h in cfg.hypotheses if h.code == code]

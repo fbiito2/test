@@ -1,0 +1,58 @@
+[
+ {
+  "Date": "1151209",
+  "Investor": "外資及陸資合計",
+  "PurchaseAmount": "50110745278",
+  "SaleAmount": "51918551320",
+  "Net": "-1807806042"
+ },
+ {
+  "Date": "1151209",
+  "Investor": "　外資及陸資(不含自營商)",
+  "PurchaseAmount": "50110745278",
+  "SaleAmount": "51918551320",
+  "Net": "-1807806042"
+ },
+ {
+  "Date": "1151209",
+  "Investor": "　外資自營商",
+  "PurchaseAmount": "0",
+  "SaleAmount": "0",
+  "Net": "0"
+ },
+ {
+  "Date": "1151209",
+  "Investor": "投信",
+  "PurchaseAmount": "3972576789",
+  "SaleAmount": "1577156192",
+  "Net": "2395420597"
+ },
+ {
+  "Date": "1151209",
+  "Investor": "自營商合計",
+  "PurchaseAmount": "2608279726",
+  "SaleAmount": "2915215979",
+  "Net": "-306936253"
+ },
+ {
+  "Date": "1151209",
+  "Investor": "　自營商(自行買賣)",
+  "PurchaseAmount": "1215130595",
+  "SaleAmount": "1286839959",
+  "Net": "-71709364"
+ },
+ {
+  "Date": "1151209",
+  "Investor": "　自營商(避險)",
+  "PurchaseAmount": "1393149131",
+  "SaleAmount": "1628376020",
+  "Net": "-235226889"
+ },
+ {
+  "Date": "1151209",
+  "Investor": "三大法人合計*",
+  "PurchaseAmount": "56691601793",
+  "SaleAmount": "56410923491",
+  "Net": "280678302"
+ }
+]

@@ -1,0 +1,68 @@
+# 一般設定。可另建 settings.local.yaml 覆蓋部分欄位（字典逐鍵合併、清單整個取代；.local.yaml 不會進 git）。
+
+# AI 彙整（每週報告）
+# model：Claude 模型 ID。請在 settings.local.yaml 填寫，或設定環境變數 TWANALYST_MODEL（優先）。
+model: ""
+effort: high                # low | medium | high | xhigh | max
+max_tokens: 64000
+use_server_fallback: true   # 模型因安全分類器拒答時，由伺服器改用建議的備援模型重跑（fallbacks: "default"）
+# 估算費用用（美元／百萬 tokens）。依你選的模型的官方定價填寫；留空則只顯示 token 數。
+pricing_usd_per_mtok:
+  input: null
+  output: null
+
+# 判斷與驗證
+horizon_weeks: 4            # 每個判斷的驗證期間：4 週後看還原報酬是否 > 0
+benchmark: "0050"           # 「相對大盤」比較用的標的代號（須在觀察清單中）
+lookback_weeks: 156         # 基準率與歷史敏感度使用的週數（約 3 年）
+min_weeks_for_sensitivity: 52
+neutral_band: [0.45, 0.55]  # 機率落在此區間標為「中性」，不列入命中率
+
+# 實際送出的 User-Agent 為「python-requests/版本 + 這個字串」（FRED 不回應開頭不認得的 User-Agent）
+user_agent: "tw-analyst/0.1 (personal research tool)"
+
+gdelt:
+  min_interval_seconds: 6     # GDELT 回應 429 時要求「每 5 秒最多一次」
+  timeline_timespan: "3m"     # DOC API 只能查最近 3 個月；每次收集都會存進資料庫，歷史會逐漸累積
+  artlist_timespan: "7d"
+  artlist_max: 8
+  max_retries: 2              # 每個請求遇到 429／無回應時最多重試幾次
+  stop_after_throttled_themes: 2  # 連續這麼多個主題被限流就停止本次 GDELT 收集（0 = 不停止）
+
+finmind:
+  token_env: FINMIND_TOKEN    # 從環境變數讀 token；未設定時略過 FinMind
+  backfill_start: "2019-01-01"
+  min_interval_seconds: 1.0
+
+twse_tpex:
+  min_interval_seconds: 1.0
+
+ptt:
+  enabled: false              # 預設關閉；開啟前請先讀 README 的「PTT」一節
+  board: Stock
+  pages: 5
+  min_interval_seconds: 3
+
+polymarket:
+  queries: ["taiwan", "fed rate", "tariff", "recession", "semiconductor"]
+  pinned_event_slugs: []      # 想固定追蹤的事件 slug（網址 polymarket.com/event/<slug>）
+  min_volume: 100000          # 市場累計成交量（volumeNum）低於此值不納入
+  max_markets_per_query: 6
+  max_markets_per_event: 2    # 多選項事件（例如「降息幾次」）只留成交量最大的幾個，並略過機率 < 1% 的選項
+
+# FRED 序列（daily：看週/月變化；monthly：看最新一期與年增）
+fred_series:
+  - {id: DGS10,        label: "美國10年期公債殖利率", unit: "%",        transform: diff, freq: daily}
+  - {id: DGS2,         label: "美國2年期公債殖利率",  unit: "%",        transform: diff, freq: daily}
+  - {id: T10Y2Y,       label: "美債10年減2年利差",    unit: "百分點",   transform: diff, freq: daily}
+  - {id: DFF,          label: "聯邦資金有效利率",     unit: "%",        transform: diff, freq: daily}
+  - {id: VIXCLS,       label: "VIX 波動率指數",       unit: "點",       transform: diff, freq: daily}
+  - {id: NASDAQCOM,    label: "那斯達克綜合指數",     unit: "點",       transform: pct,  freq: daily}
+  - {id: DCOILBRENTEU, label: "布蘭特原油價格",       unit: "美元/桶",  transform: pct,  freq: daily}
+  - {id: DTWEXBGS,     label: "美元廣義貿易加權指數", unit: "指數",     transform: pct,  freq: daily}
+  - {id: DEXTAUS,      label: "美元兌新台幣（台幣/美元）", unit: "TWD", transform: pct, freq: daily}
+  - {id: USEPUINDXD,   label: "美國經濟政策不確定性（7日平均）", unit: "指數", transform: diff, freq: daily, smooth_days: 7}
+  - {id: CPIAUCSL,     label: "美國 CPI（季調）",     unit: "指數",     transform: pct,  freq: monthly}
+  - {id: UNRATE,       label: "美國失業率",           unit: "%",        transform: diff, freq: monthly}
+  - {id: PAYEMS,       label: "美國非農就業人數",     unit: "千人",     transform: diff, freq: monthly}
+  - {id: INDPRO,       label: "美國工業生產指數",     unit: "指數",     transform: pct,  freq: monthly}

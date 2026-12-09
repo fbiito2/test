@@ -1,0 +1,26 @@
+[
+ {
+  "Date": "1151208",
+  "Code": "1101",
+  "Name": "台泥",
+  "PEratio": "69.71",
+  "DividendYield": "3.28",
+  "PBratio": "0.78"
+ },
+ {
+  "Date": "1151208",
+  "Code": "2330",
+  "Name": "台積電",
+  "PEratio": "21.68",
+  "DividendYield": "1.03",
+  "PBratio": "7.89"
+ },
+ {
+  "Date": "1151208",
+  "Code": "2881",
+  "Name": "富邦金",
+  "PEratio": "12.45",
+  "DividendYield": "3.39",
+  "PBratio": "1.46"
+ }
+]

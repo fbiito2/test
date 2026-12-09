@@ -1,0 +1,21 @@
+# 觀察清單「範例」——請換成你自己的標的。
+# 建議複製成 watchlist.local.yaml 再修改（.local.yaml 不會進 git，因為這個 repo 是公開的）。
+#
+# 欄位：
+#   code     證券代號（已用證交所／櫃買中心 OpenAPI 核對代號與名稱）
+#   market   twse（上市）或 tpex（上櫃）
+#   kind     stock 或 etf
+#   aliases  在 PTT 標題比對提及次數用的別名（只在開啟 PTT 時使用；避免太短或有其他意思的別名，會誤判）
+#   themes   與此標的相關的 GDELT 新聞主題（對應 themes.yaml 的 key），給 AI 參考
+# 代號一律加引號：YAML 會把未加引號的 0050 讀成數字。
+targets:
+  - {code: "0050",  name: "元大台灣50",     market: twse, kind: etf,   aliases: ["台灣50"],          themes: [fed_policy, tw_market_media, global_recession]}
+  - {code: "2330",  name: "台積電",         market: twse, kind: stock, aliases: ["台積電", "TSMC"],  themes: [ai_semis, export_controls, taiwan_strait, us_tariffs, tsmc]}
+  - {code: "2317",  name: "鴻海",           market: twse, kind: stock, aliases: ["鴻海"],            themes: [ai_semis, us_tariffs, china_economy]}
+  - {code: "2454",  name: "聯發科",         market: twse, kind: stock, aliases: ["聯發科", "發哥"],   themes: [ai_semis, export_controls, china_economy]}
+  - {code: "2382",  name: "廣達",           market: twse, kind: stock, aliases: ["廣達"],            themes: [ai_semis, us_tariffs]}
+  - {code: "2308",  name: "台達電",         market: twse, kind: stock, aliases: ["台達電"],          themes: [ai_semis, us_tariffs]}
+  - {code: "2881",  name: "富邦金",         market: twse, kind: stock, aliases: ["富邦金"],          themes: [fed_policy, global_recession]}
+  - {code: "2603",  name: "長榮",           market: twse, kind: stock, aliases: ["長榮"],            themes: [shipping, us_tariffs, global_recession]}
+  - {code: "00878", name: "國泰永續高股息", market: twse, kind: etf,   aliases: ["00878"],           themes: [fed_policy, tw_market_media]}
+  - {code: "6488",  name: "環球晶",         market: tpex, kind: stock, aliases: ["環球晶"],          themes: [ai_semis, us_tariffs]}

@@ -1,0 +1,50 @@
+[
+ {
+  "Date": "1151201",
+  "TradeVolume": "12604360605",
+  "TradeValue": "1042833122430",
+  "Transaction": "4524685",
+  "TAIEX": "41540.04",
+  "Change": "420.49"
+ },
+ {
+  "Date": "1151202",
+  "TradeVolume": "12388029881",
+  "TradeValue": "1022452984539",
+  "Transaction": "4783403",
+  "TAIEX": "41252.01",
+  "Change": "-288.03"
+ },
+ {
+  "Date": "1151203",
+  "TradeVolume": "10118164570",
+  "TradeValue": "783412230305",
+  "Transaction": "3662339",
+  "TAIEX": "42043.09",
+  "Change": "791.08"
+ },
+ {
+  "Date": "1151204",
+  "TradeVolume": "10774189769",
+  "TradeValue": "883371748830",
+  "Transaction": "4398910",
+  "TAIEX": "40963.46",
+  "Change": "-1079.63"
+ },
+ {
+  "Date": "1151207",
+  "TradeVolume": "11237020272",
+  "TradeValue": "691408209105",
+  "Transaction": "4599374",
+  "TAIEX": "38886.28",
+  "Change": "-2077.18"
+ },
+ {
+  "Date": "1151208",
+  "TradeVolume": "8514500954",
+  "TradeValue": "629935291773",
+  "Transaction": "3114756",
+  "TAIEX": "38976.81",
+  "Change": "90.53"
+ }
+]

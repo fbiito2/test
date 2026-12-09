@@ -1,0 +1,25 @@
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable
+
+from twanalyst.config import Config
+from twanalyst.http import HttpClient
+
+# 台灣不實施日光節約時間，固定 UTC+8（避免 Windows 缺少時區資料庫的問題）。
+TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")
+
+
+def taipei_today() -> date:
+    return datetime.now(TAIPEI).date()
+
+
+@dataclass
+class Context:
+    cfg: Config
+    conn: sqlite3.Connection
+    http: HttpClient
+    today: date = field(default_factory=taipei_today)
+    log: Callable[[str], None] = print

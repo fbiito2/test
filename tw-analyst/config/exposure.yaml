@@ -1,0 +1,72 @@
+# 曝險地圖：國際／台灣變數（factor）→ 標的的「假設」傳導方向。
+# 這些全部是待驗證的假設，不是事實。程式會用歷史週資料做單變數迴歸（週報酬 ~ 因子週變化），
+# 把結果標成「資料支持／方向一致但不顯著／與假設相反／資料不足」，寫進報告並交給 AI。
+#
+# factors:
+#   source     fred | gpr | finmind
+#   series     資料庫中的序列代號
+#   transform  diff（差值）| pct（變動率）| level（原值）
+#   agg        週資料取法：last（週五值）| mean（週平均）| sum（週加總）
+# hypotheses:
+#   sign  +1：因子上升時標的傾向上漲；-1：傾向下跌；0：方向不確定，交給資料判斷
+factors:
+  us10y:        {label: "美國10年期殖利率週變化（百分點）", source: fred,    series: DGS10,        transform: diff,  agg: last}
+  usd_twd:      {label: "美元兌台幣週變化率（正值＝台幣貶值）", source: fred, series: DEXTAUS,      transform: pct,   agg: last}
+  vix:          {label: "VIX 週變化（點）",                 source: fred,    series: VIXCLS,       transform: diff,  agg: last}
+  nasdaq:       {label: "那斯達克週報酬",                   source: fred,    series: NASDAQCOM,    transform: pct,   agg: last}
+  oil:          {label: "布蘭特油價週變化率",               source: fred,    series: DCOILBRENTEU, transform: pct,   agg: last}
+  usd_broad:    {label: "美元指數週變化率",                 source: fred,    series: DTWEXBGS,     transform: pct,   agg: last}
+  epu:          {label: "美國政策不確定性（週平均）變化",   source: fred,    series: USEPUINDXD,   transform: diff,  agg: mean}
+  gprd:         {label: "全球地緣政治風險（週平均）變化",   source: gpr,     series: GPRD,         transform: diff,  agg: mean}
+  foreign_flow: {label: "外資買賣超週加總（FinMind 原始單位）", source: finmind, series: "inst:Foreign_Investor:net", transform: level, agg: sum}
+  margin:       {label: "融資餘額（金額）週變化率",         source: finmind, series: "margin:MarginPurchaseMoney:TodayBalance", transform: pct, agg: last}
+
+hypotheses:
+  "0050":
+    - {factor: nasdaq,       sign: 1,  mechanism: "美國科技股走勢與台股權值股連動"}
+    - {factor: us10y,        sign: -1, mechanism: "美債殖利率上升壓縮股票評價"}
+    - {factor: vix,          sign: -1, mechanism: "全球避險情緒升高時資金撤出新興市場"}
+    - {factor: foreign_flow, sign: 1,  mechanism: "外資買超推升大型權值股"}
+    - {factor: usd_twd,      sign: -1, mechanism: "台幣貶值常伴隨外資匯出"}
+    - {factor: gprd,         sign: -1, mechanism: "地緣政治風險升高壓抑風險資產"}
+  "2330":
+    - {factor: nasdaq,       sign: 1,  mechanism: "美國科技股反映 AI／半導體需求與風險偏好"}
+    - {factor: us10y,        sign: -1, mechanism: "利率上升壓縮成長股評價"}
+    - {factor: vix,          sign: -1, mechanism: "避險情緒升高時外資先賣流動性最好的權值股"}
+    - {factor: foreign_flow, sign: 1,  mechanism: "外資持股比重高，買賣超直接影響股價"}
+    - {factor: usd_twd,      sign: 0,  mechanism: "台幣貶值使美元營收換算增加，但也常伴隨外資匯出，方向不定"}
+    - {factor: gprd,         sign: -1, mechanism: "台海與全球地緣風險升高時折價"}
+  "2317":
+    - {factor: nasdaq,       sign: 1,  mechanism: "AI 伺服器與消費電子需求連動美國科技股"}
+    - {factor: vix,          sign: -1, mechanism: "避險情緒升高壓抑電子股"}
+    - {factor: usd_twd,      sign: 0,  mechanism: "匯率對營收換算與外資流向影響方向相反"}
+    - {factor: foreign_flow, sign: 1,  mechanism: "外資買賣超影響大型電子股"}
+  "2454":
+    - {factor: nasdaq,       sign: 1,  mechanism: "IC 設計股與美國半導體股連動"}
+    - {factor: us10y,        sign: -1, mechanism: "利率上升壓縮成長股評價"}
+    - {factor: vix,          sign: -1, mechanism: "避險情緒升高壓抑科技股"}
+    - {factor: foreign_flow, sign: 1,  mechanism: "外資買賣超影響大型權值股"}
+  "2382":
+    - {factor: nasdaq,       sign: 1,  mechanism: "AI 伺服器需求連動美國雲端與科技股"}
+    - {factor: us10y,        sign: -1, mechanism: "利率上升壓縮題材股評價"}
+    - {factor: vix,          sign: -1, mechanism: "避險情緒升高壓抑高評價電子股"}
+  "2308":
+    - {factor: nasdaq,       sign: 1,  mechanism: "資料中心電源需求連動美國科技股"}
+    - {factor: us10y,        sign: -1, mechanism: "利率上升壓縮成長股評價"}
+    - {factor: vix,          sign: -1, mechanism: "避險情緒升高壓抑科技股"}
+  "2881":
+    - {factor: us10y,        sign: 0,  mechanism: "利率上升提高再投資收益，但債券評價可能下降，方向不定"}
+    - {factor: vix,          sign: -1, mechanism: "股市波動影響壽險投資收益"}
+    - {factor: usd_twd,      sign: 0,  mechanism: "海外資產匯兌影響依避險比例而定，方向不定"}
+    - {factor: foreign_flow, sign: 1,  mechanism: "外資買賣超影響金融權值股"}
+  "2603":
+    - {factor: oil,          sign: 0,  mechanism: "油價上升增加燃料成本，但也可能反映需求轉強，方向不定"}
+    - {factor: vix,          sign: -1, mechanism: "全球景氣疑慮影響貨運需求預期"}
+    - {factor: usd_broad,    sign: 0,  mechanism: "美元強弱與全球貿易量關係不定"}
+  "00878":
+    - {factor: us10y,        sign: -1, mechanism: "殖利率上升降低高股息資產的相對吸引力"}
+    - {factor: vix,          sign: -1, mechanism: "避險情緒升高壓抑股票資產"}
+  "6488":
+    - {factor: nasdaq,       sign: 1,  mechanism: "矽晶圓需求連動半導體景氣"}
+    - {factor: vix,          sign: -1, mechanism: "避險情緒升高壓抑中小型科技股"}
+    - {factor: usd_twd,      sign: 0,  mechanism: "匯率對營收換算與外資流向影響方向相反"}

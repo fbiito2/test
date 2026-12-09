@@ -1,0 +1,44 @@
+[
+ {
+  "Date": "1151208",
+  "Code": "00400A",
+  "Name": "主動國泰動能高息",
+  "Exdividend": "息",
+  "StockDividendRatio": "",
+  "SubscriptionRatio": "",
+  "SubscriptionPricePerShare": "",
+  "CashDividend": "0.060000",
+  "SharesOffered": "",
+  "SharesEmpOwner": "",
+  "SharesholderOwner": "",
+  "StockHoldingRatio": ""
+ },
+ {
+  "Date": "1151222",
+  "Code": "1727",
+  "Name": "中華化",
+  "Exdividend": "權",
+  "StockDividendRatio": "",
+  "SubscriptionRatio": "0.10779602",
+  "SubscriptionPricePerShare": "尚未公告",
+  "CashDividend": "0",
+  "SharesOffered": "1380000.00",
+  "SharesEmpOwner": "1380000.00",
+  "SharesholderOwner": "11040000.00",
+  "StockHoldingRatio": "86.23682261"
+ },
+ {
+  "Date": "1151210",
+  "Code": "2330",
+  "Name": "台積電",
+  "Exdividend": "息",
+  "StockDividendRatio": "",
+  "SubscriptionRatio": "",
+  "SubscriptionPricePerShare": "",
+  "CashDividend": "7.000001",
+  "SharesOffered": "",
+  "SharesEmpOwner": "",
+  "SharesholderOwner": "",
+  "StockHoldingRatio": ""
+ }
+]

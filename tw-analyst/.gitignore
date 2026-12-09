@@ -1,0 +1,12 @@
+# 本機資料與報告（含 FinMind 原始資料與個人判斷，不可散布）
+data/
+reports/
+# 個人設定覆蓋檔（例如自己的觀察清單）
+config/*.local.yaml
+.env
+
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/

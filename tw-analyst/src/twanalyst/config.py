@@ -1,0 +1,216 @@
+"""讀取 config/*.yaml（可用 *.local.yaml 覆蓋），轉成有型別的設定物件。"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+MARKETS = {"twse", "tpex"}
+KINDS = {"stock", "etf"}
+TRANSFORMS = {"diff", "pct", "level"}
+AGGS = {"last", "mean", "sum"}
+# 因子的 source 對應資料庫 series_obs.source（見 store.py）。
+FACTOR_SOURCES = {"fred", "gpr", "finmind", "twse", "tpex", "gdelt", "polymarket", "ptt"}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def deep_merge(base: Any, override: Any) -> Any:
+    """字典逐鍵合併（override 優先）；其他型別（含清單）整個取代。"""
+    if isinstance(base, dict) and isinstance(override, dict):
+        out = dict(base)
+        for k, v in override.items():
+            out[k] = deep_merge(base[k], v) if k in base else v
+        return out
+    return override
+
+
+def load_yaml(config_dir: Path, name: str) -> dict:
+    data: dict = {}
+    base_path = config_dir / f"{name}.yaml"
+    local_path = config_dir / f"{name}.local.yaml"
+    if base_path.exists():
+        data = yaml.safe_load(base_path.read_text(encoding="utf-8")) or {}
+    if local_path.exists():
+        local = yaml.safe_load(local_path.read_text(encoding="utf-8")) or {}
+        data = deep_merge(data, local)
+    return data
+
+
+def _code(value: Any, where: str) -> str:
+    # YAML 會把未加引號的 0050 讀成八進位整數 40，因此代號一律要求是字串。
+    if not isinstance(value, str):
+        raise ConfigError(f"{where}：證券代號必須加引號寫成字串（例如 \"0050\"），讀到的是 {value!r}")
+    return value.strip()
+
+
+@dataclass(frozen=True)
+class Target:
+    code: str
+    name: str
+    market: str
+    kind: str
+    aliases: tuple[str, ...] = ()
+    themes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Theme:
+    key: str
+    label: str
+    query: str
+
+
+@dataclass(frozen=True)
+class FredSeries:
+    id: str
+    label: str
+    unit: str
+    transform: str
+    freq: str
+    smooth_days: int | None = None
+
+
+@dataclass(frozen=True)
+class Factor:
+    key: str
+    label: str
+    source: str
+    series: str
+    transform: str
+    agg: str
+
+
+@dataclass(frozen=True)
+class Hypothesis:
+    code: str
+    factor: str
+    sign: int
+    mechanism: str
+
+
+@dataclass
+class Config:
+    config_dir: Path
+    data_dir: Path
+    reports_dir: Path
+    settings: dict
+    targets: list[Target]
+    themes: list[Theme]
+    fred_series: list[FredSeries]
+    factors: dict[str, Factor]
+    hypotheses: list[Hypothesis]
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "twanalyst.db"
+
+    @property
+    def model(self) -> str:
+        return (os.environ.get("TWANALYST_MODEL") or self.settings.get("model") or "").strip()
+
+    def target(self, code: str) -> Target:
+        for t in self.targets:
+            if t.code == code:
+                return t
+        raise KeyError(code)
+
+    def target_codes(self, market: str | None = None) -> list[str]:
+        return [t.code for t in self.targets if market is None or t.market == market]
+
+    def s(self, *keys: str, default: Any = None) -> Any:
+        """巢狀取設定值：cfg.s("gdelt", "artlist_max")。"""
+        cur: Any = self.settings
+        for k in keys:
+            if not isinstance(cur, dict) or k not in cur:
+                return default
+            cur = cur[k]
+        return cur
+
+
+def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
+                reports_dir: Path | None = None) -> Config:
+    config_dir = Path(config_dir or PROJECT_ROOT / "config")
+    data_dir = Path(data_dir or PROJECT_ROOT / "data")
+    reports_dir = Path(reports_dir or PROJECT_ROOT / "reports")
+    warnings: list[str] = []
+
+    settings = load_yaml(config_dir, "settings")
+    wl = load_yaml(config_dir, "watchlist")
+    th = load_yaml(config_dir, "themes")
+    ex = load_yaml(config_dir, "exposure")
+
+    themes = [Theme(key=str(t["key"]), label=str(t["label"]), query=str(t["query"]))
+              for t in th.get("themes") or []]
+    theme_keys = {t.key for t in themes}
+
+    targets: list[Target] = []
+    seen: set[str] = set()
+    for i, t in enumerate(wl.get("targets") or []):
+        code = _code(t.get("code"), f"watchlist 第 {i + 1} 筆")
+        if code in seen:
+            raise ConfigError(f"watchlist：代號 {code} 重複")
+        seen.add(code)
+        market = str(t.get("market", "")).strip()
+        kind = str(t.get("kind", "stock")).strip()
+        if market not in MARKETS:
+            raise ConfigError(f"watchlist {code}：market 必須是 twse 或 tpex")
+        if kind not in KINDS:
+            raise ConfigError(f"watchlist {code}：kind 必須是 stock 或 etf")
+        tthemes = tuple(str(x) for x in t.get("themes") or [])
+        for k in tthemes:
+            if k not in theme_keys:
+                warnings.append(f"watchlist {code}：主題 {k} 不在 themes.yaml 中，已忽略")
+        targets.append(Target(code=code, name=str(t.get("name", code)), market=market, kind=kind,
+                              aliases=tuple(str(a) for a in t.get("aliases") or []),
+                              themes=tuple(k for k in tthemes if k in theme_keys)))
+    if not targets:
+        raise ConfigError("watchlist 沒有任何標的")
+
+    fred = []
+    for s in settings.get("fred_series") or []:
+        if s.get("transform") not in {"diff", "pct"} or s.get("freq") not in {"daily", "monthly"}:
+            raise ConfigError(f"fred_series {s.get('id')}：transform 需為 diff/pct，freq 需為 daily/monthly")
+        fred.append(FredSeries(id=str(s["id"]), label=str(s["label"]), unit=str(s.get("unit", "")),
+                               transform=s["transform"], freq=s["freq"],
+                               smooth_days=int(s["smooth_days"]) if s.get("smooth_days") else None))
+
+    factors: dict[str, Factor] = {}
+    for key, f in (ex.get("factors") or {}).items():
+        if f.get("source") not in FACTOR_SOURCES:
+            raise ConfigError(f"exposure 因子 {key}：source 需為 {sorted(FACTOR_SOURCES)}")
+        if f.get("transform") not in TRANSFORMS or f.get("agg") not in AGGS:
+            raise ConfigError(f"exposure 因子 {key}：transform 需為 {sorted(TRANSFORMS)}，agg 需為 {sorted(AGGS)}")
+        factors[str(key)] = Factor(key=str(key), label=str(f["label"]), source=f["source"],
+                                   series=str(f["series"]), transform=f["transform"], agg=f["agg"])
+
+    hypotheses: list[Hypothesis] = []
+    for raw_code, items in (ex.get("hypotheses") or {}).items():
+        code = _code(raw_code, "exposure.hypotheses")
+        if code not in seen:
+            continue  # 不在觀察清單中的假設直接略過
+        for h in items or []:
+            fk = str(h.get("factor"))
+            if fk not in factors:
+                raise ConfigError(f"exposure {code}：因子 {fk} 未定義")
+            sign = int(h.get("sign", 0))
+            if sign not in (-1, 0, 1):
+                raise ConfigError(f"exposure {code}/{fk}：sign 必須是 -1、0 或 1")
+            hypotheses.append(Hypothesis(code=code, factor=fk, sign=sign, mechanism=str(h.get("mechanism", ""))))
+
+    bench = str(settings.get("benchmark", ""))
+    if bench and bench not in seen:
+        warnings.append(f"benchmark {bench} 不在觀察清單中，報告將不計算相對表現")
+
+    return Config(config_dir=config_dir, data_dir=data_dir, reports_dir=reports_dir, settings=settings,
+                  targets=targets, themes=themes, fred_series=fred, factors=factors,
+                  hypotheses=hypotheses, warnings=warnings)

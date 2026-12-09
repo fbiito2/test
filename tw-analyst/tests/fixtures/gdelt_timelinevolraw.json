@@ -1,0 +1,63 @@
+{
+ "query_details": {
+  "title": "\"interest rates\"",
+  "date_resolution": "day"
+ },
+ "timeline": [
+  {
+   "series": "Article Count",
+   "data": [
+    {
+     "date": "20261130T000000Z",
+     "value": 344,
+     "norm": 33075
+    },
+    {
+     "date": "20261201T000000Z",
+     "value": 200,
+     "norm": 20209
+    },
+    {
+     "date": "20261202T000000Z",
+     "value": 280,
+     "norm": 24292
+    },
+    {
+     "date": "20261203T000000Z",
+     "value": 99,
+     "norm": 13525
+    },
+    {
+     "date": "20261204T000000Z",
+     "value": 312,
+     "norm": 17797
+    },
+    {
+     "date": "20261205T000000Z",
+     "value": 15,
+     "norm": 4943
+    },
+    {
+     "date": "20261206T000000Z",
+     "value": 35,
+     "norm": 3299
+    },
+    {
+     "date": "20261207T000000Z",
+     "value": 22,
+     "norm": 2896
+    },
+    {
+     "date": "20261208T000000Z",
+     "value": 29,
+     "norm": 3965
+    },
+    {
+     "date": "20261209T000000Z",
+     "value": 23,
+     "norm": 2771
+    }
+   ]
+  }
+ ]
+}
