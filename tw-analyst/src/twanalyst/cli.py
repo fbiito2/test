@@ -148,9 +148,9 @@ def cmd_status(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="twanalyst", description="全球情勢 × 台股：資料收集、AI 週報與判斷驗證")
-    p.add_argument("--config-dir", type=Path, default=None, help="設定檔目錄（預設 ./config）")
-    p.add_argument("--data-dir", type=Path, default=None, help="資料庫目錄（預設 ./data）")
-    p.add_argument("--reports-dir", type=Path, default=None, help="報告目錄（預設 ./reports）")
+    p.add_argument("--config-dir", type=Path, default=None, help="設定檔目錄（預設為專案內的 config/）")
+    p.add_argument("--data-dir", type=Path, default=None, help="資料庫目錄（預設為專案內的 data/）")
+    p.add_argument("--reports-dir", type=Path, default=None, help="報告目錄（預設為專案內的 reports/）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("collect", help="收集資料")

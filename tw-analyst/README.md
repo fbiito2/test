@@ -10,6 +10,57 @@
 
 > 這是自用的研究工具，不是投資建議，也不下單。請勿收費分享報告內容（見文末「法規提醒」）。
 
+## 快速開始
+
+這是在你自己電腦上執行的命令列程式，沒有網頁介面。每週執行一次，它會在 `reports/` 產生一份 Markdown 週報（例如 `reports/2026-12-12.md`），用 VS Code（Ctrl+Shift+V 預覽）或任何 Markdown 檢視器打開來讀。
+
+**1. 取得程式碼**（目前在 `claude/awesome-noether-tf3x9u` 分支，還沒合併到 master）
+
+```bash
+git clone -b claude/awesome-noether-tf3x9u https://github.com/fbiito2/test.git
+cd test/tw-analyst
+```
+
+**2. 安裝**（需要 Python 3.11 以上）
+
+```powershell
+# Windows（PowerShell）；找不到 python 時改用 py
+python -m venv .venv
+.venv\Scripts\python -m pip install -e ".[dev]"
+```
+
+```bash
+# macOS／Linux
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+```
+
+**3. 設定 Claude（只要做一次）**
+
+- 憑證（擇一）：`ant auth login`（安裝方式見下方「Claude API 憑證」），或在 [Console](https://platform.claude.com/settings/keys) 建立 API 金鑰後設定環境變數 `ANTHROPIC_API_KEY`。Windows 可用 `setx ANTHROPIC_API_KEY "<金鑰>"`，重開終端機後生效。
+- 建立 `config/settings.local.yaml`（不會進 git），寫入模型 ID 與單價：
+
+  ```yaml
+  model: "<模型 ID>"
+  pricing_usd_per_mtok: {input: <輸入單價>, output: <輸出單價>}
+  ```
+
+**4.（建議）FinMind token**：沒有它，個股只有「當天收盤」，報酬、基準率與歷史檢驗要等每天收集累積約一年。有它，會從 2019 年起補齊歷史（額度用完時，下次執行會接著補）。Windows 用 `setx FINMIND_TOKEN "<token>"`；macOS／Linux 在 `~/.zshrc` 或 `~/.bashrc` 加上 `export FINMIND_TOKEN="<token>"`。
+
+**5. 每週執行一次**
+
+```powershell
+.venv\Scripts\twanalyst report --collect      # Windows
+```
+
+```bash
+.venv/bin/twanalyst report --collect          # macOS／Linux
+```
+
+先收集資料、再呼叫 Claude，最後一行會印出報告檔案的路徑。想先不花 API 費用看看資料：先跑 `collect`、再跑 `report --dry-run`（前面一樣加 `.venv\Scripts\twanalyst` 或 `.venv/bin/twanalyst`），會產生只有資料、沒有 AI 段落的報告。
+
+**怎麼讀週報**：先看「一句話總結」與「本週主要變化」，再看三個情境的機率、「全球 → 台股 傳導路徑」，最後看每檔標的的上漲機率和基準率差多少、反方證據與失效條件。〔M3〕這類編號連到報告最後的事實原文，可以核對 AI 的每個說法。用了幾週之後，「過往判斷驗證」會告訴你 AI 的機率有沒有比基準率準。
+
 ## 為什麼國際情勢要接到台股
 
 台股（尤其權值股）跟全球的連動很直接：美股科技股、美債殖利率、美元與新台幣、油價、地緣風險、外資流向，以及 AI 與半導體需求。本工具在 `config/exposure.yaml` 寫下每檔標的對這些「傳導變數」的**曝險假設**（例如「那斯達克上漲 → 台積電上漲」），再用過去約 3 年的週資料檢驗每個假設，結果放進事實包。AI 必須說明全球變化經由哪個變數影響哪檔標的；與歷史資料相反的假設不能當主要論點。
