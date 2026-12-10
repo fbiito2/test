@@ -59,8 +59,12 @@ screen:
   picks: 10                   # AI 從候選裡推薦幾檔
   max_per_industry: 5         # 候選裡同一個產業最多幾檔（避免整份名單都是同一類股）
   min_weeks: 52               # 至少要有這麼多週的股價才參與篩選
-  # 總分 = 各項分數 × 權重 的加總。macro：對 AI 判斷的總經情境的歷史反應；industry：AI 看好／看壞的產業；
-  # momentum：近 12 週報酬；revenue：月營收年增率。前後三項在全市場內標準化（z 分數）。缺資料的項目不計、其餘權重等比例放大。
+  fetch_events: true          # 產生報告時向 FinMind 補候選股的除權息（每檔 2 個請求），報酬與基準率才會還原配息；
+                              # 查不成不影響報告，只會在警示裡註明。設 false 就不在 report 時連 FinMind
+  # 總分 = 各項分數 × 權重 的加總。macro：對 AI 判斷的總經情境的歷史反應；industry：AI 看好／看壞的產業（−1～+1）；
+  # momentum：近 12 週報酬；revenue：月營收年增率。macro、momentum、revenue 在通過門檻的股票之間標準化（z 分數）。
+  # 某一檔缺某一項資料：那一項當 0（＝平均）。某一項對所有股票都算不出來（例如 dry-run 沒有 AI 的判斷，
+  # 就沒有 macro 與 industry）：那一項整個不計，其餘權重等比例放大。
   weights: {macro: 0.4, industry: 0.2, momentum: 0.2, revenue: 0.2}
 
 twse_tpex:
