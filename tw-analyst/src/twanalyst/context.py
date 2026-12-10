@@ -23,3 +23,4 @@ class Context:
     http: HttpClient
     today: date = field(default_factory=taipei_today)
     log: Callable[[str], None] = print
+    wait_for_quota: bool = False  # FinMind 每小時額度用完時：True 等到可以繼續，False 停下來等下次收集

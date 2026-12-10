@@ -1,10 +1,16 @@
 """事實包：把所有統計量整理成有編號的中文事實，交給 AI 引用；同時保留結構化資料給報告表格使用。
 
+分兩個階段組裝（一份週報呼叫 AI 兩次）：
+  1. build_global：全球與大盤的事實（stage="global"）。AI 先看這些，判斷情勢、各因子接下來的方向、看好看壞的產業。
+  2. add_stocks：程式依 AI 的判斷做全市場篩選後，補上候選股、持股、固定追蹤標的的逐檔事實（stage="stock"）。
+build() 一次做完兩個階段（不篩選，只有固定追蹤標的與持股），給 factpack 指令與測試用。
+
 編號前綴：
   M 總經與風險指標（FRED、GPR）   N 全球新聞主題（GDELT）   H 新聞標題（GDELT）
-  P 預測市場（Polymarket）         T 台股大盤                S 個別標的（價格、估值、營收）
-  D 產業營收                       X 曝險假設與歷史檢驗      E 即將發生的除權息
-  J 過往判斷紀錄                   R PTT 討論熱度（預設關閉）"""
+  P 預測市場（Polymarket）         T 台股大盤                F 因子（篩選用的總經變數）
+  I 產業概況（篩選名單內）         D 產業營收                J 過往判斷紀錄
+  S 個別標的（價格、估值、營收）   K 篩選名次與因子敏感度    Q 持股部位    L 參考價位
+  X 曝險假設與歷史檢驗             E 即將發生的除權息        R PTT 討論熱度（預設關閉）"""
 
 from __future__ import annotations
 
@@ -14,12 +20,15 @@ from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 
-from twanalyst import journal, progress, signals
-from twanalyst.config import Config
+from twanalyst import holdings as hold
+from twanalyst import journal, progress, screen, signals, store, universe
+from twanalyst.config import Config, Target
 from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
 from twanalyst.sensitivity import SensitivityResult, run as run_sensitivity
 from twanalyst.signals import finite
 from twanalyst.store import Connection
+
+ROLE_LABELS = {"candidate": "候選", "holding": "持股", "watch": "固定追蹤"}
 
 # ---------- 數字格式 ----------
 
@@ -84,6 +93,7 @@ class Fact:
     cat: str
     text: str
     code: str | None = None
+    stage: str = "global"   # global：第一次呼叫 AI 就給；stock：篩選之後才有的逐檔事實
 
 
 @dataclass
@@ -107,12 +117,49 @@ class FactPack:
         return next((f for f in self.facts if f.id == fid), None)
 
     def to_prompt(self) -> dict:
+        """全部的事實（factpack 指令用）。"""
         return {
             "as_of": self.as_of, "horizon_weeks": self.horizon_weeks, "benchmark": self.benchmark,
             "targets": self.targets,
             "facts": [{"id": f.id, "cat": f.cat, "text": f.text} for f in self.facts],
             "source_status": self.source_status, "data_warnings": self.warnings,
             "previous_report": self.previous,
+        }
+
+    def prompt_global(self) -> dict:
+        """第一次呼叫 AI：只有全球與大盤的事實，加上可以表態的因子與產業清單。"""
+        return {
+            "as_of": self.as_of, "horizon_weeks": self.horizon_weeks,
+            "factors": [{"factor": f["key"], "label": f["label"], "fact_id": f.get("id")}
+                        for f in self.sections.get("factors", [])],
+            "industries": [{"industry": i["industry"], "stocks_in_screen": i["n"], "fact_id": i.get("id")}
+                           for i in self.sections.get("industries", []) if i.get("tiltable")],
+            "facts": [{"id": f.id, "cat": f.cat, "text": f.text} for f in self.facts if f.stage == "global"],
+            "source_status": self.source_status, "data_warnings": self.warnings,
+            "previous_report": self.previous,
+        }
+
+    def prompt_stocks(self, view: dict | None) -> dict:
+        """第二次呼叫 AI：第一次的結論、它引用過的全球事實、大盤與過往紀錄，加上逐檔事實。"""
+        cited = cited_ids(view)
+        keep = {"market", "journal"}
+        facts = [f for f in self.facts if f.stage == "stock" or f.id in cited or f.cat in keep]
+        slim = ("code", "name", "role", "kind", "industry", "base_rate", "base_rate_n", "last_date", "levels",
+                "related_fact_ids")
+        scr = self.sections.get("screen") or {}
+        return {
+            "as_of": self.as_of, "horizon_weeks": self.horizon_weeks, "benchmark": self.benchmark,
+            "global_view": {k: (view or {}).get(k) for k in ("headline", "global_summary", "top_changes", "scenarios",
+                                                              "transmission", "factor_outlook", "industry_tilts")},
+            "picks_wanted": self.sections.get("picks_wanted", 0),
+            "candidates": [t["code"] for t in self.targets if t.get("role") == "candidate"],
+            "holdings": [t["code"] for t in self.targets if t.get("role") == "holding"],
+            "watch": [t["code"] for t in self.targets if t.get("role") == "watch"],
+            "stocks": [{k: t.get(k) for k in slim if t.get(k) is not None} for t in self.targets],
+            "screen": {"weights": scr.get("weights"), "eligible": (scr.get("funnel") or {}).get("eligible"),
+                       "note": "候選是程式依上面的 global_view 從全市場篩出來的；分數是過去同週關係與常見選股條件，未經驗證能預測"},
+            "facts": [{"id": f.id, "cat": f.cat, "text": f.text} for f in facts],
+            "data_warnings": self.warnings,
         }
 
     def to_json(self) -> str:
@@ -125,9 +172,32 @@ class FactPack:
         return cls(**d)
 
 
+def cited_ids(output: dict | None) -> set[str]:
+    """AI 輸出裡出現過的所有事實編號（任何層級的 fact_ids）。"""
+    found: set[str] = set()
+
+    def walk(x) -> None:
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k == "fact_ids" and isinstance(v, list):
+                    found.update(str(i) for i in v)
+                else:
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(output or {})
+    return found
+
+
 class _Ids:
-    def __init__(self):
+    def __init__(self, existing: list[Fact] | None = None):
         self.n: dict[str, int] = {}
+        for f in existing or []:  # 接著已有的編號往下編（第二階段補逐檔事實時用）
+            prefix, num_part = f.id[:1], f.id[1:]
+            if num_part.isdigit():
+                self.n[prefix] = max(self.n.get(prefix, 0), int(num_part))
 
     def next(self, prefix: str) -> str:
         self.n[prefix] = self.n.get(prefix, 0) + 1
@@ -158,6 +228,7 @@ def previous_report(conn: Connection) -> dict | None:
     out = json.loads(r["output_json"])
     return {"report_id": r["id"], "as_of": r["as_of"], "headline": out.get("headline"),
             "scenarios": [{"name": s.get("name"), "probability": s.get("probability")} for s in out.get("scenarios", [])],
+            "picks": list(out.get("picks") or []),
             "targets": [{"code": t.get("code"), "prob_up_4w": t.get("prob_up_4w")} for t in out.get("targets", [])]}
 
 
@@ -217,12 +288,19 @@ def chart_cuts(fp: "FactPack") -> dict[str, str]:
     return cuts
 
 
-def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
+def fval(x: float | None, transform: str, signed: bool = True) -> str:
+    """因子的數值：變動率用百分比，其他用有效位數（單位跟著因子走）。"""
+    return pct(x, 2, signed) if transform == "pct" else sig(x, 3, signed)
+
+
+def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepared | None" = None) -> FactPack:
+    """第一階段：全球、大盤、因子、產業概況與過往紀錄。prep 是 screen.prepare() 的結果（沒有就不列因子與產業概況）。"""
     ids = _Ids()
     facts: list[Fact] = []
     warnings: list[str] = list(cfg.warnings)
     sections: dict = {"macro": [], "risk": [], "news": [], "headlines": [], "pm": [], "market": [],
-                      "targets": [], "industry": {}, "sensitivity": [], "events": [], "retail": []}
+                      "targets": [], "industry": {}, "sensitivity": [], "events": [], "retail": [],
+                      "factors": [], "industries": [], "themes": {}}
     lookback = int(cfg.s("lookback_weeks", default=156))
     horizon = int(cfg.s("horizon_weeks", default=4))
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
@@ -367,17 +445,175 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
                                  f"4週 {pct(st['chg_4w'])}")
         sections["market"].append({"id": fid, "key": "margin", "label": "融資餘額", **st})
 
-    # --- 個別標的 ---
-    series: dict[str, PriceSeries] = {t.code: price_series(conn, t.code) for t in cfg.targets}
-    bench_ps = series.get(bench)
-    targets_meta = []
+    sections["themes"] = theme_fact
+
+    # --- 因子與產業概況（全市場篩選用） ---
+    if prep is not None and prep.ready:
+        for f in prep.factor_stats:
+            tr = f["transform"]
+            text = (f"[因子 {f['key']}] {f['label']}：最近一週（{f['last_week']} 當週）{fval(f['last'], tr)}"
+                    f"（比平均高 {f['z_last']:+.1f} 個標準差），近 4 週平均 {fval(f['avg_4w'], tr)}；"
+                    f"過去 {f['weeks']} 週平均 {fval(f['mean'], tr)}、標準差 {fval(f['sd'], tr, False)}。"
+                    f"方向的定義：up＝未來 {horizon} 週平均高於過去平均，down＝低於過去平均")
+            fid = add("F", "factor", text)
+            sections["factors"].append({"id": fid, **f})
+        table = screen.industry_table(prep)
+        can_tilt = set(screen.tiltable(table))
+        ym = max((rv["ym"] for rv in prep.revenue.values() if rv.get("ym")), default="")
+        for it in table:
+            text = (f"[產業] {it['industry']}：篩選名單內 {it['n']} 檔；近 4 週平均還原報酬 {pct(it['ret_4w'])}"
+                    f"（上漲的占 {pct(it['up_4w'], 0, False)}）、近 12 週 {pct(it['ret_12w'])}")
+            if finite(it["rev_yoy"]):
+                text += f"；最新月營收年增 {pct(it['rev_yoy'])}（{it['rev_n']} 檔加總，資料月份最新到 {ym}）"
+            fid = add("I", "industry_stat", text)
+            sections["industries"].append({"id": fid, "tiltable": it["industry"] in can_tilt, **it})
+        for d in prep.dropped:
+            warnings.append(f"篩選沒有用到的因子：{d}")
+
+    # --- 產業營收（全體，以及年增最高與最低的產業） ---
+    ind = signals.industry_revenue(conn, [])
+    if ind:
+        sections["industry"] = {"ym": ind["ym"], "items": []}
+        if ind["total"]:
+            fid = add("D", "industry", f"[營收] {ind['ym']} 全體上市櫃公司營收年增 {pct(ind['total']['yoy'])}"
+                                       f"（加總計算，{ind['total']['n']} 家）")
+            sections["industry"]["total"] = {"id": fid, **ind["total"]}
+        for it in ind["items"]:
+            fid = add("D", "industry", industry_revenue_text(it, ind["ym"]))
+            sections["industry"]["items"].append({"id": fid, **it})
+
+    # --- 過往判斷 ---
+    track = journal.track_record(conn, band)
+    prev = previous_report(conn)
+    o = track["overall"]
+    if o["n"]:
+        text = (f"[紀錄] 已驗證 {o['n']} 筆判斷：平均 Brier {o['brier']:.3f}，基準率 Brier {o['base_brier']:.3f}"
+                f"（技能分數 {num(o['skill'], 2, True)}）；非中性判斷 {o['calls']} 筆、命中 {o['hits']} 筆；"
+                f"平均給出機率 {o['avg_prob']:.2f}，實際上漲比例 {o['up_rate']:.2f}")
+        if o.get("n_vs_half"):
+            text += f"；其中 {o['n_vs_half']} 筆當時沒有基準率，以 0.5 比較"
+        add("J", "journal", text)
+        for code, s in track["by_code"].items():
+            if s["n"] >= 3:
+                add("J", "journal", f"[紀錄] {code}：{s['n']} 筆，Brier {s['brier']:.3f} vs 基準 {s['base_brier']:.3f}，"
+                                    f"平均機率 {s['avg_prob']:.2f}、實際上漲比例 {s['up_rate']:.2f}", code)
+    else:
+        add("J", "journal", f"[紀錄] 目前沒有已到期可驗證的判斷（待驗證 {track['pending']} 筆）")
+    by_role = track.get("by_role") or {}
+    if by_role.get("pick") or by_role.get("passed"):
+        def role_text(key: str) -> str:
+            r = by_role.get(key)
+            if not r:
+                return f"{journal.ROLE_LABELS[key]}的還沒有到期的"
+            return (f"{journal.ROLE_LABELS[key]}的 {r['n']} 筆：實際上漲比例 {r['up_rate']:.2f}、"
+                    f"平均 {horizon} 週還原報酬 {pct(r['avg_return'])}、平均給出機率 {r['avg_prob']:.2f}")
+        add("J", "journal", f"[紀錄] 推薦與沒推薦的比較（已到期的）：{role_text('pick')}；{role_text('passed')}")
+    if prev:
+        parts = "、".join(f"{p['code']} {p['prob_up_4w']:.2f}" for p in prev["targets"] if p.get("prob_up_4w") is not None)
+        add("J", "journal", f"[紀錄] 上一份報告（資料日 {prev['as_of']}）的 4 週上漲機率：{parts}")
+
+    return FactPack(as_of=as_of.isoformat(), generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    horizon_weeks=horizon, benchmark=bench, facts=facts, targets=[], sections=sections,
+                    source_status=source_status(conn), warnings=sorted(set(warnings)), previous=prev, track=track)
+
+
+def industry_revenue_text(it: dict, ym: str) -> str:
+    text = f"[營收] {it['industry']} {ym} 營收年增 {pct(it['yoy'])}（{it['n']} 家加總）"
+    if finite(it["prev_yoy"]):
+        text += f"，上月 {pct(it['prev_yoy'])}"
+    return text
+
+
+def stock_targets(conn: Connection, cfg: Config, scr: dict | None = None) -> tuple[list[Target], dict[str, str], list[str]]:
+    """這份報告要逐檔評估的標的與身分，順序：候選（依篩選名次）→ 持股 → 固定追蹤。回傳（標的, 代號→身分, 警示）。"""
+    targets: list[Target] = []
+    roles: dict[str, str] = {}
+    warns: list[str] = []
+    watch = {t.code: t for t in cfg.targets}
+
+    def target(code: str) -> Target:
+        if code in watch:
+            return watch[code]
+        info = universe.lookup(conn, code)
+        if info:
+            return Target(code=code, name=info["name"] or code, market=info["market"] or "twse", kind=info["kind"])
+        warns.append(f"{code} 查不到名稱與市場別：代號可能打錯，或這檔還沒有收集過資料（先執行一次 twanalyst collect）")
+        return Target(code=code, name=code, market="twse", kind="stock")
+
+    for code in (scr or {}).get("candidates", []):
+        targets.append(target(code))
+        roles[code] = "candidate"
+    for h in cfg.holdings:
+        if h.code not in roles:
+            targets.append(target(h.code))
+            roles[h.code] = "holding"
     for t in cfg.targets:
+        if t.code not in roles:
+            targets.append(t)
+            roles[t.code] = "watch"
+    return targets, roles, warns
+
+
+def screen_text(tid: str, row: dict, scr: dict) -> str:
+    used = scr.get("weights") or {}
+    comp = "、".join(f"{screen.PART_LABELS[p]} {'—' if row['parts'].get(p) is None else format(row['parts'][p], '+.2f')}"
+                     for p in screen.PARTS if p in used)
+    wtxt = "／".join(f"{screen.PART_LABELS[p]} {used[p]:.0%}" for p in screen.PARTS if p in used)
+    return (f"[篩選] {tid} 全市場篩選第 {row['rank']} 名（通過門檻的 {scr['funnel'].get('eligible')} 檔中）；"
+            f"總分 {row['score']:+.2f}＝{comp}（權重 {wtxt}；除產業傾向外都是全市場內的 z 分數）")
+
+
+def sensitivity_text(tid: str, fit: dict, cfg: Config, n_factors: int) -> str:
+    top = screen.top_betas(fit, cfg)
+    r2 = f"，R²={fit['r2']:.2f}" if finite(fit.get("r2")) else ""
+    text = f"[因子敏感度] {tid} 的週報酬對 {n_factors} 個因子做多元迴歸（同週，{fit.get('n') or fit.get('n_weeks')} 週{r2}）："
+    if top:
+        text += "；".join(f"{b['label']}高一個標準差時，同週報酬平均差 {pct(b['effect'], 2)}（t={b['t']:+.1f}）" for b in top)
+    else:
+        text += "沒有顯著（|t| ≥ 2）的因子"
+    if finite(fit.get("macro_ret")):
+        text += f"。代入這次的因子展望，同週報酬預估 {pct(fit['macro_ret'], 2)}（t={fit['macro_t']:+.1f}）"
+    return text + "。這是過去同一週一起變動的程度，不代表可以預測"
+
+
+def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets: list[Target], roles: dict[str, str],
+               scr: dict | None = None, prep: "screen.Prepared | None" = None,
+               outlook: "screen.Outlook | None" = None) -> None:
+    """第二階段：在 fp 上補逐檔事實（候選、持股、固定追蹤）。scr 是 screen.run() 的結果。"""
+    ids = _Ids(fp.facts)
+    facts = fp.facts
+    sections = fp.sections
+    warnings: list[str] = list(fp.warnings)
+    lookback = int(cfg.s("lookback_weeks", default=156))
+    horizon = fp.horizon_weeks
+    bench = fp.benchmark
+    theme_fact: dict[str, str] = sections.get("themes") or {}
+    detail: dict = (scr or {}).get("detail") or {}
+    n_factors = len((scr or {}).get("factors") or (prep.factor_stats if prep else []))
+    disposals = store.active_disposals(conn, as_of.isoformat())
+    held = {h.code: h for h in cfg.holdings}
+
+    def add(prefix: str, cat: str, text: str, code: str | None = None) -> str:
+        fid = ids.next(prefix)
+        facts.append(Fact(id=fid, cat=cat, text=text, code=code, stage="stock"))
+        return fid
+
+    codes = [t.code for t in targets]
+    series: dict[str, PriceSeries] = universe.series_bulk(conn, codes + ([bench] if bench and bench not in codes else []))
+    bench_ps = series.get(bench)
+    pos_rows, pos_total = hold.positions([h for h in cfg.holdings if h.code in series], series)
+    pos_by = {r["code"]: r for r in pos_rows}
+
+    targets_meta = []
+    for t in targets:
         ps = series[t.code]
+        role = roles.get(t.code, "watch")
         tid = f"{t.name}({t.code})"
         related: list[str] = []
         warnings.extend(ps.warnings)
         br, br_n = base_rate(ps, horizon, lookback)
-        row = {"code": t.code, "name": t.name, "market": t.market, "kind": t.kind, "base_rate": br, "base_rate_n": br_n}
+        row = {"code": t.code, "name": t.name, "market": t.market, "kind": t.kind, "role": role,
+               "base_rate": br, "base_rate_n": br_n}
         if ps.empty:
             warnings.append(f"{tid} 沒有任何價格資料")
         else:
@@ -423,6 +659,51 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
                       t.code)
             related.append(fid)
             row.update({"industry": rv["industry"], "rev_ym": rv["ym"], "rev_yoy": rv["yoy"], "rev_cum_yoy": rv["cum_yoy"]})
+
+        # 篩選名次與因子敏感度：在篩選名單裡的用篩選結果；不在的（例如 ETF）另外算一份敏感度，沒有名次
+        fit = detail.get(t.code)
+        if fit:
+            fid = add("K", "screen", screen_text(tid, fit, scr), t.code)
+            related.append(fid)
+            row.update({"screen_rank": fit["rank"], "screen_score": fit["score"], "screen_fact": fid})
+        elif prep is not None and prep.ready and not ps.empty:
+            fit = screen.fit_one(prep, ps, outlook)
+        if fit and fit.get("betas"):
+            fid = add("K", "screen", sensitivity_text(tid, fit, cfg, n_factors), t.code)
+            related.append(fid)
+            row["betas"] = fit["betas"]
+        if t.code in disposals:
+            d = disposals[t.code]
+            fid = add("K", "screen", f"[處置] {tid} 目前是處置股票（處置期間 {d['start_date']} ～ {d['end_date']}"
+                                     + (f"，{d['measure']}" if d.get("measure") else "") + "）：撮合間隔拉長、買賣可能要預收款券",
+                      t.code)
+            related.append(fid)
+            row["disposal"] = d
+
+        if role == "holding":
+            h, pos = held[t.code], pos_by.get(t.code)
+            row.update({"shares": h.shares, "cost": h.cost})
+            if pos and pos["value"] is not None:
+                days = hold.held_days(h, as_of)
+                text = (f"[持股] {tid}：持有 {h.shares:,.0f} 股，每股成本 {num(h.cost)}"
+                        + (f"（{h.bought} 買進，已持有 {days} 天）" if h.bought else "")
+                        + f"，現價 {num(pos['last_close'])}，市值 {pos['value']:,.0f} 元，"
+                          f"未實現損益 {pos['pnl']:+,.0f} 元（{pct(pos['pnl_pct'])}），占全部持股市值 {pct(pos['weight'], 1, False)}。"
+                          "損益只算價差，不含手續費、證交稅與已領的股利")
+                fid = add("Q", "holding", text, t.code)
+                related.append(fid)
+                lv = hold.levels(ps, h.cost, horizon, lookback)
+                fid = add("L", "level", f"[參考價位] {tid} 現價 {num(ps.last_close)}。可以選的價位代號：{hold.level_text(lv)}。"
+                                        "價位由歷史收盤價算出（已還原除權息），「常見區間」是過去每週起算的 4 週報酬中間 80% 的範圍",
+                          t.code)
+                related.append(fid)
+                row.update({"levels": lv, "position": pos})
+            else:
+                warnings.append(f"持股 {tid} 沒有價格資料，無法計算市值與損益：剛加進持股的標的要先執行一次 twanalyst collect")
+
+        if role == "candidate" and not ps.empty:
+            row["ref_levels"] = hold.levels(ps, None, horizon, lookback)  # 只給報告看；AI 只替持股選價位
+
         for ev in signals.upcoming_events(conn, t.code, as_of):
             what = {"cash_dividend": "除息", "rights": "除權（含配股或現增）", "exright": ev.get("note") or "除權息",
                     "dividend": "除權息"}.get(ev["kind"], ev["kind"])
@@ -443,38 +724,53 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
         targets_meta.append(row)
         sections["targets"].append(row)
 
-    sections["charts"] = chart_series(conn, series)
+    if pos_rows:
+        priced = [r for r in pos_rows if r["value"] is not None]
+        if priced:
+            top = max(priced, key=lambda r: r["value"])
+            missing = len(pos_rows) - len(priced)
+            gap = f"（其中 {missing} 檔沒有價格資料，不計入合計）" if missing else ""
+            fid = add("Q", "holding", f"[持股合計] {pos_total['n']} 檔{gap}，市值合計 {pos_total['value']:,.0f} 元，成本合計 "
+                                      f"{pos_total['cost_value']:,.0f} 元，未實現損益 {pos_total['pnl']:+,.0f} 元"
+                                      f"（{pct(pos_total['pnl_pct'])}）；市值最大的是 {top['code']}，占 {pct(top['weight'], 1, False)}")
+            pos_total["fact"] = fid
+        sections["holdings"] = {"total": pos_total, "codes": [r["code"] for r in pos_rows]}
+    if scr is not None:
+        sections["screen"] = scr
+        sections["picks_wanted"] = min(int(cfg.s("screen", "picks", default=10)), len(scr.get("candidates") or []))
 
-    # --- 產業營收 ---
+    sections["charts"] = chart_series(conn, {c: series[c] for c in codes})
+
+    # --- 這次評估的標的所屬產業的營收（第一階段只列了全體與年增最高、最低的產業） ---
     focus = sorted({r.get("industry") for r in targets_meta if r.get("industry")})
     ind = signals.industry_revenue(conn, focus)
     if ind:
-        sections["industry"] = {"ym": ind["ym"], "items": []}
-        if ind["total"]:
-            fid = add("D", "industry", f"[營收] {ind['ym']} 全體上市櫃公司營收年增 {pct(ind['total']['yoy'])}"
-                                       f"（加總計算，{ind['total']['n']} 家）")
-            sections["industry"]["total"] = {"id": fid, **ind["total"]}
+        sec = sections.setdefault("industry", {})
+        if not sec:
+            sec.update({"ym": ind["ym"], "items": []})
+        have = {it["industry"]: it["id"] for it in sec.get("items", [])}
         for it in ind["items"]:
-            text = f"[營收] {it['industry']} {ind['ym']} 營收年增 {pct(it['yoy'])}（{it['n']} 家加總）"
-            if finite(it["prev_yoy"]):
-                text += f"，上月 {pct(it['prev_yoy'])}"
-            fid = add("D", "industry", text)
-            sections["industry"]["items"].append({"id": fid, **it})
-            for row in targets_meta:
-                if row.get("industry") == it["industry"]:
-                    row["related_fact_ids"].append(fid)
+            if it["industry"] not in have and it["industry"] in focus:
+                fid = add("D", "industry", industry_revenue_text(it, ind["ym"]))
+                sec["items"].append({"id": fid, **it})
+                have[it["industry"]] = fid
+        for row in targets_meta:
+            if row.get("industry") in have:
+                row["related_fact_ids"].append(have[row["industry"]])
 
     # --- 曝險假設與歷史檢驗 ---
     results: list[SensitivityResult] = run_sensitivity(conn, cfg, series)
     arrow = {1: "↑", -1: "↓", 0: "?"}
+    name_of = {t.code: t.name for t in targets}
     for r in results:
-        t = cfg.target(r.code)
+        if r.code not in name_of:
+            continue  # 這次沒有評估的標的（設定檔裡有假設，但不在這份報告的清單）
         is_pct = cfg.factors[r.factor].transform == "pct"
 
         def fval(x: float | None, signed: bool = True) -> str:
             return pct(x, 2, signed) if is_pct else sig(x, 4, signed)
 
-        text = (f"[曝險假設] {r.factor_label} 上升 → {t.name}({t.code}) {arrow[r.sign]}（{r.mechanism}）。"
+        text = (f"[曝險假設] {r.factor_label} 上升 → {name_of[r.code]}({r.code}) {arrow[r.sign]}（{r.mechanism}）。"
                 f"歷史檢驗（同週週資料，{r.n} 週）：")
         if r.beta is not None:
             text += f"β={sig(r.beta)}、t={r.t:+.1f}、相關係數 {r.corr:+.2f} → {r.verdict}"
@@ -497,8 +793,9 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
             if row["code"] == r.code:
                 row["related_fact_ids"].append(fid)
 
-    # --- 資料累積進度與漏收的交易日 ---
-    prog = progress.accumulation(conn, cfg, series, results)
+    # --- 資料累積進度與漏收的交易日（只看持股與固定追蹤的標的；候選股的歷史是整批補的） ---
+    tracked = [t for t in targets if roles.get(t.code) != "candidate"]
+    prog = progress.accumulation(conn, cfg, series, results, tracked)
     sections["progress"] = prog
     for row in prog["targets"]:
         if row["missing"]:
@@ -507,27 +804,14 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
                             "（OpenAPI 只有當日快照，補不回來；個股暫停交易也會這樣）。"
                             "跨過這些日子的報酬會合併成一段計算，期間若有除權息，還原可能不準確")
 
-    # --- 過往判斷 ---
-    track = journal.track_record(conn, band)
-    prev = previous_report(conn)
-    o = track["overall"]
-    if o["n"]:
-        text = (f"[紀錄] 已驗證 {o['n']} 筆判斷：平均 Brier {o['brier']:.3f}，基準率 Brier {o['base_brier']:.3f}"
-                f"（技能分數 {num(o['skill'], 2, True)}）；非中性判斷 {o['calls']} 筆、命中 {o['hits']} 筆；"
-                f"平均給出機率 {o['avg_prob']:.2f}，實際上漲比例 {o['up_rate']:.2f}")
-        if o.get("n_vs_half"):
-            text += f"；其中 {o['n_vs_half']} 筆當時沒有基準率，以 0.5 比較"
-        add("J", "journal", text)
-        for code, s in track["by_code"].items():
-            if s["n"] >= 3:
-                add("J", "journal", f"[紀錄] {code}：{s['n']} 筆，Brier {s['brier']:.3f} vs 基準 {s['base_brier']:.3f}，"
-                                    f"平均機率 {s['avg_prob']:.2f}、實際上漲比例 {s['up_rate']:.2f}", code)
-    else:
-        add("J", "journal", f"[紀錄] 目前沒有已到期可驗證的判斷（待驗證 {track['pending']} 筆）")
-    if prev:
-        parts = "、".join(f"{p['code']} {p['prob_up_4w']:.2f}" for p in prev["targets"] if p.get("prob_up_4w") is not None)
-        add("J", "journal", f"[紀錄] 上一份報告（資料日 {prev['as_of']}）的 4 週上漲機率：{parts}")
+    fp.targets = targets_meta
+    fp.warnings = sorted(set(warnings))
 
-    return FactPack(as_of=as_of.isoformat(), generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    horizon_weeks=horizon, benchmark=bench, facts=facts, targets=targets_meta, sections=sections,
-                    source_status=source_status(conn), warnings=sorted(set(warnings)), previous=prev, track=track)
+
+def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
+    """不做全市場篩選的事實包：全球事實＋固定追蹤標的與持股的逐檔事實。"""
+    fp = build_global(conn, cfg, as_of)
+    targets, roles, warns = stock_targets(conn, cfg)
+    fp.warnings = sorted(set(fp.warnings) | set(warns))
+    add_stocks(fp, conn, cfg, as_of, targets, roles)
+    return fp

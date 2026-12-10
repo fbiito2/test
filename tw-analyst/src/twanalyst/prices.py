@@ -76,12 +76,30 @@ class PriceSeries:
         return (w / w.shift(1) - 1).dropna()
 
 
-def load_prices(conn: Connection, code: str) -> pd.DataFrame:
-    df = read_df(conn, "SELECT date, close, ref_next, source FROM prices WHERE code=? AND close>0 ORDER BY date", (code,))
+def merge_prices(full: pd.DataFrame, compact: pd.DataFrame) -> pd.DataFrame:
+    """prices 表（追蹤標的，完整欄位）和 universe_prices 表（全市場篩選用，只有收盤價）合成一條日線。
+    兩張表存的都是未還原收盤價；同一天兩邊都有時用 prices 表的。欄位：date（字串）、close、ref_next、source。"""
+    if compact.empty:
+        return full
+    compact = compact[~compact["date"].isin(set(full["date"]))].assign(ref_next=math.nan, source="universe")
+    if full.empty:
+        return compact[["date", "close", "ref_next", "source"]].reset_index(drop=True)
+    return (pd.concat([full, compact[["date", "close", "ref_next", "source"]]], ignore_index=True)
+            .sort_values("date", kind="stable").reset_index(drop=True))
+
+
+def indexed(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
+    df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
     return df.set_index("date")
+
+
+def load_prices(conn: Connection, code: str) -> pd.DataFrame:
+    full = read_df(conn, "SELECT date, close, ref_next, source FROM prices WHERE code=? AND close>0 ORDER BY date", (code,))
+    compact = read_df(conn, "SELECT date, close FROM universe_prices WHERE code=? AND close>0 ORDER BY date", (code,))
+    return indexed(merge_prices(full, compact))
 
 
 def load_events(conn: Connection, code: str) -> list[dict]:
@@ -149,9 +167,14 @@ def compute_series(code: str, prices: pd.DataFrame, events: list[dict], max_abs_
     note = None
     if (daily["source"] != "finmind").all():
         has_events = bool(by_day)
-        note = ("只有證交所／櫃買 OpenAPI 每日快照（未設定 FinMind）："
-                + ("已用除權息預告／計算結果表與次日參考價還原。" if has_events else "期間內沒有可用的除權息資料。")
-                + "快照有缺漏時，相鄰兩筆之間的報酬會跨越多天。")
+        if (daily["source"] == "universe").any():
+            # 全市場篩選用的歷史收盤價（FinMind 逐檔補的未還原價）＋每日快照
+            note = ("股價是全市場篩選用的未還原收盤價："
+                    + ("已用查得到的除權息、分割資料還原。" if has_events else "期間內沒有查到除權息資料（可能沒有配息，也可能還沒查）。"))
+        else:
+            note = ("只有證交所／櫃買 OpenAPI 每日快照（沒有 FinMind 的歷史股價）："
+                    + ("已用除權息預告／計算結果表與次日參考價還原。" if has_events else "期間內沒有可用的除權息資料。")
+                    + "快照有缺漏時，相鄰兩筆之間的報酬會跨越多天。")
     return PriceSeries(code=code, daily=daily, warnings=warnings, unadjusted_note=note)
 
 

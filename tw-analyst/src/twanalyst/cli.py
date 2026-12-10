@@ -36,7 +36,7 @@ def _setup(args) -> tuple:
 def cmd_collect(args) -> int:
     cfg, conn = _setup(args)
     ctx = Context(cfg=cfg, conn=conn, http=HttpClient(cfg.s("user_agent", default="tw-analyst/0.1")),
-                  log=functools.partial(print, flush=True))
+                  log=functools.partial(print, flush=True), wait_for_quota=bool(getattr(args, "wait", False)))
     only = [s.strip() for s in args.only.split(",")] if args.only else None
     skip = [s.strip() for s in args.skip.split(",")] if args.skip else None
     results = run_collect(ctx, only=only, skip=skip)
@@ -75,9 +75,61 @@ def _write_html(cfg, fp, output, markdown: str, md_path: Path) -> Path | None:
     return path
 
 
+EVENT_RETRIES = 1    # 產生報告時補候選股的除權息：每個請求最多重試幾次
+EVENT_FAILURES = 3   # 連續這麼多次請求失敗就不再查（FinMind 連不上時，報告不要卡在這裡）
+
+
+def _candidate_events(cfg, conn, codes: list[str], today) -> list[str]:
+    """候選股是剛篩出來的，還沒有除權息資料：向 FinMind 補（每檔 2 個請求，最近查過的不重查），
+    之後算報酬與基準率才會還原配息。查不成不影響報告，回傳要寫進報告的警示。"""
+    if not codes or not cfg.s("screen", "fetch_events", default=True):
+        return []
+    from twanalyst.sources import finmind
+
+    try:
+        ctx = Context(cfg=cfg, conn=conn, today=today, log=functools.partial(print, flush=True),
+                      http=HttpClient(cfg.s("user_agent", default="tw-analyst/0.1"), max_retries=EVENT_RETRIES))
+        todo = finmind.events_due(ctx, codes)
+        if not todo:
+            return []
+        print(f"補候選股的除權息資料：{len(todo)} 檔")
+        _, errors, left = finmind.fetch_events(ctx, codes, max_failures=EVENT_FAILURES)
+    except Exception as e:  # 報告照做
+        errors, left = [f"{type(e).__name__}: {e}"], list(codes)
+    if not left:
+        return []
+    why = "；".join(" ".join(str(e).split())[:160] for e in errors[:2])
+    return [f"{len(left)} 檔候選股的除權息資料沒有查成（{'、'.join(left[:10])}{' 等' if len(left) > 10 else ''}）："
+            f"它們的報酬與基準率沒有還原配息。原因：{why or '不明'}"]
+
+
+def _predictions(output: dict, fp, validation) -> list[dict]:
+    """要記錄並在期滿後驗證的判斷：逐檔評估過的（推薦、持股、固定追蹤），加上進了候選但沒推薦的。"""
+    meta = {t["code"]: t for t in fp.targets}
+    picks = set(output.get("picks") or [])
+
+    def row(code: str, prob: float, role: str) -> dict:
+        return {"code": code, "prob_up": prob, "base_rate": meta[code].get("base_rate"),
+                "start_date": meta[code].get("last_date"), "role": role}
+
+    preds = []
+    for t in output.get("targets") or []:
+        code = t.get("code")
+        if code not in validation.valid_codes:
+            continue
+        base = meta[code].get("role") or "watch"
+        role = base if base != "candidate" else ("pick" if code in picks else "passed")
+        preds.append(row(code, t["prob_up_4w"], role))
+    for p in output.get("passed") or []:
+        if p.get("code") in validation.valid_passed:
+            preds.append(row(p["code"], p["prob_up_4w"], "passed"))
+    return preds
+
+
 def cmd_report(args) -> int:
+    from twanalyst import screen
     from twanalyst.report import render
-    from twanalyst.synthesize import SynthesisError, synthesize
+    from twanalyst.synthesize import SynthesisError, combine, synthesize_global, synthesize_stocks
     from twanalyst.validate import validate
 
     if args.collect:
@@ -89,22 +141,50 @@ def cmd_report(args) -> int:
     if scored:
         print(f"驗證了 {len(scored)} 筆到期判斷")
     today = taipei_today()
-    fp = factpack.build(conn, cfg, today)
-    codes = cfg.target_codes()
-    output = synth = validation = None
+
+    # 1. 全球與大盤的事實 → AI 判斷情勢、各因子的方向、看好看壞的產業
+    prep = screen.prepare(conn, cfg, today) if cfg.s("universe", "enabled", default=True) else None
+    fp = factpack.build_global(conn, cfg, today, prep)
+    first = second = None
     error = None
     if not args.dry_run:
         try:
-            synth = synthesize(fp.to_prompt(), cfg, codes)
-            output = synth.output
-            validation = validate(output, fp, codes)
+            first = synthesize_global(fp.prompt_global(), cfg)
         except SynthesisError as e:
-            error = str(e)
+            error = f"第一步（全球情勢判斷）失敗：{e}"
             print(f"AI 彙整失敗：{error}", file=sys.stderr)
+    view = first.output if first else None
+
+    # 2. 程式依判斷篩選全市場；沒有 AI 判斷時（dry-run 或第一步失敗）只用動能與營收
+    scr = None
+    if prep is not None:
+        skip = set(cfg.target_codes()) | {h.code for h in cfg.holdings}
+        scr = screen.run(prep, cfg, screen.outlook_from(view), exclude=skip)
+        if scr["ready"]:
+            f = scr["funnel"]
+            print(f"篩選：{f['companies']} 家公司 → 成交金額前 {f['members']} 檔 → 有足夠歷史的 {f['eligible']} 檔 → "
+                  f"候選 {f['candidates']} 檔")
+        else:
+            print(f"沒有做全市場篩選：{scr.get('reason', '')}")
+    targets, roles, warns = factpack.stock_targets(conn, cfg, scr)
+    warns += _candidate_events(cfg, conn, [t.code for t in targets if roles[t.code] == "candidate"], today)
+    fp.warnings = sorted(set(fp.warnings) | set(warns))
+    factpack.add_stocks(fp, conn, cfg, today, targets, roles, scr, prep, screen.outlook_from(view))
+
+    # 3. AI 逐檔評估候選、持股與固定追蹤的標的
+    if first is not None:
+        try:
+            second = synthesize_stocks(fp.prompt_stocks(view), cfg)
+        except SynthesisError as e:
+            error = f"第二步（逐檔評估）失敗：{e}"
+            print(f"AI 彙整失敗：{error}", file=sys.stderr)
+    synth = combine(first, second) if first is not None else None
+    output = synth.output if synth else None
+    validation = validate(output, fp) if output else None
     md = render(cfg, fp, output, synth, validation, dry_run=args.dry_run, error=error)
 
     cfg.reports_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "-dryrun" if args.dry_run else ("-ai-failed" if output is None else "")
+    suffix = "-dryrun" if args.dry_run else ("-ai-failed" if error else "")
     path = cfg.reports_dir / f"{fp.as_of}{suffix}.md"
     n = 2
     while path.exists() and not args.overwrite:
@@ -122,15 +202,11 @@ def cmd_report(args) -> int:
          json.dumps(output, ensure_ascii=False) if output else None, str(path), int(args.dry_run)))
     conn.commit()
 
-    if output and validation:
-        meta = {t["code"]: t for t in fp.targets}
-        preds = [{"code": t["code"], "prob_up": t["prob_up_4w"], "base_rate": meta[t["code"]].get("base_rate"),
-                  "start_date": meta[t["code"]].get("last_date")}
-                 for t in output.get("targets") or [] if t.get("code") in validation.valid_codes]
-        k = journal.record_predictions(conn, report_id, preds, fp.horizon_weeks)
+    if output and validation and second is not None:
+        k = journal.record_predictions(conn, report_id, _predictions(output, fp, validation), fp.horizon_weeks)
         print(f"記錄 {k} 筆判斷，{fp.horizon_weeks} 週後可驗證")
-        if validation.errors:
-            print(f"AI 輸出檢查有 {len(validation.errors)} 個錯誤，已標示在報告開頭", file=sys.stderr)
+    if validation and validation.errors:
+        print(f"AI 輸出檢查有 {len(validation.errors)} 個錯誤，已標示在報告開頭", file=sys.stderr)
     if synth:
         cost = f"，估計 US${synth.cost_usd:.2f}" if synth.cost_usd is not None else ""
         print(f"tokens：輸入 {synth.input_tokens:,}、輸出 {synth.output_tokens:,}{cost}"
@@ -169,13 +245,15 @@ def cmd_render(args) -> int:
         synth = SynthesisResult(output=output, model=row["model"] or "", served_model=row["served_model"] or "",
                                 fallback_ran=bool(row["fallback_ran"]), input_tokens=row["input_tokens"] or 0,
                                 output_tokens=row["output_tokens"] or 0, cost_usd=row["cost_usd"], stop_reason="end_turn")
-        validation = validate(output, fp, [t["code"] for t in fp.targets])
+        validation = validate(output, fp)
+        if "targets" not in output:
+            error = "這份報告只完成第一步（全球情勢判斷），逐檔評估當時沒有成功；錯誤訊息沒有存進資料庫"
     elif not row["dry_run"]:
         error = "當時的錯誤訊息沒有存進資料庫"
     md = render(cfg, fp, output, synth, validation, dry_run=bool(row["dry_run"]), error=error)
 
     cfg.reports_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "-dryrun" if row["dry_run"] else ("-ai-failed" if output is None else "")
+    suffix = "-dryrun" if row["dry_run"] else ("-ai-failed" if error else "")
     # 資料庫可能是從別台電腦搬來的（例如 Windows 筆電 → NAS）：只取檔名，兩種路徑分隔符號都認得
     name = PureWindowsPath(row["markdown_path"]).name if row["markdown_path"] else f"{fp.as_of}{suffix}.md"
     path = cfg.reports_dir / name
@@ -208,7 +286,16 @@ def cmd_status(args) -> int:
     cfg, conn = _setup(args)
     print(f"資料庫：{store.describe(cfg.database)}")
     print(f"模型：{cfg.model or '（未設定：請設定 TWANALYST_MODEL 或 settings.local.yaml 的 model）'}")
-    print(f"觀察標的：{', '.join(f'{t.code} {t.name}' for t in cfg.targets)}")
+    print(f"固定追蹤：{', '.join(f'{t.code} {t.name}' for t in cfg.targets)}")
+    print(f"持股：{len(cfg.holdings)} 檔" + ("" if cfg.holdings else "（還沒有設定：見 config/holdings.yaml 的說明）"))
+    from twanalyst import universe
+    u = universe.status(conn)
+    if u["ranked"]:
+        left = u["members"] - u["with_history"]
+        print(f"全市場篩選名單：{u['ranked']:,} 家公司有成交資料，取成交金額前 {u['members']} 檔，其中 {u['with_history']} 檔的歷史股價已補齊"
+              + (f"（還有 {left} 檔沒補，下次 collect 會接著補）" if left else ""))
+    else:
+        print("全市場篩選名單：還沒有資料（執行 twanalyst collect 後才有）")
     print("\n各來源最近一次收集：")
     for st in factpack.source_status(conn):
         print(f"  {st['source']:<11} {st['last_status']:<8} {st['last_run']}  {st['message'][:120]}")
@@ -216,7 +303,7 @@ def cmd_status(args) -> int:
     for src, n, lo, hi in conn.execute("SELECT source, COUNT(*), MIN(date), MAX(date) FROM series_obs GROUP BY source ORDER BY source"):
         print(f"  {src:<11} {n:>8} 筆  {lo} ~ {hi}")
     srcs = [r[0] for r in conn.execute("SELECT DISTINCT source FROM prices ORDER BY source")]
-    print(f"\n觀察標的的資料累積（價格來源：{'、'.join(srcs) or '尚無'}）：")
+    print(f"\n固定追蹤標的的資料累積（價格來源：{'、'.join(srcs) or '尚無'}）：")
     for line in progress.lines(progress.accumulation(conn, cfg)):
         print(line)
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
@@ -347,6 +434,8 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("collect", help="收集資料")
     c.add_argument("--only", help=f"只收集這些來源（逗號分隔）：{','.join(SOURCES)}")
     c.add_argument("--skip", help="略過這些來源（逗號分隔）")
+    c.add_argument("--wait", action="store_true",
+                   help="FinMind 每小時額度用完時等到可以繼續（第一次補全市場歷史股價用；不加則停下來，下次收集接著補）")
     c.set_defaults(func=cmd_collect)
 
     f = sub.add_parser("factpack", help="輸出交給 AI 的事實包（JSON）")

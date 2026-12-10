@@ -8,7 +8,7 @@ import pandas as pd
 from twanalyst import cli, factpack, journal, progress, store
 from twanalyst.prices import price_series
 from twanalyst.report import render
-from twanalyst.synthesize import SYSTEM_PROMPT
+from twanalyst.synthesize import SYSTEM_STOCKS
 
 AS_OF = date(2026, 12, 9)
 MISSED = ["2026-11-20", "2026-11-25"]  # 2330 這兩天沒有收集到
@@ -101,7 +101,7 @@ def test_status_prints_progress_and_next_due(cfg, capsys):
     assert cli.main(["--config-dir", str(cfg.config_dir), "--data-dir", str(cfg.data_dir),
                      "--reports-dir", str(cfg.reports_dir), "status"]) == 0
     out = capsys.readouterr().out
-    assert "觀察標的的資料累積" in out and "2330 2026-11-20" in out
+    assert "固定追蹤標的的資料累積" in out and "2330 2026-11-20" in out
     assert "待驗證 1 筆；最早 2027-01-01 期滿" in out
 
 
@@ -126,5 +126,5 @@ def test_scoring_without_base_rate_is_against_half(conn, cfg):
 
 
 def test_prompt_explains_missing_base_rate_and_untested_hypotheses():
-    assert "基準率為 null" in SYSTEM_PROMPT and "以 0.5 為錨點" in SYSTEM_PROMPT
-    assert "「資料不足」" in SYSTEM_PROMPT and "未經驗證的假設" in SYSTEM_PROMPT
+    assert "基準率為 null" in SYSTEM_STOCKS and "以 0.5 為錨點" in SYSTEM_STOCKS
+    assert "「資料不足」" in SYSTEM_STOCKS and "未經驗證的假設" in SYSTEM_STOCKS

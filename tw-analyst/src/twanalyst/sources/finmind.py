@@ -1,6 +1,8 @@
 """FinMind（https://finmindtrade.com/）：台股歷史股價、除權息／分割／面額變更／減資參考價、大盤法人與融資。
 
-需要使用者自己的 token（環境變數 FINMIND_TOKEN）。注意事項（依 FinMind 文件）：
+token 是選用的（環境變數 FINMIND_TOKEN）。注意事項（依 FinMind 文件與實測）：
+- 流量限制：沒帶 token 每小時 300 次請求，註冊並驗證信箱後帶 token 是 600 次。本模組用到的資料集沒帶 token 也拿得到
+  （2026-12-10 實測）；「一次抓全市場某一天」與還原股價（TaiwanStockPriceAdj）是付費等級才有，所以全市場歷史只能逐檔抓。
 - 短時間大量 4xx 錯誤會被封鎖 IP，所以 4xx 一律不重試；402 代表額度用完，本次收集立即停止。
 - 週日 00:00–03:00 維護。
 - 使用條款：僅供研究參考，不可公開即時顯示、轉散布原始資料或做鏡像服務 → 資料只存在本機資料庫。"""
@@ -51,16 +53,17 @@ def parse_dividend_result(rows: list[dict]) -> list[dict]:
             for r in rows if r.get("after_price")]
 
 
-def parse_split(rows: list[dict], codes: set[str]) -> list[dict]:
+def parse_split(rows: list[dict], codes: set[str] | None = None) -> list[dict]:
+    """codes=None 表示全部代號都留（這個資料集一次回傳全市場，篩選名單裡的股票也用得到）。"""
     return [{"code": str(r["stock_id"]), "date": r["date"], "kind": "split", "source": "finmind",
              "before_price": r.get("before_price"), "ref_price": r.get("after_price"), "note": r.get("type")}
-            for r in rows if str(r.get("stock_id")) in codes and r.get("after_price")]
+            for r in rows if (codes is None or str(r.get("stock_id")) in codes) and r.get("after_price")]
 
 
-def parse_par_value(rows: list[dict], codes: set[str]) -> list[dict]:
+def parse_par_value(rows: list[dict], codes: set[str] | None = None) -> list[dict]:
     return [{"code": str(r["stock_id"]), "date": r["date"], "kind": "par_value", "source": "finmind",
              "before_price": r.get("before_close"), "ref_price": r.get("after_ref_close"), "note": "面額變更"}
-            for r in rows if str(r.get("stock_id")) in codes and r.get("after_ref_close")]
+            for r in rows if (codes is None or str(r.get("stock_id")) in codes) and r.get("after_ref_close")]
 
 
 def parse_capital_reduction(rows: list[dict]) -> list[dict]:
@@ -98,28 +101,116 @@ def _next_start(last: str | None, default: str) -> str:
     return (date.fromisoformat(last) + timedelta(days=1)).isoformat()
 
 
-def collect(ctx: Context) -> int:
-    token_env = ctx.cfg.s("finmind", "token_env", default="FINMIND_TOKEN")
-    token = os.environ.get(token_env, "").strip()
-    if not token:
-        raise RuntimeError(f"未設定 {token_env}，略過 FinMind（無法取得完整歷史股價與法人資料）")
-    ctx.http.set_min_interval(HOST, float(ctx.cfg.s("finmind", "min_interval_seconds", default=1.0)))
-    headers = {"Authorization": f"Bearer {token}"}
-    backfill = str(ctx.cfg.s("finmind", "backfill_start", default="2019-01-01"))
-    today = ctx.today.isoformat()
-    codes = ctx.cfg.target_codes()
-    total = 0
-    errors: list[str] = []
+# 這個程序送出 FinMind 請求的時間（HttpClient.clock 的秒數）；各收集器共用，才不會合起來超過每小時上限
+_SENT: list[float] = []
 
-    def get(dataset: str, **params) -> list[dict]:
+
+class Client:
+    """FinMind 請求：帶不帶 token 都能用；自己數請求次數，不超過每小時上限。"""
+
+    def __init__(self, ctx: Context):
+        token_env = ctx.cfg.s("finmind", "token_env", default="FINMIND_TOKEN")
+        self.ctx = ctx
+        self.token = os.environ.get(token_env, "").strip()
+        self.headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        # 比官方上限（300／600）留一點餘裕：同一個 IP 可能還有別的請求
+        self.limit = int(ctx.cfg.s("finmind", "requests_per_hour", default=0) or (560 if self.token else 280))
+        ctx.http.set_min_interval(HOST, float(ctx.cfg.s("finmind", "min_interval_seconds", default=1.0)))
+
+    def _take(self) -> None:
+        http = self.ctx.http
+        now = http.clock()
+        while _SENT and now - _SENT[0] >= 3600:
+            _SENT.pop(0)
+        if len(_SENT) >= self.limit:
+            wait = 3600 - (now - _SENT[0]) + 5
+            if not self.ctx.wait_for_quota:
+                raise QuotaExceeded(f"FinMind 這一小時已送出 {len(_SENT)} 次請求（上限設為 {self.limit}），"
+                                    f"約 {wait / 60:.0f} 分鐘後可以繼續；下次收集會接著補")
+            self.ctx.log(f"  FinMind 這一小時已送出 {len(_SENT)} 次請求，等 {wait / 60:.0f} 分鐘再繼續")
+            http.sleep(wait)
+            now = http.clock()
+            while _SENT and now - _SENT[0] >= 3600:
+                _SENT.pop(0)
+        _SENT.append(now)
+
+    def get(self, dataset: str, **params) -> list[dict]:
+        self._take()
         try:
-            resp = ctx.http.get(URL, params={"dataset": dataset, **params}, headers=headers,
-                                retry_statuses=(502, 503, 504))
+            resp = self.ctx.http.get(URL, params={"dataset": dataset, **params}, headers=self.headers or None,
+                                     retry_statuses=(502, 503, 504))
         except HttpError as e:
             if e.status == 402:
                 raise QuotaExceeded(f"FinMind 額度已用完（402）：{e.message}") from e
             raise
         return check_payload(resp.json(), dataset)
+
+
+EVENT_DATASETS = (("除權息", "TaiwanStockDividendResult", parse_dividend_result),
+                  ("減資", "TaiwanStockCapitalReductionReferencePrice", parse_capital_reduction))
+
+
+def events_due(ctx: Context, codes: list[str]) -> list[str]:
+    """哪些代號該（再）查除權息：沒查過，或上次查是 finmind.events_refresh_days 天以前。"""
+    days = int(ctx.cfg.s("finmind", "events_refresh_days", default=6))
+    cutoff = (ctx.today - timedelta(days=days)).isoformat()
+    checked = store.events_checked(ctx.conn)
+    return [c for c in codes if checked.get(c, "") < cutoff]
+
+
+def fetch_events(ctx: Context, codes: list[str], client: Client | None = None,
+                 max_failures: int = 0) -> tuple[int, list[str], list[str]]:
+    """補除權息與減資參考價（每檔 2 次請求），最近查過的代號略過。
+    給追蹤標的、以及剛被篩選出來還沒有還原資料的候選股用。回傳（筆數, 錯誤, 這次沒查成的代號）。
+    max_failures：連續這麼多次請求失敗就停止（0＝不停止）。產生報告時用：FinMind 連不上時不要一檔一檔等下去。"""
+    todo = events_due(ctx, codes)
+    if not todo:
+        return 0, [], []
+    client = client or Client(ctx)
+    backfill = str(ctx.cfg.s("finmind", "backfill_start", default="2019-01-01"))
+    today = ctx.today.isoformat()
+    total, errors, done = 0, [], set()
+    streak = 0
+    try:
+        for code in todo:
+            ok = True
+            for label, dataset, parse in EVENT_DATASETS:
+                try:
+                    total += store.upsert_events(ctx.conn, parse(client.get(dataset, data_id=code, start_date=backfill)))
+                    streak = 0
+                except QuotaExceeded:
+                    raise
+                except Exception as e:
+                    ok = False
+                    streak += 1
+                    errors.append(f"{code} {label}: {e}")
+                    if max_failures and streak >= max_failures:
+                        break
+            if ok:
+                store.mark_events_checked(ctx.conn, code, today)
+                done.add(code)
+            ctx.conn.commit()
+            if max_failures and streak >= max_failures:
+                errors.append(f"連續 {streak} 次請求失敗，停止這次查詢")
+                break
+    except QuotaExceeded as e:
+        errors.append(str(e))
+    ctx.conn.commit()
+    return total, errors, [c for c in todo if c not in done]
+
+
+def collect(ctx: Context) -> int:
+    from twanalyst.universe import tracked_codes
+
+    client = Client(ctx)
+    backfill = str(ctx.cfg.s("finmind", "backfill_start", default="2019-01-01"))
+    today = ctx.today.isoformat()
+    codes = sorted(tracked_codes(ctx.conn, ctx.cfg))
+    total = 0
+    errors: list[str] = []
+    get = client.get
+    if not client.token:
+        ctx.log(f"  FinMind：沒有設定 token，以未註冊的額度執行（每小時上限 {client.limit} 次）")
 
     def step(label: str, fn) -> None:
         nonlocal total
@@ -133,22 +224,26 @@ def collect(ctx: Context) -> int:
             errors.append(f"{label}: {e}")
 
     try:
+        # 分割與面額變更：各一個請求就是全市場，全部存下來（篩選名單裡的股票也要用）
+        step("分割", lambda: store.upsert_events(ctx.conn, parse_split(get("TaiwanStockSplitPrice"))))
+        step("面額變更", lambda: store.upsert_events(
+            ctx.conn, parse_par_value(get("TaiwanStockParValueChange", start_date=max(backfill, "2020-01-01")))))
+
+        due = set(events_due(ctx, codes))
         for code in codes:
             last = store.max_date(ctx.conn, "prices", "code=? AND source='finmind'", (code,))
             start = _next_start(last, backfill)
             if start <= today:
                 step(f"{code} 股價", lambda: store.upsert_prices(
                     ctx.conn, parse_prices(get("TaiwanStockPrice", data_id=code, start_date=start, end_date=today))))
-            step(f"{code} 除權息", lambda: store.upsert_events(
-                ctx.conn, parse_dividend_result(get("TaiwanStockDividendResult", data_id=code, start_date=backfill))))
-            step(f"{code} 減資", lambda: store.upsert_events(ctx.conn, parse_capital_reduction(
-                get("TaiwanStockCapitalReductionReferencePrice", data_id=code, start_date=backfill))))
+            if code in due:
+                before = len(errors)
+                for label, dataset, parse in EVENT_DATASETS:
+                    step(f"{code} {label}", lambda: store.upsert_events(
+                        ctx.conn, parse(get(dataset, data_id=code, start_date=backfill))))
+                if len(errors) == before:
+                    store.mark_events_checked(ctx.conn, code, today)
             ctx.conn.commit()
-
-        cs = set(codes)
-        step("分割", lambda: store.upsert_events(ctx.conn, parse_split(get("TaiwanStockSplitPrice"), cs)))
-        step("面額變更", lambda: store.upsert_events(
-            ctx.conn, parse_par_value(get("TaiwanStockParValueChange", start_date=max(backfill, "2020-01-01")), cs)))
 
         for idx in ("TAIEX", "TPEx"):
             last = store.max_date(ctx.conn, "series_obs", "source='finmind' AND series_id=?", (f"TRI:{idx}",))

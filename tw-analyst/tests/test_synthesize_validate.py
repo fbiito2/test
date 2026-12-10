@@ -1,43 +1,82 @@
-"""AI 呼叫的參數、回應解析（含伺服器端備援、拒答、截斷）與輸出檢查。全部使用假物件，不連網。"""
+"""AI 呼叫的參數（一份週報呼叫兩次）、回應解析（含伺服器端備援、拒答、截斷）與輸出檢查。全部使用假物件，不連網。"""
 
 import copy
 import json
+from dataclasses import replace
 from types import SimpleNamespace as NS
 
 import pytest
 
+from twanalyst import holdings as hold
 from twanalyst.factpack import Fact, FactPack
-from twanalyst.synthesize import (SynthesisError, SynthesisRefused, output_schema, parse_message, synthesize)
+from twanalyst.synthesize import (SYSTEM_GLOBAL, SYSTEM_STOCKS, SynthesisError, SynthesisRefused, SynthesisResult, combine,
+                                  global_schema, parse_message, stocks_schema, synthesize_global, synthesize_stocks)
 from twanalyst.validate import validate
 
-CODES = ["2330", "2317"]
+CANDIDATES = ["1101", "1102", "1103"]
+ALL = CANDIDATES + ["2330", "0050"]
 
 
-def fake_pack() -> FactPack:
+def fake_pack(**sections) -> FactPack:
+    """三檔候選（要推薦兩檔）、一檔持股（2330）、一檔固定追蹤（0050）。"""
     facts = [Fact("M1", "macro", "[FRED DGS10] 美國10年期公債殖利率：4.12%（2026-12-05）；1週 +0.08 百分點"),
              Fact("N1", "news", "[GDELT] 主題「台海情勢」：為前 83 天平均的 1.80 倍"),
-             Fact("S1", "target", "[價格] 台積電(2330) 還原報酬 4週 -5.0%", "2330"),
-             Fact("S2", "target", "[價格] 鴻海(2317) 還原報酬 4週 +2.0%", "2317"),
-             Fact("X1", "exposure", "[曝險假設] … → 支持", "2330")]
+             Fact("F1", "factor", "[因子 nasdaq] 那斯達克週報酬：最近一週 +1.20%"),
+             Fact("F2", "factor", "[因子 us10y] 美國10年期殖利率週變化：最近一週 +0.08"),
+             Fact("I1", "industry_stat", "[產業] 半導體業：篩選名單內 5 檔"),
+             Fact("S1", "target", "[價格] 候選甲(1101) 還原報酬 4週 -5.0%", "1101", "stock"),
+             Fact("S2", "target", "[價格] 候選乙(1102) 還原報酬 4週 +2.0%", "1102", "stock"),
+             Fact("S3", "target", "[價格] 候選丙(1103) 還原報酬 4週 +9.0%", "1103", "stock"),
+             Fact("S4", "target", "[價格] 台積電(2330) 還原報酬 4週 +3.0%", "2330", "stock"),
+             Fact("S5", "target", "[價格] 元大台灣50(0050) 還原報酬 4週 +1.0%", "0050", "stock"),
+             Fact("Q1", "holding", "[持股] 台積電(2330)：持有 1,000 股，每股成本 900.00，未實現損益 +100,000 元（+11.1%）",
+                  "2330", "stock"),
+             Fact("L1", "level", "[參考價位] 台積電(2330) 現價 1,000.00。可以選的價位代號：ma60、low_12w、cost", "2330", "stock"),
+             Fact("X1", "exposure", "[曝險假設] … → 支持", "2330", "stock")]
+    targets = [{"code": c, "name": n, "role": "candidate", "base_rate": 0.55}
+               for c, n in zip(CANDIDATES, ("候選甲", "候選乙", "候選丙"))]
+    targets += [{"code": "2330", "name": "台積電", "role": "holding", "base_rate": 0.55,
+                 "levels": {"ma60": 950.0, "low_12w": 900.0, "cost": 900.0}},
+                {"code": "0050", "name": "元大台灣50", "role": "watch", "base_rate": None}]
+    base = {"factors": [{"key": "nasdaq", "label": "那斯達克週報酬", "id": "F1"},
+                        {"key": "us10y", "label": "美國10年期殖利率週變化", "id": "F2"}],
+            "industries": [{"industry": "半導體業", "n": 5, "tiltable": True, "id": "I1"},
+                           {"industry": "水泥工業", "n": 2, "tiltable": False}],
+            "picks_wanted": 2}
     return FactPack(as_of="2026-12-09", generated_at="t", horizon_weeks=4, benchmark="0050", facts=facts,
-                    targets=[{"code": c, "base_rate": 0.55} for c in CODES], sections={}, source_status=[], warnings=[])
+                    targets=targets, sections=base | sections, source_status=[], warnings=[])
 
 
-def good_output() -> dict:
-    def tgt(code, p, fid):
-        return {"code": code, "prob_up_4w": p, "thesis": "測試論點",
-                "evidence": [{"point": "殖利率上升 0.08 百分點", "fact_ids": ["M1"]}],
-                "counter_evidence": [{"point": "近 4 週表現", "fact_ids": [fid]}],
-                "invalidation": "殖利率回落", "watch_next": ["CPI"]}
+def tgt(code, p, fid):
+    return {"code": code, "prob_up_4w": p, "thesis": "測試論點",
+            "evidence": [{"point": "殖利率上升 0.08 百分點", "fact_ids": ["M1"]}],
+            "counter_evidence": [{"point": "近 4 週表現", "fact_ids": [fid]}],
+            "invalidation": "殖利率回落", "watch_next": ["CPI"]}
+
+
+def global_part() -> dict:
     return {"headline": "h", "global_summary": "g（M1）",
             "top_changes": [{"title": "t", "detail": "d", "taiwan_impact": "i", "fact_ids": ["M1", "N1"]}],
             "scenarios": [{"name": "base", "probability": 0.5, "description": "", "triggers": [], "fact_ids": ["M1"]},
                           {"name": "bull", "probability": 0.25, "description": "", "triggers": [], "fact_ids": ["N1"]},
                           {"name": "bear", "probability": 0.25, "description": "", "triggers": [], "fact_ids": ["N1"]}],
-            "transmission": [{"driver": "美債", "channel": "評價", "affected_codes": ["2330"], "direction": "negative",
-                              "confidence": "medium", "fact_ids": ["M1", "X1"]}],
-            "targets": [tgt("2330", 0.5, "S1"), tgt("2317", 0.6, "S2")],
-            "sensitivity_notes": "", "data_gaps": []}
+            "transmission": [{"driver": "美債", "channel": "評價", "affected_industries": ["半導體業"],
+                              "direction": "negative", "confidence": "medium", "fact_ids": ["M1"]}],
+            "factor_outlook": [{"factor": "nasdaq", "direction": "up", "confidence": 0.6, "reason": "r", "fact_ids": ["F1"]},
+                               {"factor": "us10y", "direction": "flat", "confidence": 0.2, "reason": "r", "fact_ids": []}],
+            "industry_tilts": [{"industry": "半導體業", "stance": "favor", "confidence": 0.5, "reason": "r",
+                                "fact_ids": ["I1"]}],
+            "data_gaps": []}
+
+
+def good_output() -> dict:
+    return global_part() | {
+        "picks": ["1102", "1101"],
+        "passed": [{"code": "1103", "prob_up_4w": 0.45, "reason": "近期漲多"}],
+        "targets": [tgt("1102", 0.6, "S2"), tgt("1101", 0.56, "S1"), tgt("2330", 0.5, "S4"), tgt("0050", 0.5, "S5")],
+        "holdings": [{"code": "2330", "action": "續抱", "add_level": "ma60", "trim_level": "low_12w",
+                      "rationale": "未實現損益 +11.1%，續抱", "fact_ids": ["Q1", "L1"]}],
+        "portfolio_note": "只有一檔", "sensitivity_notes": "", "data_gaps": []}
 
 
 def text_block(t):
@@ -105,22 +144,59 @@ class FakeClient:
         return FakeStream(self.m)
 
 
-def test_synthesize_request_shape(cfg, monkeypatch):
+def test_request_shape_of_both_calls(cfg, monkeypatch):
     monkeypatch.setenv("TWANALYST_MODEL", "test-model-id")
-    client = FakeClient(msg([text_block(json.dumps(good_output()))]))
-    r = synthesize({"facts": []}, cfg, CODES, client=client)
+    client = FakeClient(msg([text_block(json.dumps({"headline": "h"}))]))
+
+    # 第一次：全球情勢。可以表態的因子與產業來自事實包，寫進 schema 的 enum
+    prompt = {"factors": [{"factor": "nasdaq", "label": "那斯達克週報酬", "fact_id": "F1"}],
+              "industries": [{"industry": "半導體業", "stocks_in_screen": 5, "fact_id": "I1"}], "facts": []}
+    r = synthesize_global(prompt, cfg, client=client)
     k = client.kwargs
-    assert k["model"] == "test-model-id" and k["max_tokens"] == 64000
+    assert k["model"] == "test-model-id" and k["max_tokens"] == 64000 and k["system"] == SYSTEM_GLOBAL
     assert k["betas"] == ["server-side-fallback-2026-07-01"] and k["fallbacks"] == "default"
-    assert k["output_config"]["effort"] == "high"
-    assert k["output_config"]["format"]["type"] == "json_schema"
-    assert "<factpack>" in k["messages"][0]["content"] and k["messages"][-1]["role"] == "user"
+    assert k["output_config"]["effort"] == "high" and k["output_config"]["format"]["type"] == "json_schema"
+    content = k["messages"][0]["content"]
+    assert "<factpack>" in content and "只有全球與大盤" in content and k["messages"][-1]["role"] == "user"
+    props = k["output_config"]["format"]["schema"]["properties"]
+    assert props["factor_outlook"]["items"]["properties"]["factor"]["enum"] == ["nasdaq"]
+    assert props["industry_tilts"]["items"]["properties"]["industry"]["enum"] == ["半導體業"]
+    assert props["transmission"]["items"]["properties"]["affected_industries"]["items"]["enum"] == ["半導體業"]
+    assert "targets" not in props and "picks" not in props
     assert r.output["headline"] == "h"
 
+    # 第二次：逐檔評估。候選、持股、固定追蹤的代號各自限制在自己的欄位
+    prompt = {"candidates": ["1101", "1102"], "holdings": ["2330"], "watch": ["0050"], "picks_wanted": 1, "facts": []}
+    synthesize_stocks(prompt, cfg, client=client)
+    k = client.kwargs
+    assert k["system"] == SYSTEM_STOCKS and "逐檔評估" in k["messages"][0]["content"]
+    props = k["output_config"]["format"]["schema"]["properties"]
+    assert props["picks"]["items"]["enum"] == ["1101", "1102"]
+    assert props["passed"]["items"]["properties"]["code"]["enum"] == ["1101", "1102"]
+    assert props["targets"]["items"]["properties"]["code"]["enum"] == ["1101", "1102", "2330", "0050"]
+    h = props["holdings"]["items"]["properties"]
+    assert h["code"]["enum"] == ["2330"] and h["action"]["enum"] == list(hold.ACTIONS)
+    assert h["add_level"]["enum"] == [*hold.LEVELS, hold.NONE] == h["trim_level"]["enum"]
+    assert "scenarios" not in props and "factor_outlook" not in props
 
-def test_synthesize_requires_model(cfg):
+
+def test_schema_leaves_out_what_this_report_does_not_have():
+    # 沒有候選（篩選沒做成）、沒有持股：不要求 picks、passed、holdings
+    props = stocks_schema([], [], ["0050"])["properties"]
+    assert set(props) == {"targets", "sensitivity_notes", "data_gaps"}
+    assert props["targets"]["items"]["properties"]["code"]["enum"] == ["0050"]
+    assert {"holdings", "portfolio_note"} <= set(stocks_schema([], ["2330"], [])["properties"])
+    # 沒有因子與產業清單（篩選名單還沒有資料）：不要求這兩張表；空的清單不能寫成 enum
+    props = global_schema([], [])["properties"]
+    assert "factor_outlook" not in props and "industry_tilts" not in props
+    assert props["transmission"]["items"]["properties"]["affected_industries"]["items"] == {"type": "string"}
+
+
+def test_requires_model(cfg):
     with pytest.raises(SynthesisError, match="TWANALYST_MODEL"):
-        synthesize({}, cfg, CODES, client=FakeClient(None))
+        synthesize_global({}, cfg, client=FakeClient(None))
+    with pytest.raises(SynthesisError, match="TWANALYST_MODEL"):
+        synthesize_stocks({}, cfg, client=FakeClient(None))
 
 
 class RaisingClient(FakeClient):
@@ -132,19 +208,19 @@ class RaisingClient(FakeClient):
         raise self.exc
 
 
-def test_synthesize_wraps_sdk_errors_but_not_bugs(cfg, monkeypatch):
+def test_wraps_sdk_errors_but_not_bugs(cfg, monkeypatch):
     import anthropic
     httpx = pytest.importorskip("httpx2")  # anthropic SDK 2.x 使用的 HTTP 函式庫
     monkeypatch.setenv("TWANALYST_MODEL", "test-model-id")
     # SDK 找不到憑證時拋出的 TypeError（訊息取自 SDK 原始碼）
     no_auth = TypeError('"Could not resolve authentication method. Expected one of api_key, auth_token, or credentials to be set."')
     with pytest.raises(SynthesisError, match="ant auth login"):
-        synthesize({}, cfg, CODES, client=RaisingClient(no_auth))
+        synthesize_global({}, cfg, client=RaisingClient(no_auth))
     req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     with pytest.raises(SynthesisError, match="無法連線"):
-        synthesize({}, cfg, CODES, client=RaisingClient(anthropic.APIConnectionError(request=req)))
+        synthesize_stocks({}, cfg, client=RaisingClient(anthropic.APIConnectionError(request=req)))
     with pytest.raises(ValueError):  # 程式錯誤不應被吞掉
-        synthesize({}, cfg, CODES, client=RaisingClient(ValueError("bug")))
+        synthesize_global({}, cfg, client=RaisingClient(ValueError("bug")))
 
 
 def test_schema_objects_all_closed():
@@ -160,17 +236,52 @@ def test_schema_objects_all_closed():
         elif isinstance(node, list):
             for v in node:
                 walk(v)
-    s = output_schema(CODES)
-    walk(s)
-    assert s["properties"]["targets"]["items"]["properties"]["code"]["enum"] == CODES
+    walk(global_schema(["nasdaq", "us10y"], ["半導體業"]))
+    walk(stocks_schema(CANDIDATES, ["2330"], ["0050"]))
+    walk(global_schema([], []))
+    walk(stocks_schema([], [], []))
+
+
+def test_combine_adds_up_both_calls():
+    a = SynthesisResult(output={"headline": "h", "data_gaps": ["g1"]}, model="m", served_model="m1", fallback_ran=False,
+                        input_tokens=100, output_tokens=10, cost_usd=0.1, stop_reason="end_turn")
+    b = SynthesisResult(output={"targets": [], "data_gaps": ["g2"]}, model="m", served_model="m2", fallback_ran=True,
+                        input_tokens=200, output_tokens=20, cost_usd=0.2, stop_reason="end_turn")
+    c = combine(a, b)
+    # 沒有候選、沒有持股時第二次不會輸出 picks、passed、holdings：補成空的，報告才知道這是新格式
+    assert c.output == {"headline": "h", "targets": [], "data_gaps": ["g1", "g2"], "picks": [], "passed": [], "holdings": []}
+    assert (c.input_tokens, c.output_tokens) == (300, 30) and c.cost_usd == pytest.approx(0.3)
+    assert c.fallback_ran and c.served_model == "m1、m2"
+    assert combine(a, replace(b, served_model="m1")).served_model == "m1"
+    assert combine(a, replace(b, cost_usd=None)).cost_usd is None  # 有一次算不出費用就不給總數
+    assert combine(a, None) is a                                   # 第二次沒有成功：只有第一次的結果
+
+
+def test_prompts_carry_the_rules_each_step_needs():
+    for text in (SYSTEM_GLOBAL, SYSTEM_STOCKS):
+        assert "只能根據事實包推論" in text and "不要用 Markdown 語法" in text
+    assert "factor_outlook" in SYSTEM_GLOBAL and "industry_tilts" in SYSTEM_GLOBAL and "最多 6 個" in SYSTEM_GLOBAL
+    assert "picks_wanted" not in SYSTEM_GLOBAL
+    assert "剛好 picks_wanted 檔" in SYSTEM_STOCKS and "即使整體看法偏空也要選滿" in SYSTEM_STOCKS
+    assert "不可以自己寫出任何價位數字" in SYSTEM_STOCKS and "加碼、續抱、減碼、出場" in SYSTEM_STOCKS
+    assert "篩選分數高不等於會漲" in SYSTEM_STOCKS
 
 
 # ---------- 輸出檢查 ----------
 
+def errors_of(output, fp=None) -> str:
+    return "\n".join(validate(output, fp or fake_pack()).errors)
+
+
+def warnings_of(output, fp=None) -> str:
+    return "\n".join(validate(output, fp or fake_pack()).warnings)
+
+
 def test_validate_good_output():
-    v = validate(good_output(), fake_pack(), CODES)
+    v = validate(good_output(), fake_pack())
     assert v.ok, v.errors
-    assert v.valid_codes == set(CODES)
+    assert v.warnings == []
+    assert v.valid_codes == {"1101", "1102", "2330", "0050"} and v.valid_passed == {"1103"}
 
 
 def test_validate_catches_problems():
@@ -180,14 +291,134 @@ def test_validate_catches_problems():
     o["targets"][0]["counter_evidence"] = []             # 缺反證
     o["targets"][1]["prob_up_4w"] = 1.4                  # 超出範圍
     o["targets"].append(copy.deepcopy(o["targets"][0]))  # 重複
-    v = validate(o, fake_pack(), CODES)
+    o["targets"].append(tgt("9999", 0.5, "S1"))          # 不在這次評估的清單
+    v = validate(o, fake_pack())
     joined = "\n".join(v.errors)
     assert "加總" in joined and "Z9" in joined and "反方證據" in joined and "0–1" in joined and "重複" in joined
-    assert v.valid_codes == {"2330"}
+    assert "標的 9999：不在這次評估的清單中" in joined
+    assert v.valid_codes == {"1102", "2330", "0050"}  # 1102 缺反證仍會記錄（機率是有效的），1101 機率無效不記錄
 
 
 def test_validate_number_mismatch_is_warning_only():
     o = good_output()
     o["targets"][0]["evidence"][0]["point"] = "殖利率大漲 0.35 百分點"
-    v = validate(o, fake_pack(), CODES)
-    assert v.ok and any("0.35" in w for w in v.warnings)
+    o["holdings"][0]["rationale"] = "未實現損益 +25.0%，續抱"
+    v = validate(o, fake_pack())
+    assert v.ok and any("0.35" in w for w in v.warnings) and any("持股 2330" in w and "25.0" in w for w in v.warnings)
+    o["targets"][2]["prob_up_4w"] = 0.85
+    assert any("偏極端" in w for w in validate(o, fake_pack()).warnings)
+
+
+def test_validate_picks_must_be_the_wanted_number_of_candidates():
+    o = good_output()
+    o["picks"] = ["1102", "2330"]                       # 持股不是候選
+    assert "推薦 2330：不是這次篩出的候選" in errors_of(o) and "應該推薦 2 檔，實際是 1 檔" in errors_of(o)
+    o["picks"] = ["1102", "1102"]
+    assert "推薦 1102：重複出現" in errors_of(o)
+    o["picks"] = ["1102", "1101", "1103"]               # 多推薦一檔
+    assert "應該推薦 2 檔，實際是 3 檔" in errors_of(o)
+
+    o = good_output()
+    o["passed"] = [{"code": "2330", "prob_up_4w": 0.4, "reason": "x"}, {"code": "1102", "prob_up_4w": 0.4, "reason": "x"},
+                   {"code": "1103", "prob_up_4w": 7, "reason": "x"}]
+    e = errors_of(o)
+    assert "沒推薦的候選 2330：不是這次篩出的候選" in e and "沒推薦的候選 1102：同時出現在推薦名單裡" in e
+    assert "沒推薦的候選 1103：prob_up_4w 不在 0–1" in e
+    o["passed"] = [{"code": "1103", "prob_up_4w": 0.4, "reason": "x"}] * 2
+    assert "沒推薦的候選 1103：重複出現" in errors_of(o)
+
+
+def test_validate_warns_about_loose_ends_in_the_ranking():
+    o = good_output()
+    o["passed"] = []
+    assert "既沒有被推薦、也沒有說明為什麼不選：['1103']" in warnings_of(o)
+
+    o = good_output()
+    o["passed"][0]["prob_up_4w"] = 0.58                 # 比推薦裡最低的 1101（0.56）高
+    w = warnings_of(o)
+    assert "沒被推薦的候選裡有機率比推薦的還高的（1103 0.58；推薦裡最低的是 1101 0.56）" in w
+
+    o = good_output()
+    o["targets"].append(tgt("1103", 0.5, "S3"))         # 沒推薦的候選也寫了完整評估：以完整評估的機率為準，只記一筆
+    v = validate(o, fake_pack())
+    assert v.ok and "1103" in v.valid_codes and v.valid_passed == set()
+    assert any("同時出現在逐檔評估與「沒推薦的候選」" in w for w in v.warnings)
+
+    o = good_output()
+    o["targets"] = [t for t in o["targets"] if t["code"] not in ("1101", "0050")]
+    o["holdings"] = []
+    w = warnings_of(o)
+    assert "AI 沒有對這些標的給出判斷：['1101', '0050']" in w and "AI 沒有對這些持股給出動作：['2330']" in w
+
+
+def test_validate_factor_outlook_and_industry_tilts():
+    o = good_output()
+    o["factor_outlook"] = [{"factor": "made_up", "direction": "up", "confidence": 0.5, "fact_ids": ["F1"]},
+                           {"factor": "nasdaq", "direction": "sideways", "confidence": 1.5, "fact_ids": ["F1"]},
+                           {"factor": "nasdaq", "direction": "up", "confidence": 0.5, "fact_ids": ["F1"]},
+                           {"factor": "us10y", "direction": "down", "confidence": 0.5, "fact_ids": []}]
+    e = errors_of(o)
+    assert "因子展望 made_up：不在因子清單裡" in e and "方向必須是 up、down 或 flat，收到 'sideways'" in e
+    assert "因子展望 nasdaq：信心不在 0–1：1.5" in e and "因子展望 nasdaq：重複出現" in e
+    assert "因子展望 us10y：沒有引用任何事實編號" in e  # 有方向就要有依據；flat 可以沒有
+
+    o = good_output()
+    o["factor_outlook"] = o["factor_outlook"][:1]
+    v = validate(o, fake_pack())
+    assert v.ok and any("AI 沒有對這些因子表態（篩選時當作沒有方向）：['us10y']" in w for w in v.warnings)
+
+    o = good_output()
+    o["industry_tilts"] = [{"industry": "水泥工業", "stance": "favor", "confidence": 0.5, "fact_ids": ["I1"]},  # 檔數太少
+                           {"industry": "半導體業", "stance": "like", "confidence": -1, "fact_ids": []},
+                           {"industry": "半導體業", "stance": "avoid", "confidence": 0.5, "fact_ids": ["I1"]}]
+    o["transmission"][0]["affected_industries"] = ["半導體業", "太空產業"]
+    e = errors_of(o)
+    assert "產業傾向 水泥工業：不在產業清單裡" in e and "必須是 favor 或 avoid，收到 'like'" in e
+    assert "產業傾向 半導體業：信心不在 0–1：-1" in e and "產業傾向 半導體業：沒有引用任何事實編號" in e
+    assert "產業傾向 半導體業：重複出現" in e and "傳導路徑 #1：不在產業清單裡的產業 ['太空產業']" in e
+
+    many = [{"industry": f"產業{i}", "n": 5, "tiltable": True} for i in range(7)]
+    o = good_output()
+    o["transmission"][0]["affected_industries"] = []
+    o["industry_tilts"] = [{"industry": m["industry"], "stance": "favor", "confidence": 0.5, "fact_ids": ["I1"]} for m in many]
+    v = validate(o, fake_pack(industries=many))
+    assert v.ok and any("產業傾向列了 7 個，超過要求的 6 個" in w for w in v.warnings)
+
+
+def test_validate_holdings_use_only_the_levels_the_program_offers():
+    o = good_output()
+    o["holdings"][0].update(add_level="none", trim_level="cost")
+    assert validate(o, fake_pack()).ok                  # none 與這一檔有的代號都可以
+
+    o["holdings"][0].update(action="買進", add_level="high_52w", trim_level="1,050 元", rationale=" ", fact_ids=[])
+    o["holdings"] += [copy.deepcopy(o["holdings"][0]), {"code": "0050", "action": "續抱", "add_level": "none",
+                                                        "trim_level": "none", "rationale": "r", "fact_ids": ["S5"]}]
+    e = errors_of(o)
+    assert "持股 2330：動作必須是 加碼、續抱、減碼、出場 其中之一，收到 '買進'" in e
+    assert "持股 2330：加碼參考價位 'high_52w' 不是程式提供給這檔的價位代號（可用：ma60、low_12w、cost）" in e
+    assert "持股 2330：減碼參考價位 '1,050 元' 不是程式提供給這檔的價位代號" in e  # AI 自己寫的價位不接受
+    assert "持股 2330：沒有說明理由" in e and "持股 2330：沒有引用任何事實編號" in e
+    assert "持股 2330：重複出現" in e and "持股 0050：不在持股清單中" in e
+
+
+def test_validate_partial_output_from_the_first_call_only():
+    # 第二次呼叫失敗時只有全球情勢：不檢查推薦檔數，也不提醒「沒有對這些標的給出判斷」
+    v = validate(global_part(), fake_pack())
+    assert v.ok, v.errors
+    assert v.warnings == [] and v.valid_codes == set() and v.valid_passed == set()
+
+
+def test_validate_old_reports_without_roles_or_picks():
+    # 改成全市場篩選之前存的報告：標的沒有身分、傳導路徑寫的是代號、沒有 picks
+    fp = fake_pack()
+    fp.targets = [{"code": c, "base_rate": 0.55} for c in ("2330", "2317")]
+    fp.sections = {}
+    o = {k: v for k, v in global_part().items() if k not in ("factor_outlook", "industry_tilts")}
+    o["transmission"] = [{"driver": "美債", "channel": "評價", "affected_codes": ["2330"], "direction": "negative",
+                          "confidence": "medium", "fact_ids": ["M1", "X1"]}]
+    o["targets"] = [tgt("2330", 0.5, "S4"), tgt("2317", 0.6, "S4")]
+    v = validate(o, fp)
+    assert v.ok, v.errors
+    assert v.valid_codes == {"2330", "2317"} and v.warnings == []
+    o["transmission"][0]["affected_codes"] = ["2330", "1101"]
+    assert "傳導路徑 #1：不在觀察清單的代號 ['1101']" in "\n".join(validate(o, fp).errors)

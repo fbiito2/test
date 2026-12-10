@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
-
-from twanalyst import store
+from twanalyst import store, universe
 from twanalyst.context import Context
 from twanalyst.sources import PartialFailure, fred, gdelt, gpr, polymarket, ptt, tpex, twse
 from twanalyst.sources import finmind
@@ -16,6 +14,7 @@ SOURCES = {
     "twse": twse.collect,
     "tpex": tpex.collect,
     "finmind": finmind.collect,
+    "universe": universe.collect,  # 全市場篩選名單與歷史股價（用 FinMind 補，排在 finmind 之後共用每小時額度）
     "ptt": ptt.collect,
     "gdelt": gdelt.collect,  # 最慢（每 6 秒一次請求），放最後
 }
@@ -35,11 +34,8 @@ def run_collect(ctx: Context, only: list[str] | None = None, skip: list[str] | N
         if name == "ptt" and not ctx.cfg.s("ptt", "enabled", default=False):
             results.append({"source": name, "status": "skipped", "rows": 0, "message": "未開啟"})
             continue
-        token_env = ctx.cfg.s("finmind", "token_env", default="FINMIND_TOKEN")
-        if name == "finmind" and not os.environ.get(token_env):
-            msg = f"未設定 {token_env}"
-            store.record_run(ctx.conn, name, started, "skipped", 0, msg)
-            results.append({"source": name, "status": "skipped", "rows": 0, "message": msg})
+        if name == "universe" and not ctx.cfg.s("universe", "enabled", default=True):
+            results.append({"source": name, "status": "skipped", "rows": 0, "message": "未開啟"})
             continue
         ctx.log(f"[{name}] 收集中…")
         try:

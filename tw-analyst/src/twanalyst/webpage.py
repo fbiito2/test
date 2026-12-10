@@ -13,22 +13,28 @@ from markdown_it import MarkdownIt
 from markdown_it.common.utils import escapeHtml
 
 # 週報的 Markdown 裡只該出現這幾種原始 HTML（都是 report.render() 自己寫的）；其他一律當成文字顯示。
-_RAW_OK = re.compile(r'<a id="fact-[A-Z]\d+">|</a>|<details><summary>[^<>]*</summary>|</details>|<!-- chart:[a-z]+ -->')
+_RAW_OK = re.compile(r'<a id="(fact-[A-Z]\d+|t-[0-9A-Za-z]+)">|</a>|<details><summary>[^<>]*</summary>|</details>|'
+                     r'<!-- chart:[a-z]+ -->')
 _PLACEHOLDER = re.compile(r"<!-- chart:([a-z]+) -->\n?")
 
 # 標題開頭 → (段落代號, 上方導覽列顯示的短名稱)
 SECTIONS = [("⚠️", "check", "檢查未通過"), ("AI 摘要", "summary", "AI 摘要"), ("一句話總結", "summary", "總結"),
+            ("本週推薦", "picks", "本週推薦"), ("本週候選", "picks", "本週候選"), ("我的持股", "holdings", "我的持股"),
             ("全球情勢", "global", "全球情勢"), ("本週主要變化", "changes", "主要變化"), ("情境", "scenarios", "情境"),
-            ("全球 →", "transmission", "傳導路徑"), ("標的判斷", "calls", "標的判斷"),
+            ("全球 →", "transmission", "傳導路徑"), ("因子展望", "outlook", "因子與產業"),
+            ("逐檔說明", "details", "逐檔說明"), ("沒有推薦", "passed", "沒推薦的候選"), ("篩選過程", "screen", "篩選過程"),
+            ("標的判斷", "calls", "標的判斷"), ("AI 對篩選", "ai-notes", "AI 說明"),
             ("AI 對歷史檢驗", "ai-notes", "檢驗說明"), ("AI 指出的資料缺口", "gaps", "資料缺口"),
             ("曝險假設", "exposure", "曝險假設"), ("總經", "macro", "總經指標"), ("全球新聞", "news", "新聞主題"),
             ("預測市場", "markets", "預測市場"), ("台股大盤", "taiex", "大盤"), ("觀察標的", "watchlist", "觀察標的"),
+            ("逐檔資料", "watchlist", "逐檔資料"),
             ("產業月營收", "revenue", "產業營收"), ("即將除權息", "events", "除權息"), ("過往判斷", "track", "判斷驗證"),
             ("資料狀態", "status", "資料狀態"), ("附錄", "facts", "事實清單"), ("資料來源", "sources", "資料來源")]
 
 # 頁首的圖表捷徑：(圖表名稱, 顯示的文字)，順序和圖在頁面裡出現的順序相同
-CHART_LINKS = [("scenarios", "情境機率"), ("calls", "AI 機率與基準率"), ("exposure", "敏感度矩陣"),
-               ("macro", "3 年百分位"), ("market", "大盤與外資"), ("targets", "12 週走勢")]
+CHART_LINKS = [("picks", "推薦的機率"), ("holdings", "持股位置"), ("scenarios", "情境機率"), ("calls", "AI 機率與基準率"),
+               ("screen", "篩選分數"), ("exposure", "敏感度矩陣"), ("macro", "3 年百分位"), ("market", "大盤與外資"),
+               ("targets", "12 週走勢")]
 
 _NUM = re.compile(r"[+\-−]?\d[\d,]*(\.\d+)?(e[+\-]?\d+)?\s*(%|個百分點)?(\s*✓)?")
 _NOWRAP = re.compile(r"\d{4}-\d{2}-\d{2}([T ][\d:+\-]+)?(\s*~\s*\d{4}-\d{2}-\d{2})?|[A-Z]\d+")
@@ -229,6 +235,15 @@ blockquote{margin:0 0 16px;padding-left:14px;border-left:2px solid var(--line);c
 .db-base{border:2px solid var(--mute);background:var(--bg)}
 .db-dot{background:var(--c);box-shadow:0 0 0 2px var(--bg)}
 .db-val{color:var(--mute);white-space:nowrap;font-variant-numeric:tabular-nums}
+.rk{display:inline-block;min-width:1.5em;margin-right:4px;color:var(--mute);font-variant-numeric:tabular-nums}
+.db-track.hp{background:linear-gradient(var(--axis),var(--axis)) center/100% 1px no-repeat}
+.db-track.hp .db-band{top:6px;bottom:6px}
+.lv{width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent}
+.lv.add{border-bottom:7px solid var(--ink)}
+.lv.trim{border-top:7px solid var(--ink)}
+.db-track .lv{top:50%;margin-left:-5px}
+.db-track .lv.add{margin-top:6px}
+.db-track .lv.trim{margin-top:-13px}
 .db-val b{display:inline-block;min-width:2.7em;margin-right:4px;text-align:end;color:var(--ink);font-weight:600}
 .db-axis,.pr-axis{min-height:18px;font-size:11px;color:var(--mute)}
 .db-axis .db-track,.pr-axis .pr-track{height:18px;background:none}

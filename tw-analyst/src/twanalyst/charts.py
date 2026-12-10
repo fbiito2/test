@@ -11,6 +11,8 @@ import html
 import json
 import math
 
+from twanalyst import holdings as hold
+from twanalyst import screen
 from twanalyst.config import Config
 from twanalyst.factpack import FactPack, num, pct
 from twanalyst.journal import label_for
@@ -22,6 +24,8 @@ ARROW = {1: "↑", -1: "↓", 0: "?"}
 SEG_LABEL_MIN = 0.12   # 情境長條：占比小於這個值的區塊放不下數字，只在提示與表格顯示
 HIGH, LOW = 0.9, 0.1   # 百分位圖：高檔、低檔的界線
 TIERS = (0.01, 0.02)   # 敏感度矩陣的深淺分界（1σ 影響的絕對值）
+Z_TIERS = (1.0, 2.0)   # 篩選分數矩陣的深淺分界（z 分數的絕對值）
+Z_FLAT = 0.5           # |z| 小於這個值的不上色（接近平均）
 T_SIGNIFICANT = 2      # 和 sensitivity.verdict 的顯著門檻相同
 
 
@@ -84,13 +88,22 @@ def scenarios(output: dict | None) -> str:
 # ---------- 2. 標的判斷：AI 機率 vs 基準率 ----------
 
 
-def calls(output: dict | None, fp: FactPack, band: tuple[float, float]) -> str:
+def calls(output: dict | None, fp: FactPack, band: tuple[float, float], codes: list[str] | None = None,
+          name: str = "calls", ranked: bool = False, title: str | None = None, sub: str | None = None) -> str:
+    """codes：只畫這些代號（None＝全部）。ranked：照 codes 的順序排並標出名次（推薦名單用）；否則依機率由高到低。"""
     meta = {t["code"]: t for t in fp.targets}
-    rows = [(t.get("code"), t.get("prob_up_4w")) for t in (output or {}).get("targets") or []]
-    rows = [(c, float(p)) for c, p in rows if c in meta and isinstance(p, (int, float)) and finite(p)]
+    probs: dict[str, float] = {}
+    for t in (output or {}).get("targets") or []:
+        p = t.get("prob_up_4w")
+        if isinstance(p, (int, float)) and not isinstance(p, bool) and finite(p):
+            probs.setdefault(t.get("code"), float(p))  # 同一檔出現兩次時用第一筆有機率的
+    order = list(probs) if codes is None else [c for c in codes if c in probs]
+    rows = [(c, probs[c]) for c in order if c in meta]
     if not rows:
         return ""
-    rows.sort(key=lambda r: -r[1])
+    if not ranked:
+        rows.sort(key=lambda r: -r[1])
+    rank = {c: i for i, c in enumerate(codes or [], 1)} if ranked else {}
     bases = [meta[c]["base_rate"] for c, _ in rows if finite(meta[c].get("base_rate"))]
     lo, hi = (0.2, 0.8) if min([p for _, p in rows] + bases) >= 0.2 and max([p for _, p in rows] + bases) <= 0.8 else (0.0, 1.0)
 
@@ -102,9 +115,9 @@ def calls(output: dict | None, fp: FactPack, band: tuple[float, float]) -> str:
                  f'<i class="db-grid" style="left:{x(0.5):.2f}%"></i>')
     out = []
     for code, p in rows:
-        name, b = meta[code].get("name", ""), meta[code].get("base_rate")
+        label, b = meta[code].get("name", ""), meta[code].get("base_rate")
         tag = label_for(p, band)
-        tip = f"{code} {name}：4 週後上漲機率 {pct(p, 0, False)}（{tag}）；" + (
+        tip = (f"第 {rank[code]} 名　" if code in rank else "") + f"{code} {label}：4 週後上漲機率 {pct(p, 0, False)}（{tag}）；" + (
             f"基準率 {pct(b, 0, False)}，相差 {(p - b) * 100:+.0f} 個百分點" if finite(b) else "還算不出基準率")
         marks = band_mark
         if finite(b):
@@ -112,7 +125,8 @@ def calls(output: dict | None, fp: FactPack, band: tuple[float, float]) -> str:
             marks += (f'<i class="db-link" style="left:{a:.2f}%;width:{z - a:.2f}%"></i>'
                       f'<i class="db-base" style="left:{x(b):.2f}%"></i>')
         marks += f'<i class="db-dot {TAG_CLASS[tag]}" style="left:{x(p):.2f}%"></i>'
-        out.append(f'<div class="db-row" data-tip="{esc(tip)}"><div class="db-name"><b>{esc(code)}</b> {esc(name)}</div>'
+        no = f'<span class="rk">{rank[code]}</span>' if code in rank else ""
+        out.append(f'<div class="db-row" data-tip="{esc(tip)}"><div class="db-name">{no}<b>{esc(code)}</b> {esc(label)}</div>'
                    f'<div class="db-track">{marks}</div>'
                    f'<div class="db-val"><b>{pct(p, 0, False)}</b> {tag}</div></div>')
     axis = ('<div class="db-row db-axis" aria-hidden="true"><div></div><div class="db-track">'
@@ -121,8 +135,8 @@ def calls(output: dict | None, fp: FactPack, band: tuple[float, float]) -> str:
     body = ('<div class="db">' + "".join(out) + axis + "</div>"
             + legend([("db-dot up", "偏多"), ("db-dot flat", "中性"), ("db-dot down", "偏空"),
                       ("db-base", "基準率"), ("sw zone", f"中性區間 {pct(band[0], 0, False)}–{pct(band[1], 0, False)}")]))
-    return figure("calls", f"各標的 {fp.horizon_weeks} 週後上漲的機率：AI 判斷與基準率",
-                  "實心點是 AI 給的機率，空心圈是基準率（過去約 3 年同樣條件下上漲的比例）；依 AI 機率由高到低排列", body)
+    return figure(name, title or f"各標的 {fp.horizon_weeks} 週後上漲的機率：AI 判斷與基準率",
+                  sub or "實心點是 AI 給的機率，空心圈是基準率（過去約 3 年同樣條件下上漲的比例）；依 AI 機率由高到低排列", body)
 
 
 # ---------- 3. 大盤與外資 ----------
@@ -210,9 +224,13 @@ def market(fp: FactPack) -> str:
 # ---------- 4. 觀察標的 12 週走勢 ----------
 
 
-def targets(fp: FactPack) -> str:
+def targets(fp: FactPack, codes: list[str] | None = None) -> str:
+    """codes：只畫這些代號、照這個順序（None＝事實包裡全部的標的）。"""
     data = (fp.sections.get("charts") or {}).get("targets") or {}
     rows = [t for t in fp.sections.get("targets", []) if len((data.get(t["code"]) or {}).get("points", [])) >= 2]
+    if codes is not None:
+        by = {t["code"]: t for t in rows}
+        rows = [by[c] for c in codes if c in by]
     if not rows:
         return ""
     allv = [v for t in rows for _, v in data[t["code"]]["points"]] + [100.0]
@@ -243,7 +261,7 @@ def targets(fp: FactPack) -> str:
             f'<div class="sp-val">{span} <b>{pct(ret)}</b></div></div>')
     body = '<div class="sps">' + "".join(cells) + "</div>" + legend(
         [("ts-dot up", "期間上漲"), ("ts-dot down", "期間下跌"), ("key axis", "起點價位")])
-    return figure("targets", "觀察標的最近約 12 週的還原股價走勢", "每格都以起點為 100，並用同一個縱軸刻度，可以直接比較漲跌幅度", body)
+    return figure("targets", "各標的最近約 12 週的還原股價走勢", "每格都以起點為 100，並用同一個縱軸刻度，可以直接比較漲跌幅度", body)
 
 
 # ---------- 5. 總經與風險指標的 3 年百分位 ----------
@@ -324,7 +342,115 @@ def exposure(fp: FactPack, cfg: Config) -> str:
                   "空白表示沒有設這個假設。這是過去同一週一起變動的程度，不代表可以預測。")
 
 
+# ---------- 7. 持股：現價相對於成本與參考價位 ----------
+
+
+def holdings(fp: FactPack, output: dict | None) -> str:
+    rows = [t for t in fp.sections.get("targets", []) if t.get("role") == "holding"
+            and finite((t.get("position") or {}).get("last_close"))]
+    if not rows:
+        return ""
+    calls_by = {h.get("code"): h for h in (output or {}).get("holdings") or []}
+    rows.sort(key=lambda t: -((t.get("position") or {}).get("value") or 0))
+    out, any_add, any_trim, any_range = [], False, False, False
+    for t in rows:
+        pos, lv, c = t["position"], t.get("levels") or {}, calls_by.get(t["code"]) or {}
+        last, cost = float(pos["last_close"]), float(t["cost"])
+        span_key = "52w" if "low_52w" in lv else "12w" if "low_12w" in lv else None
+        vals = [last, cost] + list(lv.values())
+        pad = (max(vals) - min(vals)) * 0.06 or max(vals) * 0.05 or 1.0
+        lo, hi = min(vals) - pad, max(vals) + pad
+
+        def x(v: float) -> float:
+            return (v - lo) / (hi - lo) * 100
+
+        marks = ""
+        tip = [f"{t['code']} {t['name']}：現價 {num(last)}，成本 {num(cost)}（{pct(pos.get('pnl_pct'))}）",
+               f"占全部持股市值 {pct(pos.get('weight'), 1, False)}"]
+        if span_key:
+            a, z = lv[f"low_{span_key}"], lv[f"high_{span_key}"]
+            marks += f'<i class="db-band" style="left:{x(a):.2f}%;width:{x(z) - x(a):.2f}%"></i>'
+            tip.append(f"近 {span_key[:-1]} 週收盤價範圍 {num(a)} ～ {num(z)}")
+            any_range = True
+        marks += f'<i class="db-base" style="left:{x(cost):.2f}%"></i>'
+        for key, cls, label in (("add_level", "add", "加碼參考"), ("trim_level", "trim", "減碼／停損參考")):
+            k = c.get(key)
+            if k in lv:
+                marks += f'<i class="lv {cls}" style="left:{x(lv[k]):.2f}%"></i>'
+                tip.append(f"{label}：{hold.LEVELS.get(k, k)} {num(lv[k])}（距現價 {pct(lv[k] / last - 1)}）")
+                any_add, any_trim = any_add or cls == "add", any_trim or cls == "trim"
+        pnl = pos.get("pnl_pct")
+        cls = "up" if finite(pnl) and pnl > 0 else "down" if finite(pnl) and pnl < 0 else "flat"
+        marks += f'<i class="db-dot {cls}" style="left:{x(last):.2f}%"></i>'
+        action = f" {esc(c['action'])}" if c.get("action") else ""
+        out.append(f'<div class="db-row" data-tip="{esc(chr(10).join(tip))}">'
+                   f'<div class="db-name"><b>{esc(t["code"])}</b> {esc(t["name"])}</div>'
+                   f'<div class="db-track hp">{marks}</div>'
+                   f'<div class="db-val"><b>{pct(pnl)}</b>{action}</div></div>')
+    keys = [("db-dot up", "現價（獲利）"), ("db-dot down", "現價（虧損）"), ("db-base", "你的成本")]
+    if any_add:
+        keys.append(("lv add", "AI 選的加碼參考價位"))
+    if any_trim:
+        keys.append(("lv trim", "AI 選的減碼／停損參考價位"))
+    if any_range:
+        keys.append(("sw zone", "近 52 週（資料不足時為 12 週）收盤價範圍"))
+    body = '<div class="db">' + "".join(out) + "</div>" + legend(keys)
+    return figure("holdings", "持股：現價相對於成本與參考價位",
+                  "每一列的橫軸是那一檔自己的價格（左低右高），各列的刻度不同、不能互相比較；右邊是未實現損益（只算價差）", body,
+                  "參考價位由程式從歷史收盤價算出（已還原除權息），AI 只能從裡面選。")
+
+
+# ---------- 8. 篩選：候選股各項分數 ----------
+
+
+def screen_matrix(fp: FactPack, output: dict | None) -> str:
+    scr = fp.sections.get("screen") or {}
+    detail, used = scr.get("detail") or {}, scr.get("weights") or {}
+    cands = [c for c in scr.get("candidates") or [] if c in detail]
+    parts = [k for k in screen.PARTS if k in used]
+    if not cands or not parts:
+        return ""
+    picks = list((output or {}).get("picks") or [])
+
+    def cell(code: str, k: str) -> str:
+        v = (detail[code].get("parts") or {}).get(k)
+        head = f"{code} {detail[code].get('name', '')} × {screen.PART_LABELS[k]}"
+        if v is None:
+            return f'<td class="ns" data-tip="{esc(head)}：沒有資料，當作平均（0）">—</td>'
+        cls = "ns" if abs(v) < Z_FLAT else ("up" if v > 0 else "down") + str(1 + sum(abs(v) >= b for b in Z_TIERS))
+        unit = "（−1 到 +1）" if k == "industry" else "（全市場內的 z 分數）"
+        return f'<td class="{cls}" data-tip="{esc(head)}：{v:+.2f}{unit}，權重 {used[k]:.0%}">{v:+.2f}</td>'
+
+    head = ("<tr><th>候選</th>" + "".join(f"<th>{esc(screen.PART_LABELS[k])}<br>{used[k]:.0%}</th>" for k in parts)
+            + "<th>總分</th>" + ("<th>推薦</th>" if picks else "") + "</tr>")
+    body_rows = ""
+    for c in cands:
+        d = detail[c]
+        pick = (f"<td>第 {picks.index(c) + 1} 名</td>" if c in picks else '<td class="ns">—</td>') if picks else ""
+        body_rows += (f'<tr><th scope="row"><b>{esc(c)}</b> <span>{esc(d.get("name", ""))}</span></th>'
+                      + "".join(cell(c, k) for k in parts) + f"<td><b>{d['score']:+.2f}</b></td>{pick}</tr>")
+    body = (f'<div class="scroll"><table class="mx"><thead>{head}</thead><tbody>{body_rows}</tbody></table></div>'
+            + legend([("sw up3", "高於全市場平均"), ("sw down3", "低於全市場平均"), ("sw ns", f"接近平均（|分數| < {Z_FLAT}）")]))
+    return figure("screen", "候選股的各項篩選分數", "依總分由高到低；總分＝各項分數 × 權重的加總", body,
+                  f"顏色分三級：{Z_FLAT} 到 {Z_TIERS[0]:.0f}、{Z_TIERS[0]:.0f} 到 {Z_TIERS[1]:.0f}、{Z_TIERS[1]:.0f} 以上。"
+                  "分數是過去的關係與常見的選股條件，沒有驗證過能預測未來。")
+
+
 def build_all(cfg: Config, fp: FactPack, output: dict | None) -> dict[str, str]:
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
-    return {"scenarios": scenarios(output), "calls": calls(output, fp, band), "exposure": exposure(fp, cfg),
-            "macro": macro(fp), "market": market(fp), "targets": targets(fp)}
+    out = {"scenarios": scenarios(output), "exposure": exposure(fp, cfg), "macro": macro(fp), "market": market(fp),
+           "holdings": holdings(fp, output), "screen": screen_matrix(fp, output), "picks": ""}
+    picks = [c for c in (output or {}).get("picks") or []]
+    if picks:
+        judged = [t.get("code") for t in output.get("targets") or []]
+        others = [c for c in judged if c not in picks]
+        out["picks"] = calls(output, fp, band, codes=picks, name="picks", ranked=True,
+                             title=f"推薦的 {len(picks)} 檔：{fp.horizon_weeks} 週後上漲的機率與基準率",
+                             sub="依推薦順序排列；實心點是 AI 給的機率，空心圈是基準率（過去約 3 年同樣條件下上漲的比例）")
+        out["calls"] = calls(output, fp, band, codes=others,
+                             title=f"持股與固定追蹤的標的：{fp.horizon_weeks} 週後上漲的機率與基準率") if others else ""
+        out["targets"] = targets(fp, picks + others)
+    else:
+        out["calls"] = calls(output, fp, band)
+        out["targets"] = targets(fp)
+    return out

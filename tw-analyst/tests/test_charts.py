@@ -1,4 +1,4 @@
-"""網頁版週報：走勢序列、六張圖表、Markdown → HTML，以及 report／render 指令產生的 .html。全部離線。"""
+"""網頁版週報：走勢序列、九張圖表、Markdown → HTML，以及 report／render 指令產生的 .html。全部離線。"""
 
 import json
 import re
@@ -6,15 +6,19 @@ from html.parser import HTMLParser
 
 import pytest
 
-from test_journal_e2e import AS_OF, END, _argv, output_for, populate
+from conftest import FakeFinMind, with_local
+from test_journal_e2e import AS_OF, END, _argv, fake_ai, full_report, legacy_output_for, populate, populate_universe
 from twanalyst import charts, cli, factpack, store, webpage
 from twanalyst.factpack import Fact, FactPack
 from twanalyst.prices import price_series
 from twanalyst.report import md, render
-from twanalyst.synthesize import SynthesisResult
 
-FIGURES = ["chart-scenarios", "chart-calls", "chart-exposure", "chart-macro", "chart-market", "chart-targets"]
-DATA_FIGURES = FIGURES[2:]  # 不需要 AI 輸出的四張
+# 圖在頁面裡出現的順序（有全市場篩選、有持股、AI 彙整成功時九張都有）
+FIGURES = ["chart-picks", "chart-holdings", "chart-scenarios", "chart-calls", "chart-screen", "chart-exposure",
+           "chart-macro", "chart-market", "chart-targets"]
+DATA_FIGURES = FIGURES[5:]  # 只要有收集到的資料就畫得出來的四張
+LEGACY_FIGURES = ["chart-scenarios", "chart-calls", *DATA_FIGURES]  # 改成全市場篩選之前的報告
+HOLDINGS = 'holdings:\n  - {code: "2330", shares: 1000, cost: 90.0}\n  - {code: "3024", shares: 2000, cost: 80.0}\n'
 
 
 class Page(HTMLParser):
@@ -148,6 +152,82 @@ def test_calls_dumbbell_positions_and_labels():
     assert '<i class="db-dot up" style="left:90.00%">' in wide and ">100%</span>" in wide
     assert charts.calls(None, fp, (0.45, 0.55)) == "" and charts.calls({"targets": []}, fp, (0.45, 0.55)) == ""
 
+    # 推薦名單：照給的順序排（不是照機率）、標出名次、圖的代號不同；不在 codes 裡的不畫
+    picks = charts.calls(out, fp, (0.45, 0.55), codes=["6488", "2330", "9999"], name="picks", ranked=True, title="推薦的 2 檔")
+    assert 'id="chart-picks"' in picks and "<b>推薦的 2 檔</b>" in picks
+    assert re.findall(r'<span class="rk">(\d+)</span><b>(\w+)</b>', picks) == [("1", "6488"), ("2", "2330")]
+    assert re.findall(r'data-tip="(第 \d 名)', picks) == ["第 1 名", "第 2 名"] and "2317" not in picks
+    rest = charts.calls(out, fp, (0.45, 0.55), codes=["2317"])
+    assert 'id="chart-calls"' in rest and '<span class="rk">' not in rest and "2330" not in rest
+    assert charts.calls(out, fp, (0.45, 0.55), codes=[]) == ""
+
+
+def test_holdings_chart_places_price_cost_and_levels():
+    def held(code, name, last, cost, levels, **pos):
+        if last is None:
+            return {"code": code, "name": name, "role": "holding", "cost": cost}
+        return {"code": code, "name": name, "role": "holding", "cost": cost, "levels": levels,
+                "position": {"last_close": last, "value": last * 100, "pnl_pct": last / cost - 1, **pos}}
+
+    rows = [held("2330", "台積電", 100.0, 80.0, {"ma20": 95.0, "low_52w": 60.0, "high_52w": 110.0, "cost": 80.0}, weight=0.25),
+            held("2317", "鴻海", 150.0, 200.0, {"low_12w": 140.0, "high_12w": 190.0, "cost": 200.0}, weight=0.75),
+            held("6488", "環球晶", None, 50.0, {}),  # 沒有價格：不畫
+            {"code": "0050", "name": "元大台灣50", "role": "watch"}]
+    fp = small_fp(targets=rows)
+    out = {"holdings": [{"code": "2330", "action": "加碼", "add_level": "ma20", "trim_level": "low_52w"},
+                        {"code": "2317", "action": "減碼", "add_level": "none", "trim_level": "不存在的價位"}]}
+    fig = charts.holdings(fp, out)
+    tips = Page(fig).values("data-tip")
+    # 市值大的在前；每一列用自己的價格範圍當橫軸（最低到最高，兩邊各留 6%）
+    assert [t[:4] for t in tips] == ["2317", "2330"]
+    assert tips[1] == ("2330 台積電：現價 100.00，成本 80.00（+25.0%）\n占全部持股市值 25.0%\n近 52 週收盤價範圍 60.00 ～ 110.00\n"
+                       "加碼參考：20 日均線 95.00（距現價 -5.0%）\n減碼／停損參考：近 52 週最低收盤 60.00（距現價 -40.0%）")
+    assert "近 12 週收盤價範圍 140.00 ～ 190.00" in tips[0] and "參考：" not in tips[0]  # AI 選 none 或不存在的代號：不畫
+    tsmc = fig.split('data-tip="2330')[1]
+    # 2330 的橫軸：60 − 3 到 110 + 3，共 56 元寬 → 60 在 5.36%、80 在 41.07%、95 在 67.86%、100 在 76.79%
+    assert '<i class="db-band" style="left:5.36%;width:89.29%"></i>' in tsmc
+    assert '<i class="db-base" style="left:41.07%"></i>' in tsmc and '<i class="lv add" style="left:67.86%"></i>' in tsmc
+    assert '<i class="lv trim" style="left:5.36%"></i>' in tsmc and '<i class="db-dot up" style="left:76.79%"></i>' in tsmc
+    assert "<b>+25.0%</b> 加碼" in tsmc and '<i class="db-dot down"' in fig.split('data-tip="2330')[0]
+    assert "AI 選的加碼參考價位" in fig and "AI 選的減碼／停損參考價位" in fig
+
+    # 沒有 AI 輸出：只畫現價、成本與範圍
+    plain = charts.holdings(fp, None)
+    assert '<i class="lv ' not in plain and "AI 選的" not in plain and plain.count('class="db-row"') == 2
+    assert charts.holdings(small_fp(), None) == "" and charts.holdings(small_fp(targets=rows[2:]), out) == ""
+
+
+def test_screen_matrix_cells():
+    def row(name, score, **parts):
+        return {"name": name, "score": score, "parts": parts}
+
+    scr = {"candidates": ["1101", "1102", "1103", "9999"], "weights": {"macro": 0.5, "momentum": 0.3, "industry": 0.2},
+           "detail": {"1101": row("甲", 1.6, macro=2.4, industry=1.0, momentum=-0.3, revenue=1.0),
+                      "1102": row("乙", 0.2, macro=0.5, industry=0.0, momentum=None, revenue=None),
+                      "1103": row("丙", -1.1, macro=-1.0, industry=-0.5, momentum=-2.0, revenue=3.0),
+                      "2330": row("不在候選裡", 9.9, macro=3.0, industry=1.0, momentum=3.0)}}
+    fp = small_fp(screen=scr)
+    fig = charts.screen_matrix(fp, {"picks": ["1103", "1101"]})
+    # 欄：這次有用到的項目，照固定順序（沒用到的營收成長不列），標出權重
+    assert re.findall(r"<th>([^<]+)<br>(\d+%)</th>", fig) == [("總經契合", "50%"), ("產業傾向", "20%"), ("12週動能", "30%")]
+    body = re.findall(r"<tr><th scope=\"row\"><b>(\w+)</b>.*?</tr>", fig, re.S)
+    assert body == ["1101", "1102", "1103"]  # 候選的順序；沒有明細的 9999 與不是候選的 2330 不列
+    cells = {c: re.findall(r'<td(?: class="([^"]*)")?[^>]*>(?:<b>)?([^<]*)', r)
+             for c, r in zip(body, re.findall(r"<tr><th scope=\"row\">.*?</tr>", fig, re.S))}
+    # 深淺：|z| 不到 0.5 不上色，0.5–1、1–2、2 以上三級（分界值算在較深的一級）
+    assert cells["1101"] == [("up3", "+2.40"), ("up2", "+1.00"), ("ns", "-0.30"), ("", "+1.60"), ("", "第 2 名")]
+    assert cells["1102"] == [("up1", "+0.50"), ("ns", "+0.00"), ("ns", "—"), ("", "+0.20"), ("ns", "—")]
+    assert cells["1103"] == [("down2", "-1.00"), ("down1", "-0.50"), ("down3", "-2.00"), ("", "-1.10"), ("", "第 1 名")]
+    tips = Page(fig).values("data-tip")
+    assert "1101 甲 × 總經契合：+2.40（全市場內的 z 分數），權重 50%" in tips
+    assert "1101 甲 × 產業傾向：+1.00（−1 到 +1），權重 20%" in tips and "1102 乙 × 12週動能：沒有資料，當作平均（0）" in tips
+    # 沒有 AI 的推薦名單時沒有「推薦」那一欄
+    plain = charts.screen_matrix(fp, None)
+    assert "<th>推薦</th>" not in plain and "第 1 名" not in plain and "<th>總分</th>" in plain
+    assert charts.screen_matrix(small_fp(), None) == ""
+    assert charts.screen_matrix(small_fp(screen={**scr, "candidates": []}), None) == ""
+    assert charts.screen_matrix(small_fp(screen={**scr, "weights": {}}), None) == ""
+
 
 def sens(code, factor, sign, effect, t, verdict, n=156):
     return {"id": "X1", "code": code, "factor": factor, "factor_label": f"{factor} 的完整名稱", "sign": sign,
@@ -204,26 +284,61 @@ def test_market_panels_share_one_time_axis():
     assert charts.market(small_fp()) == "" and charts.market(small_fp(charts={"market": {}})) == ""
 
 
-def test_all_six_figures_from_a_full_report(db, cfg):
-    fp = factpack.build(db, cfg, AS_OF)
-    out = output_for(fp.to_prompt())
+def nav_links(html: str) -> list[str]:
+    return re.findall(r'<a href="#(chart-[a-z]+)">', html.split('<nav class="figs"')[1].split("</nav>")[0])
+
+
+def test_figures_from_a_full_report(db, cfg):
+    populate_universe(db, cfg)
+    fp, out = full_report(db, with_local(cfg, "holdings", HOLDINGS))
     figs = charts.build_all(cfg, fp, out)
-    assert [f"chart-{k}" for k in figs] == FIGURES and all(figs.values())
+    assert set(figs) == {name[6:] for name in FIGURES} and all(figs.values())
     html = webpage.build(render(cfg, fp, out, None, None, dry_run=False), figs)
     page = Page(html)
     assert page.figures == FIGURES
     # 頁首的圖表捷徑：每張圖一個，順序和圖在頁面裡的順序相同
-    jump = re.findall(r'<a href="#(chart-[a-z]+)">', html.split('<nav class="figs"')[1].split("</nav>")[0])
-    assert jump == FIGURES and html.index('<nav class="figs"') < html.index("<h2")
+    assert nav_links(html) == FIGURES and html.index('<nav class="figs"') < html.index("<h2")
+    assert [f"chart-{k}" for k, _ in webpage.CHART_LINKS] == FIGURES
     for tips in page.values("data-tips"):
         assert all(isinstance(s, str) and s for s in json.loads(tips))
-    # dry-run：沒有 AI 輸出，只剩資料的四張圖
+    # 推薦的一張（照推薦順序、有名次），持股與固定追蹤的另一張；走勢圖先推薦、再其他
+    assert re.findall(r'<span class="rk">(\d+)</span><b>(\w+)</b>', figs["picks"]) == [
+        (str(i), c) for i, c in enumerate(out["picks"], 1)]
+    others = [t["code"] for t in out["targets"] if t["code"] not in out["picks"]]
+    assert set(re.findall(r'<div class="db-name"><b>(\w+)</b>', figs["calls"])) == set(others)
+    assert "持股與固定追蹤的標的" in figs["calls"] and not set(out["picks"]) & set(re.findall(r"<b>(\d{4,5})</b>", figs["calls"]))
+    assert re.findall(r"<b>(\w{4,5})</b>", figs["targets"]) == out["picks"] + others
+    assert re.findall(r'<div class="db-name"><b>(\w+)</b>', figs["holdings"]) == ["2330", "3024"]
+    scr = fp.sections["screen"]
+    assert re.findall(r'<tr><th scope="row"><b>(\w+)</b>', figs["screen"]) == scr["candidates"]
+    assert figs["screen"].count("<td>第 ") == 10
+
+    # 沒有設定持股：少一張
+    fp2, out2 = full_report(db, cfg)
+    figs2 = charts.build_all(cfg, fp2, out2)
+    assert figs2["holdings"] == ""
+    html2 = webpage.build(render(cfg, fp2, out2, None, None, dry_run=False), figs2)
+    assert Page(html2).figures == [f for f in FIGURES if f != "chart-holdings"] == nav_links(html2)
+
+    # dry-run：沒有 AI 輸出，剩下持股、程式篩出的候選與資料的四張
     dry = charts.build_all(cfg, fp, None)
-    assert dry["scenarios"] == "" and dry["calls"] == ""
+    assert dry["scenarios"] == dry["calls"] == dry["picks"] == "" and "<th>推薦</th>" not in dry["screen"]
     dry_html = webpage.build(render(cfg, fp, None, None, None, dry_run=True), dry)
-    assert Page(dry_html).figures == DATA_FIGURES
-    assert re.findall(r'<a href="#(chart-[a-z]+)">', dry_html) == DATA_FIGURES  # 沒畫出來的圖不放捷徑
+    assert Page(dry_html).figures == ["chart-holdings", "chart-screen", *DATA_FIGURES] == nav_links(dry_html)  # 沒畫的圖不放捷徑
     assert '<nav class="figs"' not in webpage.build("# 標題\n\n## 段落\n\n內文\n")  # 沒有圖就沒有這一排
+
+
+def test_figures_for_reports_from_before_the_screen(db, cfg):
+    # 改成全市場篩選之前存下來的報告（輸出裡沒有 picks）：維持當時的六張圖與順序
+    fp = factpack.build(db, cfg, AS_OF)
+    out = legacy_output_for(fp.to_prompt())
+    figs = charts.build_all(cfg, fp, out)
+    assert {f"chart-{k}" for k, v in figs.items() if v} == set(LEGACY_FIGURES)
+    assert "各標的 4 週後上漲的機率：AI 判斷與基準率" in figs["calls"] and '<span class="rk">' not in figs["calls"]
+    html = webpage.build(render(cfg, fp, out, None, None, dry_run=False), figs)
+    assert Page(html).figures == LEGACY_FIGURES == nav_links(html)
+    dry = charts.build_all(cfg, fp, None)
+    assert Page(webpage.build(render(cfg, fp, None, None, None, dry_run=True), dry)).figures == DATA_FIGURES
 
 
 def test_page_is_self_contained_and_structured():
@@ -274,20 +389,27 @@ def test_page_shows_unexpected_html_as_text():
 def test_hostile_names_stay_text_in_charts(cfg):
     evil = '<img src=x onerror=alert(1)>"\'&'
     fp = small_fp(
-        targets=[{"code": "2330", "name": evil, "ret_12w": 0.1}],
+        targets=[{"code": "2330", "name": evil, "ret_12w": 0.1, "role": "holding", "cost": 90.0,
+                  "levels": {"ma20": 95.0, "low_12w": 80.0, "high_12w": 110.0, "cost": 90.0},
+                  "position": {"last_close": 100.0, "value": 1000.0, "pnl_pct": 0.11, "weight": 1.0}},
+                 {"code": "2317", "name": evil, "ret_12w": -0.1}],
+        screen={"candidates": ["2330"], "weights": {"momentum": 1.0},
+                "detail": {"2330": {"name": evil, "score": 1.2, "parts": {"momentum": 1.2}}}},
         macro=[{"id": "M1", "label": evil, "freq": "daily", "transform": "diff", "last": 1.0, "last_date": "2026-12-07",
                 "chg_1w": 0.1, "chg_4w": 0.2, "z_1w": 0.5, "pct_rank_3y": 0.95}],
         sensitivity=[sens("2330", "nasdaq", 1, 0.02, 3.0, "支持") | {"factor_label": evil}],
         charts={"market": {"index": {"key": "taiex", "label": evil, "points": [["2026-12-08", 1.0], ["2026-12-09", 2.0]]}},
                 "targets": {"2330": {"full": True, "points": [["2026-09-09", 100.0], ["2026-12-09", 110.0]]}}})
-    fp.targets = [{"code": "2330", "name": evil, "base_rate": 0.5}]
-    out = {"scenarios": [{"name": "base", "probability": 1.0}], "targets": [{"code": "2330", "prob_up_4w": 0.6}]}
+    fp.targets = [{"code": "2330", "name": evil, "base_rate": 0.5}, {"code": "2317", "name": evil, "base_rate": 0.5}]
+    out = {"scenarios": [{"name": "base", "probability": 1.0}], "picks": ["2330"],
+           "targets": [{"code": "2330", "prob_up_4w": 0.6}, {"code": "2317", "prob_up_4w": 0.4}],
+           "holdings": [{"code": "2330", "action": evil, "add_level": "ma20", "trim_level": "low_12w"}]}
     figs = charts.build_all(cfg, fp, out)
-    assert all(figs.values())
+    assert set(figs) == {name[6:] for name in FIGURES} and all(figs.values())  # 九張圖都有畫到這個名稱
     html = "".join(figs.values())
     page = Page(html)
     assert "img" not in page.tags and page.values("onerror") == [] and "<img" not in html
-    assert evil in page.values("data-tip")[1]  # 屬性值解析回來是原字串，沒有提早結束
+    assert sum(evil in tip for tip in page.values("data-tip")) >= 6  # 屬性值解析回來是原字串，沒有提早結束
     assert any(evil in s for tips in page.values("data-tips") for s in json.loads(tips))
     # 整頁也一樣（Markdown 那一側由 report.md() 跳脫）
     md_text = render(cfg, fp, None, None, None, dry_run=True)
@@ -295,14 +417,30 @@ def test_hostile_names_stay_text_in_charts(cfg):
     assert "img" not in full.tags and full.tags.count("script") == 1 and full.values("onerror") == []
 
 
-def test_cli_writes_html_and_render_rebuilds_it(cfg, monkeypatch, capsys):
+def seeded(cfg) -> None:
     c = store.connect(cfg.database)
     populate(c, cfg)
+    populate_universe(c, cfg)
     c.close()
 
+
+def offline_cli(monkeypatch) -> FakeFinMind:
+    """報告流程會向 FinMind 補候選股的除權息：換成假的（什麼都沒查到），報告日期固定在 AS_OF。"""
+    fake = FakeFinMind()
+    monkeypatch.setattr(cli, "HttpClient", lambda *a, **k: fake)
+    monkeypatch.setattr(cli, "taipei_today", lambda: AS_OF)
+    return fake
+
+
+def test_cli_writes_html_and_render_rebuilds_it(cfg, monkeypatch, capsys):
+    seeded(cfg)
+    offline_cli(monkeypatch)
+    dry_figures = ["chart-screen", *DATA_FIGURES]
+    ai_figures = [f for f in FIGURES if f != "chart-holdings"]  # 沒有設定持股
+
     assert cli.main(_argv(cfg, "report", "--dry-run")) == 0
-    dry = next(iter(cfg.reports_dir.glob("*-dryrun.html")))
-    assert dry.with_suffix(".md").exists() and Page(dry.read_text(encoding="utf-8")).figures == DATA_FIGURES
+    dry = cfg.reports_dir / "2026-12-09-dryrun.html"
+    assert dry.with_suffix(".md").exists() and Page(dry.read_text(encoding="utf-8")).figures == dry_figures
     assert "網頁版（含圖表）：" in capsys.readouterr().out
 
     # 還沒有 AI 彙整成功的報告：render 沒有東西可畫（可以用 --id 指定 dry-run 那份）
@@ -310,23 +448,20 @@ def test_cli_writes_html_and_render_rebuilds_it(cfg, monkeypatch, capsys):
     assert cli.main(_argv(cfg, "render", "--id", "99")) == 1
     dry.unlink()
     assert cli.main(_argv(cfg, "render", "--id", "1")) == 0
-    assert Page(dry.read_text(encoding="utf-8")).figures == DATA_FIGURES
+    assert Page(dry.read_text(encoding="utf-8")).figures == dry_figures
 
-    import twanalyst.synthesize as synth_mod
-
-    def fake_synthesize(prompt, cfg_, codes, client=None):
-        return SynthesisResult(output=output_for(prompt), model="m", served_model="m", fallback_ran=False,
-                               input_tokens=10, output_tokens=5, cost_usd=0.01, stop_reason="end_turn")
-
-    monkeypatch.setattr(synth_mod, "synthesize", fake_synthesize)
+    fake_ai(monkeypatch)
     assert cli.main(_argv(cfg, "report")) == 0
-    md_path = next(p for p in cfg.reports_dir.glob("*.md") if "-dryrun" not in p.name)  # 檔名是執行當天的日期
+    md_path = cfg.reports_dir / "2026-12-09.md"
     html_path = md_path.with_suffix(".html")
     first = html_path.read_text(encoding="utf-8")
-    assert Page(first).figures == FIGURES and "測試標題" in first
+    assert Page(first).figures == ai_figures and "測試標題" in first
 
     # render：不呼叫 AI，從資料庫重畫出同一頁；已經存在的 .md 不動
-    monkeypatch.setattr(synth_mod, "synthesize", lambda *a, **k: pytest.fail("render 不該呼叫 AI"))
+    import twanalyst.synthesize as synth_mod
+
+    for name in ("synthesize_global", "synthesize_stocks"):
+        monkeypatch.setattr(synth_mod, name, lambda *a, **k: pytest.fail("render 不該呼叫 AI"))
     md_path.write_text("手動改過", encoding="utf-8")
     html_path.unlink()
     assert cli.main(_argv(cfg, "render")) == 0
@@ -335,15 +470,17 @@ def test_cli_writes_html_and_render_rebuilds_it(cfg, monkeypatch, capsys):
     md_path.unlink()
     assert cli.main(_argv(cfg, "render")) == 0
     restored = md_path.read_text(encoding="utf-8")
-    assert "## 標的判斷" in restored and "模型：m" in restored and "估計費用約 US$0.01" in restored
+    assert "## 本週推薦（由高到低，共 10 檔）" in restored and "模型：m" in restored and "估計費用約 US$0.02" in restored
 
-    # 舊報告（事實包裡還沒有走勢序列）：從資料庫補，截到報告當時的最後日期，所以之後多收的資料不會進到圖裡
+    # 事實包裡沒有走勢序列的報告（早期的版本）：從資料庫補，截到報告當時的最後日期，所以之後多收的資料不會進到圖裡
     c = store.connect(cfg.database)
     row = c.execute("SELECT id, factpack_json FROM reports ORDER BY id DESC LIMIT 1").fetchone()
     fp = json.loads(row["factpack_json"])
     del fp["sections"]["charts"]
     c.execute("UPDATE reports SET factpack_json=? WHERE id=?", (json.dumps(fp, ensure_ascii=False), row["id"]))
     store.upsert_prices(c, [{"code": t.code, "date": "2026-12-09", "close": 999.0, "source": "finmind"} for t in cfg.targets])
+    store.upsert_universe_prices(c, [{"code": code, "date": "2026-12-09", "close": 60.0, "volume": 1e6, "value": 1e8}
+                                     for code in fp["sections"]["screen"]["candidates"]])
     store.upsert_series(c, "finmind", "TRI:TAIEX", [("2026-12-09", 99999.0)])
     c.commit()
     c.close()
@@ -369,28 +506,23 @@ def test_page_slots_are_filled_in_one_pass():
 
 
 def test_report_is_recorded_even_if_the_page_cannot_be_built(cfg, monkeypatch, capsys):
-    c = store.connect(cfg.database)
-    populate(c, cfg)
-    c.close()
-    import twanalyst.synthesize as synth_mod
-
-    monkeypatch.setattr(synth_mod, "synthesize", lambda prompt, cfg_, codes, client=None: SynthesisResult(
-        output=output_for(prompt), model="m", served_model="m", fallback_ran=False, input_tokens=10, output_tokens=5,
-        cost_usd=None, stop_reason="end_turn"))
+    seeded(cfg)
+    offline_cli(monkeypatch)
+    fake_ai(monkeypatch)
     monkeypatch.setattr(charts, "build_all", lambda *a, **k: 1 / 0)
     assert cli.main(_argv(cfg, "report")) == 0
     assert "沒有產生網頁版：ZeroDivisionError" in capsys.readouterr().err
     assert len(list(cfg.reports_dir.glob("*.md"))) == 1 and not list(cfg.reports_dir.glob("*.html"))
     c = store.connect(cfg.database)
     assert c.execute("SELECT COUNT(*) AS n FROM reports WHERE output_json IS NOT NULL").fetchone()["n"] == 1
-    assert c.execute("SELECT COUNT(*) AS n FROM predictions").fetchone()["n"] == len(cfg.targets)
+    # 推薦 10 檔、候選但沒推薦 10 檔、固定追蹤 10 檔
+    assert c.execute("SELECT COUNT(*) AS n FROM predictions").fetchone()["n"] == 30
     c.close()
 
 
 def test_report_still_written_without_the_html_dependency(cfg, monkeypatch, capsys):
-    c = store.connect(cfg.database)
-    populate(c, cfg)
-    c.close()
+    seeded(cfg)
+    offline_cli(monkeypatch)
     import builtins
 
     real_import = builtins.__import__

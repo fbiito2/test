@@ -36,17 +36,19 @@ def missing_days(price_dates: list[str], calendar: list[str]) -> list[str]:
 
 
 def accumulation(conn: Connection, cfg: Config, series: dict[str, PriceSeries] | None = None,
-                 sensitivity: list[SensitivityResult] | None = None) -> dict:
+                 sensitivity: list[SensitivityResult] | None = None, targets: list | None = None) -> dict:
+    """targets：要列出的標的（預設是固定追蹤清單）。"""
     horizon = int(cfg.s("horizon_weeks", default=4))
     lookback = int(cfg.s("lookback_weeks", default=156))
     min_weeks = int(cfg.s("min_weeks_for_sensitivity", default=52))
+    targets = list(cfg.targets if targets is None else targets)
     if series is None:
-        series = {t.code: price_series(conn, t.code) for t in cfg.targets}
+        series = {t.code: price_series(conn, t.code) for t in targets}
     if sensitivity is None:
         sensitivity = run_sensitivity(conn, cfg, series)
-    calendars = {m: trading_calendar(conn, m) for m in sorted({t.market for t in cfg.targets})}
+    calendars = {m: trading_calendar(conn, m) for m in sorted({t.market for t in targets})}
     rows = []
-    for t in cfg.targets:
+    for t in targets:
         ps = series[t.code]
         dates = [d.date().isoformat() for d in ps.daily.index]
         hyps = [r for r in sensitivity if r.code == t.code]

@@ -1,4 +1,5 @@
-"""檢查 AI 輸出：事實編號存在、標的在清單內、機率合理、情境機率加總為 1、每檔都有反證與失效條件。
+"""檢查 AI 輸出：事實編號存在、標的在清單內、機率合理、情境機率加總為 1、每檔都有反證與失效條件；
+推薦是不是剛好那幾檔候選、持股的動作與價位代號是不是程式給的選項。
 錯誤（errors）會在報告中醒目標示；數字比對只產生警示（warnings），因為推論中的數字不一定逐字出現在事實裡。"""
 
 from __future__ import annotations
@@ -6,16 +7,21 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from twanalyst import holdings as hold
 from twanalyst.factpack import FactPack
 
 _NUM = re.compile(r"[-+−]?\d[\d,]*\.\d+%?|[-+−]?\d[\d,]*%")
+DIRECTIONS = ("up", "down", "flat")
+STANCES = ("favor", "avoid")
+MAX_TILTS = 6
 
 
 @dataclass
 class Validation:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    valid_codes: set[str] = field(default_factory=set)
+    valid_codes: set[str] = field(default_factory=set)     # targets 裡通過檢查、可以記錄判斷的代號
+    valid_passed: set[str] = field(default_factory=set)    # passed 裡通過檢查的代號（沒推薦的候選）
 
     @property
     def ok(self) -> bool:
@@ -30,9 +36,19 @@ def _numbers(text: str) -> set[str]:
     return {_norm_num(m) for m in _NUM.findall(text or "")}
 
 
-def validate(output: dict, fp: FactPack, codes: list[str]) -> Validation:
+def _prob(p) -> bool:
+    return isinstance(p, (int, float)) and not isinstance(p, bool) and 0 <= p <= 1
+
+
+def validate(output: dict, fp: FactPack, codes: list[str] | None = None) -> Validation:
+    """codes：可以評估的代號；省略時用事實包裡的標的（候選、持股、固定追蹤）。"""
     v = Validation()
     ids = fp.ids()
+    role = {t["code"]: t.get("role") or "watch" for t in fp.targets}
+    codes = list(codes) if codes is not None else list(role)
+    candidates = [c for c in codes if role.get(c) == "candidate"]
+    held = [c for c in codes if role.get(c) == "holding"]
+    meta = {t["code"]: t for t in fp.targets}
 
     def check_ids(where: str, fids, required: bool = True) -> None:
         fids = list(fids or [])
@@ -42,6 +58,13 @@ def validate(output: dict, fp: FactPack, codes: list[str]) -> Validation:
         if bad:
             v.errors.append(f"{where}：引用了不存在的事實編號 {bad}")
 
+    def check_numbers(where: str, text: str, fids) -> None:
+        cited = " ".join(f.text for fid in fids or [] if (f := fp.fact(fid)))
+        missing = _numbers(text) - _numbers(cited)
+        if missing and cited:
+            v.warnings.append(f"{where}：數字 {sorted(missing)} 在引用的事實中找不到，請人工確認")
+
+    # ---- 全球情勢 ----
     sc = output.get("scenarios") or []
     names = sorted(str(s.get("name")) for s in sc)
     if names != ["base", "bear", "bull"]:
@@ -49,7 +72,7 @@ def validate(output: dict, fp: FactPack, codes: list[str]) -> Validation:
     total = 0.0
     for s in sc:
         p = s.get("probability")
-        if not isinstance(p, (int, float)) or not 0 <= p <= 1:
+        if not _prob(p):
             v.errors.append(f"情境 {s.get('name')} 的機率不在 0–1：{p!r}")
             continue
         total += float(p)
@@ -59,30 +82,113 @@ def validate(output: dict, fp: FactPack, codes: list[str]) -> Validation:
 
     for i, c in enumerate(output.get("top_changes") or [], 1):
         check_ids(f"本週變化 #{i}（{c.get('title', '')[:20]}）", c.get("fact_ids"))
+    industries = {i["industry"] for i in fp.sections.get("industries", []) if i.get("tiltable")}
     for i, t in enumerate(output.get("transmission") or [], 1):
         check_ids(f"傳導路徑 #{i}（{t.get('driver', '')[:20]}）", t.get("fact_ids"))
-        bad = [c for c in t.get("affected_codes") or [] if c not in codes]
+        bad = [c for c in t.get("affected_codes") or [] if c not in codes]  # 舊格式的報告用代號
         if bad:
             v.errors.append(f"傳導路徑 #{i}：不在觀察清單的代號 {bad}")
+        bad = [x for x in t.get("affected_industries") or [] if industries and x not in industries]
+        if bad:
+            v.errors.append(f"傳導路徑 #{i}：不在產業清單裡的產業 {bad}")
 
+    # ---- 因子展望與產業傾向（程式拿去篩選全市場） ----
+    factor_keys = [f["key"] for f in fp.sections.get("factors", [])]
+    seen_f: set[str] = set()
+    for f in output.get("factor_outlook") or []:
+        key = str(f.get("factor"))
+        where = f"因子展望 {key}"
+        if key not in factor_keys:
+            v.errors.append(f"{where}：不在因子清單裡")
+            continue
+        if key in seen_f:
+            v.errors.append(f"{where}：重複出現")
+            continue
+        seen_f.add(key)
+        if f.get("direction") not in DIRECTIONS:
+            v.errors.append(f"{where}：方向必須是 up、down 或 flat，收到 {f.get('direction')!r}")
+        if not _prob(f.get("confidence")):
+            v.errors.append(f"{where}：信心不在 0–1：{f.get('confidence')!r}")
+        check_ids(where, f.get("fact_ids"), required=f.get("direction") in ("up", "down"))
+    if "factor_outlook" in output or factor_keys:
+        absent = [k for k in factor_keys if k not in seen_f]
+        if absent and output.get("scenarios"):
+            v.warnings.append(f"AI 沒有對這些因子表態（篩選時當作沒有方向）：{absent}")
+    seen_i: set[str] = set()
+    tilts = output.get("industry_tilts") or []
+    for t in tilts:
+        ind = str(t.get("industry"))
+        where = f"產業傾向 {ind}"
+        if industries and ind not in industries:
+            v.errors.append(f"{where}：不在產業清單裡")
+            continue
+        if ind in seen_i:
+            v.errors.append(f"{where}：重複出現")
+            continue
+        seen_i.add(ind)
+        if t.get("stance") not in STANCES:
+            v.errors.append(f"{where}：必須是 favor 或 avoid，收到 {t.get('stance')!r}")
+        if not _prob(t.get("confidence")):
+            v.errors.append(f"{where}：信心不在 0–1：{t.get('confidence')!r}")
+        check_ids(where, t.get("fact_ids"))
+    if len(tilts) > MAX_TILTS:
+        v.warnings.append(f"產業傾向列了 {len(tilts)} 個，超過要求的 {MAX_TILTS} 個")
+
+    # ---- 推薦與沒推薦的候選 ----
+    picks: list[str] = []
+    for c in output.get("picks") or []:
+        c = str(c)
+        if c not in candidates:
+            v.errors.append(f"推薦 {c}：不是這次篩出的候選")
+        elif c in picks:
+            v.errors.append(f"推薦 {c}：重複出現")
+        else:
+            picks.append(c)
+    wanted = int(fp.sections.get("picks_wanted", 0) or 0)
+    if candidates and "targets" in output and len(picks) != wanted:
+        v.errors.append(f"應該推薦 {wanted} 檔，實際是 {len(picks)} 檔")
+    passed_prob: dict[str, float] = {}
+    for p in output.get("passed") or []:
+        c = str(p.get("code"))
+        where = f"沒推薦的候選 {c}"
+        if c not in candidates:
+            v.errors.append(f"{where}：不是這次篩出的候選")
+        elif c in picks:
+            v.errors.append(f"{where}：同時出現在推薦名單裡")
+        elif c in passed_prob:
+            v.errors.append(f"{where}：重複出現")
+        elif not _prob(p.get("prob_up_4w")):
+            v.errors.append(f"{where}：prob_up_4w 不在 0–1：{p.get('prob_up_4w')!r}")
+        else:
+            passed_prob[c] = float(p["prob_up_4w"])
+            v.valid_passed.add(c)
+    if candidates and "targets" in output:
+        loose = [c for c in candidates if c not in picks and c not in passed_prob]
+        if loose:
+            v.warnings.append(f"這些候選既沒有被推薦、也沒有說明為什麼不選：{loose}")
+
+    # ---- 逐檔評估 ----
     seen: list[str] = []
+    probs: dict[str, float] = {}
     for t in output.get("targets") or []:
         code = str(t.get("code"))
         where = f"標的 {code}"
         ok = True
         if code not in codes:
-            v.errors.append(f"{where}：不在觀察清單中")
+            v.errors.append(f"{where}：不在這次評估的清單中")
             continue
         if code in seen:
             v.errors.append(f"{where}：重複出現")
             continue
         seen.append(code)
         p = t.get("prob_up_4w")
-        if not isinstance(p, (int, float)) or not 0 <= p <= 1:
+        if not _prob(p):
             v.errors.append(f"{where}：prob_up_4w 不在 0–1：{p!r}")
             ok = False
-        elif p < 0.2 or p > 0.8:
-            v.warnings.append(f"{where}：機率 {p:.2f} 偏極端，請確認證據是否足夠強")
+        else:
+            probs[code] = float(p)
+            if p < 0.2 or p > 0.8:
+                v.warnings.append(f"{where}：機率 {p:.2f} 偏極端，請確認證據是否足夠強")
         if not t.get("evidence"):
             v.errors.append(f"{where}：沒有證據")
         if not t.get("counter_evidence"):
@@ -92,14 +198,51 @@ def validate(output: dict, fp: FactPack, codes: list[str]) -> Validation:
         for kind, items in (("證據", t.get("evidence") or []), ("反證", t.get("counter_evidence") or [])):
             for j, pt in enumerate(items, 1):
                 check_ids(f"{where} {kind} #{j}", pt.get("fact_ids"))
-                cited = " ".join(f.text for fid in pt.get("fact_ids") or [] if (f := fp.fact(fid)))
-                missing = _numbers(pt.get("point", "")) - _numbers(cited)
-                if missing and cited:
-                    v.warnings.append(f"{where} {kind} #{j}：數字 {sorted(missing)} 在引用的事實中找不到，請人工確認")
+                check_numbers(f"{where} {kind} #{j}", pt.get("point", ""), pt.get("fact_ids"))
+        if code in passed_prob:
+            v.warnings.append(f"{where}：同時出現在逐檔評估與「沒推薦的候選」，機率以逐檔評估的為準")
+            v.valid_passed.discard(code)
         if ok:
             v.valid_codes.add(code)
 
-    absent = [c for c in codes if c not in seen]
-    if absent:
-        v.warnings.append(f"AI 沒有對這些標的給出判斷：{absent}")
+    if "targets" in output:
+        must = picks + [c for c in codes if role.get(c) != "candidate"]
+        absent = [c for c in must if c not in seen]
+        if absent:
+            v.warnings.append(f"AI 沒有對這些標的給出判斷：{absent}")
+        low = [c for c in picks if c in probs]
+        if low and passed_prob:
+            floor_code = min(low, key=lambda c: probs[c])
+            higher = [f"{c} {p:.2f}" for c, p in passed_prob.items() if p > probs[floor_code] + 1e-9]
+            if higher:
+                v.warnings.append(f"沒被推薦的候選裡有機率比推薦的還高的（{'、'.join(higher)}；推薦裡最低的是 "
+                                  f"{floor_code} {probs[floor_code]:.2f}）：請看「沒推薦的候選」裡寫的理由")
+
+    # ---- 持股 ----
+    seen_h: set[str] = set()
+    for h in output.get("holdings") or []:
+        code = str(h.get("code"))
+        where = f"持股 {code}"
+        if code not in held:
+            v.errors.append(f"{where}：不在持股清單中")
+            continue
+        if code in seen_h:
+            v.errors.append(f"{where}：重複出現")
+            continue
+        seen_h.add(code)
+        if h.get("action") not in hold.ACTIONS:
+            v.errors.append(f"{where}：動作必須是 {'、'.join(hold.ACTIONS)} 其中之一，收到 {h.get('action')!r}")
+        have = meta.get(code, {}).get("levels") or {}
+        for key, label in (("add_level", "加碼參考價位"), ("trim_level", "減碼參考價位")):
+            lv = h.get(key)
+            if lv not in (None, hold.NONE) and lv not in have:
+                v.errors.append(f"{where}：{label} {lv!r} 不是程式提供給這檔的價位代號（可用：{'、'.join(have) or '無'}）")
+        if not str(h.get("rationale") or "").strip():
+            v.errors.append(f"{where}：沒有說明理由")
+        check_ids(where, h.get("fact_ids"))
+        check_numbers(where, h.get("rationale", ""), h.get("fact_ids"))
+    if "targets" in output:
+        absent = [c for c in held if c not in seen_h]
+        if absent:
+            v.warnings.append(f"AI 沒有對這些持股給出動作：{absent}")
     return v

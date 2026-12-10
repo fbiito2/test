@@ -1,36 +1,73 @@
-"""呼叫 Claude 把事實包整理成結構化週報（JSON），並處理拒答、截斷與伺服器端備援。"""
+"""呼叫 Claude 把事實包整理成結構化週報（JSON），並處理拒答、截斷與伺服器端備援。
+
+一份週報呼叫兩次：
+  1. synthesize_global：只看全球與大盤的事實，判斷情勢，並輸出程式篩選要用的「因子展望」與「產業傾向」。
+  2. synthesize_stocks：程式依第一步的判斷從全市場篩出候選後，逐檔評估候選、持股與固定追蹤的標的。
+combine() 把兩次的輸出併成一份（存進資料庫、交給報告）。"""
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
 
+from twanalyst import holdings as hold
 from twanalyst.config import Config
 
-SYSTEM_PROMPT = """你是一位審慎的總體經濟與台股研究助理，替一位自行投資的軟體工程師整理每週研究摘要。
-這份摘要只供他個人研究參考，不是投資建議，也不會用來代客操作。
+COMMON_RULES = """你是一位審慎的總體經濟與台股研究助理，替一位自行投資的軟體工程師整理每週研究。
+這份研究只供他個人參考，不是投資建議，也不會用來代客操作。
 
 輸入是一份「事實包」（JSON）。facts 中每筆事實都有編號（例如 M3、N2、S5），開頭的方括號標示資料來源。
-請遵守以下規則：
+共同規則：
 
 1. 只能根據事實包推論。不得加入事實包以外的數字、事件、新聞或公司消息；需要但沒有的資訊寫進 data_gaps。
 2. 每個論點都要在 fact_ids 列出支撐它的事實編號，只能用事實包裡存在的編號。
    事實照原數字引用；推論要寫清楚依據與因果關係（例如「美債殖利率上升 → 成長股評價承壓」）。
-3. 全球與台灣要串起來：說明全球變化經由哪些傳導變數（利率、匯率、美股科技股、油價、地緣風險、外資流向、產業需求等）
-   影響哪些觀察標的，寫進 transmission。
-4. X 開頭的事實是「曝險假設」與過去最多約 3 年同週週資料的檢驗結果，代表過去一起動的程度，不代表能預測下一週。
-   檢驗結果為「與假設相反」的假設不可當作主要論點。檢驗結果為「資料不足」代表還沒有足夠的歷史資料可以檢驗，
-   只能當作未經驗證的假設，不可寫成已被資料支持。請在 sensitivity_notes 說明不一致之處與你的處理方式。
-5. prob_up_4w 是「從各標的最後收盤日起 4 週後，還原報酬 > 0」的機率。targets 中提供每檔的基準率
+3. 新聞標題（H）只代表媒體報導了什麼，不等於事件已確定發生；預測市場（P）是市場參與者的隱含機率。
+4. J 開頭的事實是過往判斷的驗證紀錄；若顯示系統性偏差（例如平均機率高於實際上漲比例），這次要修正。
+5. 全部使用繁體中文，語氣中性，不使用「保證」「一定」等字眼。
+6. 各欄位寫純文字，不要用 Markdown 語法（粗體、標題、清單符號、連結）：報告會把這些符號照原樣顯示出來。"""
+
+GLOBAL_RULES = """
+這一步的工作：判斷全球情勢，並把判斷寫成程式可以拿去篩選股票的兩張表（factor_outlook、industry_tilts）。
+
+7. scenarios 剛好三個：base、bull、bear，機率加總為 1，並列出可觀察的觸發指標。
+8. transmission：全球變化經由哪些傳導變數（利率、匯率、美股科技股、油價、地緣風險、外資流向、產業需求等）
+   影響台股的哪些產業。affected_industries 只能用 industries 清單裡的名稱。
+9. factor_outlook：factors 清單裡的每個因子各寫一筆，判斷未來幾週（期間見 horizon_weeks）它的平均水準
+   相對於「過去平均」的方向。F 開頭的事實列出每個因子的過去平均、標準差與最近的數值。
+   up＝高於過去平均，down＝低於過去平均，flat＝看不出方向。confidence 是 0 到 1：沒有把握就選 flat 或給低信心。
+   程式會把「方向 × 信心」當成情境，代入每檔股票過去對各因子的反應來排名；信心給得太高，排名會過度集中在單一因子。
+10. industry_tilts：只列有依據看好（favor）或看壞（avoid）的產業，最多 6 個，其餘不要列。
+    industry 只能用 industries 清單裡的名稱；I 開頭的事實是各產業在篩選名單裡的概況。
+    近期漲多或跌深本身不是看好或看壞的理由，要說明全球情勢如何傳導到這個產業。"""
+
+STOCK_RULES = """
+這一步的工作：global_view 是你上一步對全球情勢的判斷，程式已經依它從全市場篩出候選（candidates）。
+請逐檔評估候選、持股（holdings）與固定追蹤的標的（watch）。
+
+7. prob_up_4w 是「從該標的最後收盤日起 4 週後，還原報酬 > 0」的機率。stocks 提供每檔的基準率 base_rate
    （最近最多 3 年、每週起算的 4 週上漲比例）。沒有強而一致的證據時，機率要貼近基準率；偏離越多，需要越多、彼此獨立的證據。
    基準率為 null（歷史資料還不夠）時，以 0.5 為錨點（判斷驗證時也是和 0.5 比較），並在 data_gaps 註明。
    除非證據極強，避免低於 0.2 或高於 0.8。
-6. 每檔標的都必須有反方證據（counter_evidence）與可觀察的失效條件（invalidation）。
-7. scenarios 剛好三個：base、bull、bear，機率加總為 1，並列出可觀察的觸發指標。
-8. J 開頭的事實是過往判斷的驗證紀錄；若顯示系統性偏差（例如平均機率高於實際上漲比例），這次要修正。
-9. 新聞標題（H）只代表媒體報導了什麼，不等於事件已確定發生；預測市場（P）是市場參與者的隱含機率。
-10. 全部使用繁體中文，語氣中性，不使用「保證」「一定」等字眼，不給買賣價位或部位建議。
-11. 各欄位寫純文字，不要用 Markdown 語法（粗體、標題、清單符號、連結）：報告會把這些符號照原樣顯示出來。"""
+8. 推薦：從 candidates 選出剛好 picks_wanted 檔放進 picks，最推薦的排第一；其餘候選全部放進 passed，各給一句沒有選它的理由。
+   passed 的每一檔也要給 prob_up_4w。被推薦的機率不應低於沒被推薦的；若因為風險、估值或分散等理由沒選機率較高的，
+   在 reason 寫清楚。即使整體看法偏空也要選滿：排名代表候選之間的相對順序，機率照實給，不要為了推薦而調高。
+   candidates 是空的時，picks 與 passed 都留空陣列。
+9. targets：每一檔推薦（picks）、每一檔持股、每一檔固定追蹤標的各寫一筆完整評估；沒被推薦的候選不用寫。
+   每筆都必須有反方證據（counter_evidence）與可觀察的失效條件（invalidation）。寫得精簡：證據最多 3 點、反證最多 2 點。
+10. K 開頭的事實是篩選名次與「因子敏感度」（過去同一週一起變動的程度，不代表能預測下一週）；
+    X 開頭是設定檔裡的曝險假設與檢驗結果：「與假設相反」的假設不可當作主要論點，「資料不足」只能當作未經驗證的假設。
+    篩選分數高不等於會漲：請用估值、營收、即將發生的事件與 global_view 交叉檢查，
+    並在 sensitivity_notes 說明不一致之處與你的處理方式。
+11. holdings：每一檔持股各寫一筆。action 從「加碼、續抱、減碼、出場」選一個，依據是這檔的 4 週展望、
+    占整體持股的比重與損益（Q 開頭的事實）；不要只因為帳面虧損或獲利就建議賣出，要說明理由。
+    add_level 是「若要加碼，可以參考的價位」，trim_level 是「若要減碼或停損，可以參考的價位」：
+    只能填該檔 L 開頭事實列出的價位代號（例如 ma60、low_12w），沒有合適的填 none。
+    不可以自己寫出任何價位數字，也不要建議買賣的股數、金額或槓桿。
+12. portfolio_note：用 2 到 4 句話總結整體持股（集中度、和這次全球判斷的契合程度、最需要留意的一檔）；沒有持股時留空字串。"""
+
+SYSTEM_GLOBAL = COMMON_RULES + "\n" + GLOBAL_RULES
+SYSTEM_STOCKS = COMMON_RULES + "\n" + STOCK_RULES
 
 
 def _ids() -> dict:
@@ -45,16 +82,23 @@ def _obj(props: dict, desc: str | None = None) -> dict:
     return o
 
 
-def output_schema(codes: list[str]) -> dict:
-    point = _obj({"point": {"type": "string"}, "fact_ids": _ids()})
-    return _obj({
+def _enum(values: list[str]) -> dict:
+    """清單是空的時不能寫成 enum（沒有任何值符合），退回一般字串。"""
+    return {"type": "string", "enum": list(values)} if values else {"type": "string"}
+
+
+def _conf() -> dict:
+    return {"type": "number", "description": "信心，0 到 1"}
+
+
+def global_schema(factor_keys: list[str], industries: list[str]) -> dict:
+    props = {
         "headline": {"type": "string", "description": "一句話總結本週最重要的變化與對台股的意義"},
         "global_summary": {"type": "string",
                            "description": "全球經濟、金融與地緣情勢摘要（3 到 6 句），事實性陳述以括號附事實編號，例如（M3）"},
         "top_changes": {"type": "array", "description": "本週最重要的 3 到 5 個變化，依重要性排序",
                         "items": _obj({"title": {"type": "string"}, "detail": {"type": "string"},
-                                       "taiwan_impact": {"type": "string",
-                                                         "description": "對台股或觀察標的的可能影響與傳導路徑"},
+                                       "taiwan_impact": {"type": "string", "description": "對台股的可能影響與傳導路徑"},
                                        "fact_ids": _ids()})},
         "scenarios": {"type": "array", "description": "剛好三個：base、bull、bear",
                       "items": _obj({"name": {"type": "string", "enum": ["base", "bull", "bear"]},
@@ -63,25 +107,63 @@ def output_schema(codes: list[str]) -> dict:
                                      "triggers": {"type": "array", "items": {"type": "string"},
                                                   "description": "會讓這個情境成真的可觀察指標"},
                                      "fact_ids": _ids()})},
-        "transmission": {"type": "array", "description": "全球驅動因素經由哪些變數影響哪些標的",
+        "transmission": {"type": "array", "description": "全球驅動因素經由哪些變數影響哪些產業",
                          "items": _obj({"driver": {"type": "string"},
                                         "channel": {"type": "string", "description": "傳導變數與機制"},
-                                        "affected_codes": {"type": "array", "items": {"type": "string", "enum": codes}},
+                                        "affected_industries": {"type": "array", "items": _enum(industries)},
                                         "direction": {"type": "string", "enum": ["positive", "negative", "mixed"]},
                                         "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
                                         "fact_ids": _ids()})},
-        "targets": {"type": "array", "description": "觀察清單中每一檔標的各一筆",
-                    "items": _obj({"code": {"type": "string", "enum": codes},
-                                   "prob_up_4w": {"type": "number",
-                                                  "description": "最後收盤日起 4 週後還原報酬 > 0 的機率（0 到 1）"},
-                                   "thesis": {"type": "string", "description": "核心看法（2 到 4 句）"},
-                                   "evidence": {"type": "array", "items": point},
-                                   "counter_evidence": {"type": "array", "items": point},
-                                   "invalidation": {"type": "string", "description": "什麼可觀察的情況代表這個判斷錯了"},
-                                   "watch_next": {"type": "array", "items": {"type": "string"}}})},
-        "sensitivity_notes": {"type": "string", "description": "歷史檢驗與假設不一致之處，以及你如何處理"},
-        "data_gaps": {"type": "array", "items": {"type": "string"}},
-    })
+    }
+    if factor_keys:
+        props["factor_outlook"] = {
+            "type": "array", "description": "factors 清單裡的每個因子各一筆",
+            "items": _obj({"factor": _enum(factor_keys),
+                           "direction": {"type": "string", "enum": ["up", "down", "flat"],
+                                         "description": "未來幾週的平均水準相對於過去平均"},
+                           "confidence": _conf(), "reason": {"type": "string", "description": "一到兩句"},
+                           "fact_ids": _ids()})}
+    if industries:
+        props["industry_tilts"] = {
+            "type": "array", "description": "有依據看好或看壞的產業，最多 6 個；沒有就留空陣列",
+            "items": _obj({"industry": _enum(industries), "stance": {"type": "string", "enum": ["favor", "avoid"]},
+                           "confidence": _conf(), "reason": {"type": "string", "description": "一到兩句，說明傳導路徑"},
+                           "fact_ids": _ids()})}
+    props["data_gaps"] = {"type": "array", "items": {"type": "string"}}
+    return _obj(props)
+
+
+def stocks_schema(candidates: list[str], held: list[str], watch: list[str]) -> dict:
+    point = _obj({"point": {"type": "string"}, "fact_ids": _ids()})
+    prob = {"type": "number", "description": "最後收盤日起 4 週後還原報酬 > 0 的機率（0 到 1）"}
+    level = {"type": "string", "enum": [*hold.LEVELS, hold.NONE],
+             "description": "價位代號；只能用該檔 L 事實列出的，沒有合適的填 none"}
+    props: dict = {}
+    if candidates:
+        props["picks"] = {"type": "array", "items": _enum(candidates),
+                          "description": "推薦的候選代號，剛好 picks_wanted 檔，最推薦的排第一"}
+        props["passed"] = {"type": "array", "description": "沒有推薦的其餘候選，每檔一筆",
+                           "items": _obj({"code": _enum(candidates), "prob_up_4w": prob,
+                                          "reason": {"type": "string", "description": "一句話：為什麼沒有選它"}})}
+    props["targets"] = {
+        "type": "array", "description": "每一檔推薦、每一檔持股、每一檔固定追蹤標的各一筆",
+        "items": _obj({"code": _enum(candidates + held + watch), "prob_up_4w": prob,
+                       "thesis": {"type": "string", "description": "核心看法（2 到 3 句）"},
+                       "evidence": {"type": "array", "items": point, "description": "最多 3 點"},
+                       "counter_evidence": {"type": "array", "items": point, "description": "最多 2 點"},
+                       "invalidation": {"type": "string", "description": "什麼可觀察的情況代表這個判斷錯了"},
+                       "watch_next": {"type": "array", "items": {"type": "string"}, "description": "最多 2 項"}})}
+    if held:
+        props["holdings"] = {
+            "type": "array", "description": "每一檔持股各一筆",
+            "items": _obj({"code": _enum(held), "action": {"type": "string", "enum": list(hold.ACTIONS)},
+                           "add_level": level, "trim_level": level,
+                           "rationale": {"type": "string", "description": "一到三句：為什麼是這個動作、為什麼選這兩個價位"},
+                           "fact_ids": _ids()})}
+        props["portfolio_note"] = {"type": "string", "description": "整體持股的 2 到 4 句總結"}
+    props["sensitivity_notes"] = {"type": "string", "description": "篩選分數、因子敏感度或曝險假設與其他證據不一致之處，以及你如何處理"}
+    props["data_gaps"] = {"type": "array", "items": {"type": "string"}}
+    return _obj(props)
 
 
 class SynthesisError(RuntimeError):
@@ -107,9 +189,12 @@ class SynthesisResult:
     stop_reason: str
 
 
-def user_message(prompt: dict) -> str:
-    return ("以下是本週的事實包（JSON）。請依系統指示輸出結構化週報。\n\n<factpack>\n"
-            + json.dumps(prompt, ensure_ascii=False, indent=1) + "\n</factpack>")
+def user_message(prompt: dict, step: str = "") -> str:
+    intro = {"global": "以下是本週的事實包（JSON），只有全球與大盤的部分。請依系統指示輸出全球情勢判斷。",
+             "stocks": "以下是本週的事實包（JSON）：你上一步的判斷、程式篩出的候選，以及逐檔的事實。請依系統指示逐檔評估。"}
+    # 不縮排、不加空白：內容相同，token 比較少
+    return (intro.get(step, "以下是本週的事實包（JSON）。請依系統指示輸出。") + "\n\n<factpack>\n"
+            + json.dumps(prompt, ensure_ascii=False, separators=(",", ":")) + "\n</factpack>")
 
 
 def parse_message(msg, requested_model: str, pricing: dict | None = None) -> SynthesisResult:
@@ -160,17 +245,18 @@ def api_error(e: Exception) -> SynthesisError | None:
     return None
 
 
-def synthesize(prompt: dict, cfg: Config, codes: list[str], client=None) -> SynthesisResult:
+def request(system: str, user: str, schema: dict, cfg: Config, client=None) -> SynthesisResult:
+    """送出一次請求並解析結果。"""
     model = cfg.model
     if not model:
         raise SynthesisError("尚未設定模型：請設定環境變數 TWANALYST_MODEL，或在 config/settings.local.yaml 寫入 model")
     kwargs = {
         "model": model,
         "max_tokens": int(cfg.s("max_tokens", default=64000)),
-        "system": SYSTEM_PROMPT,
-        "messages": [{"role": "user", "content": user_message(prompt)}],
+        "system": system,
+        "messages": [{"role": "user", "content": user}],
         "output_config": {"effort": cfg.s("effort", default="high"),
-                          "format": {"type": "json_schema", "schema": output_schema(codes)}},
+                          "format": {"type": "json_schema", "schema": schema}},
     }
     if cfg.s("use_server_fallback", default=True):
         kwargs["betas"] = ["server-side-fallback-2026-07-01"]
@@ -187,3 +273,34 @@ def synthesize(prompt: dict, cfg: Config, codes: list[str], client=None) -> Synt
             raise
         raise wrapped from e
     return parse_message(msg, model, cfg.s("pricing_usd_per_mtok"))
+
+
+def synthesize_global(prompt: dict, cfg: Config, client=None) -> SynthesisResult:
+    """第一次呼叫：prompt 是 FactPack.prompt_global()。"""
+    factors = [f["factor"] for f in prompt.get("factors") or []]
+    industries = [i["industry"] for i in prompt.get("industries") or []]
+    return request(SYSTEM_GLOBAL, user_message(prompt, "global"), global_schema(factors, industries), cfg, client)
+
+
+def synthesize_stocks(prompt: dict, cfg: Config, client=None) -> SynthesisResult:
+    """第二次呼叫：prompt 是 FactPack.prompt_stocks(第一次的輸出)。"""
+    schema = stocks_schema(list(prompt.get("candidates") or []), list(prompt.get("holdings") or []),
+                           list(prompt.get("watch") or []))
+    return request(SYSTEM_STOCKS, user_message(prompt, "stocks"), schema, cfg, client)
+
+
+def combine(first: SynthesisResult, second: SynthesisResult | None) -> SynthesisResult:
+    """兩次呼叫併成一份：輸出合併（data_gaps 接在一起）、token 與費用相加。second 為 None 表示第二次沒有成功。"""
+    if second is None:
+        return first
+    out = {**first.output, **second.output}
+    out["data_gaps"] = list(first.output.get("data_gaps") or []) + list(second.output.get("data_gaps") or [])
+    for key in ("picks", "passed", "holdings"):
+        out.setdefault(key, [])
+    cost = None if first.cost_usd is None or second.cost_usd is None else first.cost_usd + second.cost_usd
+    served = first.served_model if first.served_model == second.served_model else f"{first.served_model}、{second.served_model}"
+    return SynthesisResult(output=out, model=first.model, served_model=served,
+                           fallback_ran=first.fallback_ran or second.fallback_ran,
+                           input_tokens=first.input_tokens + second.input_tokens,
+                           output_tokens=first.output_tokens + second.output_tokens, cost_usd=cost,
+                           stop_reason=second.stop_reason)

@@ -2,11 +2,14 @@
 
 只使用官方 OpenAPI：證交所網站使用條款禁止以爬蟲等自動化方式下載網站資料，
 OpenAPI 屬政府資料開放平臺授權的開放資料（政府資料開放授權條款），使用時須標註出處。
-OpenAPI 只提供「最新一天／最新一期」資料，每次收集存一筆，歷史會逐漸累積；完整歷史請用 FinMind。"""
+OpenAPI 只提供「最新一天／最新一期」資料，每次收集存一筆，歷史會逐漸累積；完整歷史請用 FinMind。
+
+每個端點一次回傳全市場：追蹤標的（觀察清單、持股、推薦過的）存完整欄位，
+其餘上市公司只存篩選要用的收盤價與成交金額（universe_prices）、最新一天的本益比等、以及除權息預告。"""
 
 from __future__ import annotations
 
-from twanalyst import store
+from twanalyst import store, universe
 from twanalyst.context import Context
 from twanalyst.dates import parse_roc_ym, parse_tw_date, to_float
 from twanalyst.sources import PartialFailure
@@ -19,18 +22,20 @@ def _d(value) -> str:
     return parse_tw_date(value).isoformat()
 
 
-def parse_stock_day_all(records: list[dict], codes: set[str]) -> list[dict]:
+def parse_stock_day_all(records: list[dict], codes: set[str] | None = None) -> list[dict]:
+    """codes=None 表示全部代號都留。name（名稱）與 value（成交金額，元）給全市場篩選與名稱查詢用。"""
     rows = []
     for r in records:
         code = str(r.get("Code", "")).strip()
-        if code not in codes:
+        if not code or (codes is not None and code not in codes):
             continue
         close = to_float(r.get("ClosingPrice"))
         if close is None or close <= 0:
             continue  # 當天無成交價
         rows.append({"code": code, "date": _d(r["Date"]), "open": to_float(r.get("OpeningPrice")),
                      "high": to_float(r.get("HighestPrice")), "low": to_float(r.get("LowestPrice")),
-                     "close": close, "volume": to_float(r.get("TradeVolume")), "source": "twse_openapi"})
+                     "close": close, "volume": to_float(r.get("TradeVolume")), "source": "twse_openapi",
+                     "name": (r.get("Name") or "").strip(), "value": to_float(r.get("TradeValue"))})
     return rows
 
 
@@ -45,11 +50,11 @@ def parse_fmtqik(records: list[dict]) -> dict[str, list[tuple[str, float]]]:
     return {"TAIEX": taiex, "TradeValue": value}
 
 
-def parse_bwibbu(records: list[dict], codes: set[str]) -> list[dict]:
+def parse_bwibbu(records: list[dict], codes: set[str] | None = None) -> list[dict]:
     rows = []
     for r in records:
         code = str(r.get("Code", "")).strip()
-        if code in codes and r.get("Date"):
+        if code and (codes is None or code in codes) and r.get("Date"):
             rows.append({"code": code, "date": _d(r["Date"]), "pe": to_float(r.get("PEratio")),
                          "dividend_yield": to_float(r.get("DividendYield")), "pb": to_float(r.get("PBratio")),
                          "source": "twse_openapi"})
@@ -79,13 +84,13 @@ def parse_revenue(records: list[dict], market: str) -> list[dict]:
     return rows
 
 
-def parse_twt48u(records: list[dict], codes: set[str]) -> list[dict]:
+def parse_twt48u(records: list[dict], codes: set[str] | None = None) -> list[dict]:
     """除權除息預告表。純現金除息：參考價 = 前一日收盤價 − 現金股利（還原時計算）。
     含除權（配股、現增）的事件無法只靠此表算出參考價，標記為 rights，報告會提示未還原。"""
     rows = []
     for r in records:
         code = str(r.get("Code", "")).strip()
-        if code not in codes or not r.get("Date"):
+        if not code or (codes is not None and code not in codes) or not r.get("Date"):
             continue
         kind_txt = (r.get("Exdividend") or "").strip()
         cash = to_float(r.get("CashDividend"))
@@ -99,9 +104,28 @@ def parse_twt48u(records: list[dict], codes: set[str]) -> list[dict]:
     return rows
 
 
+def parse_disposals(records: list[dict], source: str = "twse") -> list[dict]:
+    """處置股票。證交所的處置期間寫成「115/12/04～115/12/10」，櫃買寫成「1151210~1151218」；格式不對的列略過。"""
+    rows = []
+    for r in records:
+        code = str(r.get("Code") or r.get("SecuritiesCompanyCode") or "").strip()
+        parts = [x.strip() for x in str(r.get("DispositionPeriod") or "").replace("～", "~").split("~")]
+        if not code or len(parts) != 2:
+            continue
+        try:
+            start, end = parse_tw_date(parts[0]).isoformat(), parse_tw_date(parts[1]).isoformat()
+        except ValueError:
+            continue
+        rows.append({"code": code, "start_date": start, "end_date": end,
+                     "name": (r.get("Name") or r.get("CompanyName") or "").strip(),
+                     "measure": (r.get("DispositionMeasures") or r.get("DispositionReasons") or "").strip(),
+                     "source": source})
+    return rows
+
+
 def collect(ctx: Context) -> int:
     ctx.http.set_min_interval(HOST, float(ctx.cfg.s("twse_tpex", "min_interval_seconds", default=1.0)))
-    codes = set(ctx.cfg.target_codes("twse"))
+    conn, cfg = ctx.conn, ctx.cfg
     total = 0
     errors = []
 
@@ -112,12 +136,14 @@ def collect(ctx: Context) -> int:
         return data
 
     steps = [
-        ("/exchangeReport/STOCK_DAY_ALL", lambda d: store.upsert_prices(ctx.conn, parse_stock_day_all(d, codes))),
-        ("/exchangeReport/FMTQIK", lambda d: sum(store.upsert_series(ctx.conn, "twse", k, v)
+        # 月營收排第一：它的公司名單決定哪些代號算「上市公司」（全市場行情只留公司，不留 ETF、權證）
+        ("/opendata/t187ap05_L", lambda d: store.upsert_revenue(conn, parse_revenue(d, "twse"))),
+        ("/exchangeReport/STOCK_DAY_ALL", lambda d: universe.store_quotes(conn, cfg, parse_stock_day_all(d), "twse")),
+        ("/exchangeReport/FMTQIK", lambda d: sum(store.upsert_series(conn, "twse", k, v)
                                                   for k, v in parse_fmtqik(d).items())),
-        ("/exchangeReport/BWIBBU_ALL", lambda d: store.upsert_valuation(ctx.conn, parse_bwibbu(d, codes))),
-        ("/opendata/t187ap05_L", lambda d: store.upsert_revenue(ctx.conn, parse_revenue(d, "twse"))),
-        ("/exchangeReport/TWT48U_ALL", lambda d: store.upsert_events(ctx.conn, parse_twt48u(d, codes))),
+        ("/exchangeReport/BWIBBU_ALL", lambda d: universe.store_valuation(conn, cfg, parse_bwibbu(d), "twse_openapi")),
+        ("/exchangeReport/TWT48U_ALL", lambda d: store.upsert_events(conn, parse_twt48u(d))),
+        ("/announcement/punish", lambda d: store.upsert_disposals(conn, parse_disposals(d, "twse"))),
     ]
     for path, handler in steps:
         try:

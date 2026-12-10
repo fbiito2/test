@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,14 @@ class Target:
 
 
 @dataclass(frozen=True)
+class Holding:
+    code: str
+    shares: float            # 股數（1 張＝1000 股）
+    cost: float              # 每股買進均價（元）
+    bought: str | None = None  # 買進日期（選填，YYYY-MM-DD）；同一檔分批買進時取最早的一天
+
+
+@dataclass(frozen=True)
 class Theme:
     key: str
     label: str
@@ -113,6 +122,7 @@ class Config:
     factors: dict[str, Factor]
     hypotheses: list[Hypothesis]
     warnings: list[str] = field(default_factory=list)
+    holdings: list[Holding] = field(default_factory=list)
 
     @property
     def db_path(self) -> Path:
@@ -150,6 +160,40 @@ class Config:
                 return default
             cur = cur[k]
         return cur
+
+
+def parse_holdings(items: Any) -> list[Holding]:
+    """持股清單。同一個代號寫了多筆（分批買進）就合併：股數相加、成本取加權平均。"""
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise ConfigError("holdings 必須是清單")
+    merged: dict[str, dict] = {}
+    for i, h in enumerate(items):
+        where = f"holdings 第 {i + 1} 筆"
+        if not isinstance(h, dict):
+            raise ConfigError(f"{where}：每筆要寫成 {{code: \"2330\", shares: 1000, cost: 950}}")
+        code = _code(h.get("code"), where)
+        try:
+            shares, cost = float(h.get("shares")), float(h.get("cost"))
+        except (TypeError, ValueError):
+            raise ConfigError(f"{where}（{code}）：shares（股數）與 cost（每股買進均價）都要填數字") from None
+        if not (math.isfinite(shares) and shares > 0 and math.isfinite(cost) and cost > 0):
+            raise ConfigError(f"{where}（{code}）：shares 與 cost 都必須大於 0")
+        bought = h.get("bought")
+        if bought is not None:
+            bought = str(bought)  # YAML 會把 2026-03-01 讀成日期物件，轉回字串
+            try:
+                date.fromisoformat(bought)
+            except ValueError:
+                raise ConfigError(f"{where}（{code}）：bought 要寫成 YYYY-MM-DD，讀到的是 {bought!r}") from None
+        m = merged.setdefault(code, {"shares": 0.0, "amount": 0.0, "bought": None})
+        m["shares"] += shares
+        m["amount"] += shares * cost
+        if bought and (m["bought"] is None or bought < m["bought"]):
+            m["bought"] = bought
+    return [Holding(code=c, shares=m["shares"], cost=m["amount"] / m["shares"], bought=m["bought"])
+            for c, m in merged.items()]
 
 
 def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
@@ -216,11 +260,14 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
                                    series=str(f["series"]), transform=f["transform"], agg=f["agg"], scale=scale,
                                    short=str(f.get("short") or ""))
 
+    holdings = parse_holdings(load_yaml(config_dir, "holdings").get("holdings"))
+    evaluated = seen | {h.code for h in holdings}
+
     hypotheses: list[Hypothesis] = []
     for raw_code, items in (ex.get("hypotheses") or {}).items():
         code = _code(raw_code, "exposure.hypotheses")
-        if code not in seen:
-            continue  # 不在觀察清單中的假設直接略過
+        if code not in evaluated:
+            continue  # 不在觀察清單、也不是持股的假設直接略過
         for h in items or []:
             fk = str(h.get("factor"))
             if fk not in factors:
@@ -236,4 +283,4 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
 
     return Config(config_dir=config_dir, data_dir=data_dir, reports_dir=reports_dir, settings=settings,
                   targets=targets, themes=themes, fred_series=fred, factors=factors,
-                  hypotheses=hypotheses, warnings=warnings)
+                  hypotheses=hypotheses, warnings=warnings, holdings=holdings)

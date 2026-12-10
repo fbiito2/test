@@ -38,9 +38,30 @@ gdelt:
   stop_after_throttled_themes: 2  # 連續這麼多個主題被限流就停止本次 GDELT 收集（0 = 不停止）
 
 finmind:
-  token_env: FINMIND_TOKEN    # 從環境變數讀 token；未設定時略過 FinMind
-  backfill_start: "2019-01-01"
+  token_env: FINMIND_TOKEN    # 從環境變數讀 token。選用：沒設定也能收集（官方上限每小時 300 次；註冊後帶 token 是 600 次）
+  backfill_start: "2019-01-01"   # 追蹤標的（觀察清單、持股、推薦過的）的股價與除權息從這天開始補
   min_interval_seconds: 1.0
+  requests_per_hour: 0        # 每小時最多送幾次請求。0＝自動：沒有 token 280、有 token 560（比官方上限各留 20 次）
+  events_refresh_days: 6      # 同一檔的除權息／減資資料隔幾天再查一次（每檔每次 2 個請求）
+
+# 全市場篩選用的資料
+# 每天的收盤價與成交金額來自證交所／櫃買 OpenAPI（一個請求就是全市場）；
+# 歷史股價向 FinMind 逐檔補（每檔一個請求），所以只補成交金額排名前 size 檔。
+universe:
+  enabled: true
+  size: 500                   # 參與篩選的檔數：上市櫃公司依最近 20 個交易日平均成交金額取前幾檔
+  history_weeks: 170          # 歷史股價補多久（要比 lookback_weeks 長一些）
+  max_requests_per_run: 0     # 每次收集最多補幾檔（0＝不限，補到每小時額度用完為止；沒補完的下次接著補）
+
+# 篩選：全市場 → 候選 → AI 評估後推薦
+screen:
+  candidates: 20              # 篩出幾檔候選交給 AI 逐檔評估
+  picks: 10                   # AI 從候選裡推薦幾檔
+  max_per_industry: 5         # 候選裡同一個產業最多幾檔（避免整份名單都是同一類股）
+  min_weeks: 52               # 至少要有這麼多週的股價才參與篩選
+  # 總分 = 各項分數 × 權重 的加總。macro：對 AI 判斷的總經情境的歷史反應；industry：AI 看好／看壞的產業；
+  # momentum：近 12 週報酬；revenue：月營收年增率。前後三項在全市場內標準化（z 分數）。缺資料的項目不計、其餘權重等比例放大。
+  weights: {macro: 0.4, industry: 0.2, momentum: 0.2, revenue: 0.2}
 
 twse_tpex:
   min_interval_seconds: 1.0
