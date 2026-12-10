@@ -191,10 +191,35 @@ def test_holdings_chart_places_price_cost_and_levels():
     assert "<b>+25.0%</b> 加碼" in tsmc and '<i class="db-dot down"' in fig.split('data-tip="2330')[0]
     assert "AI 選的加碼參考價位" in fig and "AI 選的減碼／停損參考價位" in fig
 
+    assert "<b>持股：現價相對於成本與參考價位</b>" in fig and "右邊是未實現損益（只算價差）" in fig
+    assert "你的成本" in fig and "沒有填買進成本" not in fig
+
     # 沒有 AI 輸出：只畫現價、成本與範圍
     plain = charts.holdings(fp, None)
     assert '<i class="lv ' not in plain and "AI 選的" not in plain and plain.count('class="db-row"') == 2
     assert charts.holdings(small_fp(), None) == "" and charts.holdings(small_fp(targets=rows[2:]), out) == ""
+
+    # 買進成本是選填的。只有一檔沒填：那一列沒有成本的記號，現價用中性色，右邊的損益留空
+    def uncosted(row):
+        return {**row, "cost": None, "levels": {k: v for k, v in row["levels"].items() if k != "cost"},
+                "position": {**row["position"], "pnl_pct": None}}
+
+    mixed = charts.holdings(small_fp(targets=[rows[0], uncosted(rows[1])]), out)
+    foxconn, tsmc = mixed.split('data-tip="2317')[1].split('data-tip="2330')
+    assert foxconn.startswith(" 鴻海：現價 150.00，沒有填買進成本\n占全部持股市值 75.0%\n")
+    assert 'class="db-base"' not in foxconn.split("</div></div>")[0] and "<b>—</b> 減碼" in foxconn
+    # 鴻海的橫軸少了成本 200：140 − 3 到 190 + 3，共 56 元寬 → 現價 150 在 23.21%
+    assert '<i class="db-dot flat" style="left:23.21%"></i>' in foxconn
+    assert '<i class="db-base" style="left:41.07%"></i>' in tsmc and "<b>+25.0%</b> 加碼" in tsmc
+    assert "現價（沒有填買進成本）" in mixed and "你的成本" in mixed and "右邊是未實現損益（只算價差）" in mixed
+
+    # 全部都沒填：右邊改列占比，標題、說明與圖例都不提成本
+    bare = charts.holdings(small_fp(targets=[uncosted(rows[0]), uncosted(rows[1])]), None)
+    assert "<b>持股：現價相對於參考價位</b>" in bare and "右邊是占全部持股市值的比例" in bare
+    assert "沒有填買進成本，所以沒有成本的記號，也沒有損益。" in bare
+    assert 'class="db-base"' not in bare and "你的成本" not in bare and "獲利" not in bare and "虧損" not in bare
+    assert re.findall(r'<div class="db-val"><b>([^<]+)</b>', bare) == ["75.0%", "25.0%"]
+    assert bare.count('<i class="db-dot flat"') == 3  # 兩列各一個，加上圖例的「現價」
 
 
 def test_screen_matrix_cells():

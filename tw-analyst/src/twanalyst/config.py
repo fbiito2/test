@@ -67,8 +67,8 @@ class Target:
 @dataclass(frozen=True)
 class Holding:
     code: str
-    shares: float            # 股數（1 張＝1000 股）
-    cost: float              # 每股買進均價（元）
+    shares: float              # 股數（1 張＝1000 股）
+    cost: float | None = None  # 每股買進均價（元，選填）；沒填就只列市值與占比，不算損益
     bought: str | None = None  # 買進日期（選填，YYYY-MM-DD）；同一檔分批買進時取最早的一天
 
 
@@ -163,7 +163,10 @@ class Config:
 
 
 def parse_holdings(items: Any) -> list[Holding]:
-    """持股清單。同一個代號寫了多筆（分批買進）就合併：股數相加、成本取加權平均。"""
+    """持股清單。同一個代號寫了多筆（分批買進）就合併：股數相加、成本取加權平均。
+
+    cost（每股買進均價）可以不填：那一檔照樣列出股數、市值、占比與參考價位，只是不算損益。
+    同一檔的幾筆裡只要有一筆沒填成本，加權平均就算不出來，整檔當作沒填。"""
     if items is None:
         return []
     if not isinstance(items, list):
@@ -175,11 +178,14 @@ def parse_holdings(items: Any) -> list[Holding]:
             raise ConfigError(f"{where}：每筆要寫成 {{code: \"2330\", shares: 1000, cost: 950}}")
         code = _code(h.get("code"), where)
         try:
-            shares, cost = float(h.get("shares")), float(h.get("cost"))
+            shares = float(h.get("shares"))
+            cost = None if h.get("cost") is None else float(h.get("cost"))
         except (TypeError, ValueError):
-            raise ConfigError(f"{where}（{code}）：shares（股數）與 cost（每股買進均價）都要填數字") from None
-        if not (math.isfinite(shares) and shares > 0 and math.isfinite(cost) and cost > 0):
-            raise ConfigError(f"{where}（{code}）：shares 與 cost 都必須大於 0")
+            raise ConfigError(f"{where}（{code}）：shares（股數）要填數字；cost（每股買進均價）有填的話也要是數字") from None
+        if not (math.isfinite(shares) and shares > 0):
+            raise ConfigError(f"{where}（{code}）：shares 必須大於 0")
+        if cost is not None and not (math.isfinite(cost) and cost > 0):
+            raise ConfigError(f"{where}（{code}）：cost 必須大於 0（不知道成本就不要寫 cost 這一項）")
         bought = h.get("bought")
         if bought is not None:
             bought = str(bought)  # YAML 會把 2026-03-01 讀成日期物件，轉回字串
@@ -187,12 +193,15 @@ def parse_holdings(items: Any) -> list[Holding]:
                 date.fromisoformat(bought)
             except ValueError:
                 raise ConfigError(f"{where}（{code}）：bought 要寫成 YYYY-MM-DD，讀到的是 {bought!r}") from None
-        m = merged.setdefault(code, {"shares": 0.0, "amount": 0.0, "bought": None})
+        m = merged.setdefault(code, {"shares": 0.0, "amount": 0.0, "costed": True, "bought": None})
         m["shares"] += shares
-        m["amount"] += shares * cost
+        if cost is None:
+            m["costed"] = False
+        else:
+            m["amount"] += shares * cost
         if bought and (m["bought"] is None or bought < m["bought"]):
             m["bought"] = bought
-    return [Holding(code=c, shares=m["shares"], cost=m["amount"] / m["shares"], bought=m["bought"])
+    return [Holding(code=c, shares=m["shares"], cost=m["amount"] / m["shares"] if m["costed"] else None, bought=m["bought"])
             for c, m in merged.items()]
 
 

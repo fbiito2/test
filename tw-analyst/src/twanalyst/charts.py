@@ -352,12 +352,14 @@ def holdings(fp: FactPack, output: dict | None) -> str:
         return ""
     calls_by = {h.get("code"): h for h in (output or {}).get("holdings") or []}
     rows.sort(key=lambda t: -((t.get("position") or {}).get("value") or 0))
+    # 買進成本是選填的：全部都沒填時，右邊改列占比，圖上也沒有成本的記號
+    costs = [t for t in rows if finite(t.get("cost"))]
     out, any_add, any_trim, any_range = [], False, False, False
     for t in rows:
         pos, lv, c = t["position"], t.get("levels") or {}, calls_by.get(t["code"]) or {}
-        last, cost = float(pos["last_close"]), float(t["cost"])
+        last, cost = float(pos["last_close"]), float(t["cost"]) if finite(t.get("cost")) else None
         span_key = "52w" if "low_52w" in lv else "12w" if "low_12w" in lv else None
-        vals = [last, cost] + list(lv.values())
+        vals = [last] + ([cost] if cost else []) + list(lv.values())
         pad = (max(vals) - min(vals)) * 0.06 or max(vals) * 0.05 or 1.0
         lo, hi = min(vals) - pad, max(vals) + pad
 
@@ -365,14 +367,16 @@ def holdings(fp: FactPack, output: dict | None) -> str:
             return (v - lo) / (hi - lo) * 100
 
         marks = ""
-        tip = [f"{t['code']} {t['name']}：現價 {num(last)}，成本 {num(cost)}（{pct(pos.get('pnl_pct'))}）",
+        tip = [f"{t['code']} {t['name']}：現價 {num(last)}，"
+               + (f"成本 {num(cost)}（{pct(pos.get('pnl_pct'))}）" if cost else "沒有填買進成本"),
                f"占全部持股市值 {pct(pos.get('weight'), 1, False)}"]
         if span_key:
             a, z = lv[f"low_{span_key}"], lv[f"high_{span_key}"]
             marks += f'<i class="db-band" style="left:{x(a):.2f}%;width:{x(z) - x(a):.2f}%"></i>'
             tip.append(f"近 {span_key[:-1]} 週收盤價範圍 {num(a)} ～ {num(z)}")
             any_range = True
-        marks += f'<i class="db-base" style="left:{x(cost):.2f}%"></i>'
+        if cost:
+            marks += f'<i class="db-base" style="left:{x(cost):.2f}%"></i>'
         for key, cls, label in (("add_level", "add", "加碼參考"), ("trim_level", "trim", "減碼／停損參考")):
             k = c.get(key)
             if k in lv:
@@ -383,11 +387,14 @@ def holdings(fp: FactPack, output: dict | None) -> str:
         cls = "up" if finite(pnl) and pnl > 0 else "down" if finite(pnl) and pnl < 0 else "flat"
         marks += f'<i class="db-dot {cls}" style="left:{x(last):.2f}%"></i>'
         action = f" {esc(c['action'])}" if c.get("action") else ""
+        side = pct(pnl) if costs else pct(pos.get("weight"), 1, False)
         out.append(f'<div class="db-row" data-tip="{esc(chr(10).join(tip))}">'
                    f'<div class="db-name"><b>{esc(t["code"])}</b> {esc(t["name"])}</div>'
                    f'<div class="db-track hp">{marks}</div>'
-                   f'<div class="db-val"><b>{pct(pnl)}</b>{action}</div></div>')
-    keys = [("db-dot up", "現價（獲利）"), ("db-dot down", "現價（虧損）"), ("db-base", "你的成本")]
+                   f'<div class="db-val"><b>{side}</b>{action}</div></div>')
+    keys = [("db-dot up", "現價（獲利）"), ("db-dot down", "現價（虧損）"), ("db-base", "你的成本")] if costs else []
+    if len(costs) < len(rows):
+        keys.append(("db-dot flat", "現價（沒有填買進成本）" if costs else "現價"))
     if any_add:
         keys.append(("lv add", "AI 選的加碼參考價位"))
     if any_trim:
@@ -395,9 +402,12 @@ def holdings(fp: FactPack, output: dict | None) -> str:
     if any_range:
         keys.append(("sw zone", "近 52 週（資料不足時為 12 週）收盤價範圍"))
     body = '<div class="db">' + "".join(out) + "</div>" + legend(keys)
-    return figure("holdings", "持股：現價相對於成本與參考價位",
-                  "每一列的橫軸是那一檔自己的價格（左低右高），各列的刻度不同、不能互相比較；右邊是未實現損益（只算價差）", body,
-                  "參考價位由程式從歷史收盤價算出（已還原除權息），AI 只能從裡面選。")
+    scale = "每一列的橫軸是那一檔自己的價格（左低右高），各列的刻度不同、不能互相比較；"
+    note = "參考價位由程式從歷史收盤價算出（已還原除權息），AI 只能從裡面選。"
+    if not costs:
+        return figure("holdings", "持股：現價相對於參考價位", scale + "右邊是占全部持股市值的比例", body,
+                      note + "沒有填買進成本，所以沒有成本的記號，也沒有損益。")
+    return figure("holdings", "持股：現價相對於成本與參考價位", scale + "右邊是未實現損益（只算價差）", body, note)
 
 
 # ---------- 8. 篩選：候選股各項分數 ----------

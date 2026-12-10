@@ -206,6 +206,7 @@ def holdings_section(cfg: Config, fp: FactPack, output: dict | None, judged: dic
         return ["## 我的持股", "",
                 "還沒有設定持股。把持股寫進 `config/holdings.local.yaml`（格式見 `config/holdings.yaml` 裡的說明；"
                 "`.local.yaml` 不會進 git），下次產生報告就會列出市值、未實現損益、占比、AI 的評估，以及程式算出的參考價位。", ""]
+    costs = any(finite(t.get("cost")) for t in rows)  # 沒有任何一檔填成本時，成本與損益那幾欄整個不列
     total = (fp.sections.get("holdings") or {}).get("total") or {}
     calls = {h.get("code"): h for h in (output or {}).get("holdings") or []}
     rows.sort(key=lambda t: -((t.get("position") or {}).get("value") or 0))
@@ -213,20 +214,23 @@ def holdings_section(cfg: Config, fp: FactPack, output: dict | None, judged: dic
     if total.get("n_priced"):
         missing = total["n"] - total["n_priced"]
         gap = f"（其中 {missing} 檔沒有價格資料，不計入合計）" if missing else ""
-        out += [f"共 {total['n']} 檔{gap}，市值合計 {total['value']:,.0f} 元，成本合計 {total['cost_value']:,.0f} 元，"
-                f"未實現損益 {total['pnl']:+,.0f} 元（{pct(total['pnl_pct'])}）。"
-                "損益只算價差，沒有算手續費、證交稅，也沒有算持有期間領到的股利。", ""]
-    head = ["標的", "股數", "每股成本", "現價", "市值", "未實現損益", "報酬", "占比"]
+        out += [f"共 {total['n']} 檔{gap}，{hold.total_text(total)}。"
+                + ("損益只算價差，沒有算手續費、證交稅，也沒有算持有期間領到的股利。" if hold.costed_count(total) else ""), ""]
+    if total.get("n_priced", 0) > hold.costed_count(total):
+        out += ["沒有填買進成本的持股只列市值與占比：在 `config/holdings.local.yaml` 替它加上 `cost`（每股買進均價），"
+                "下次產生報告就會列出未實現損益，價位表也會多一列「你的成本」。", ""]
+    head = ["標的", "股數"] + (["每股成本"] if costs else []) + ["現價", "市值"] + (["未實現損益", "報酬"] if costs else []) + ["占比"]
     if output:
         head += ["AI 評估", f"{fp.horizon_weeks}週上漲機率", "加碼參考價位", "減碼／停損參考價位"]
     body = []
     for t in rows:
         pos, c = t.get("position") or {}, calls.get(t["code"]) or {}
         last = pos.get("last_close")
-        row = [stock_link(t["code"], t["name"], linked=t["code"] in judged), f"{t.get('shares', 0):,.0f}", num(t.get("cost")),
-               num(last), f"{pos['value']:,.0f}" if pos.get("value") is not None else "—",
-               f"{pos['pnl']:+,.0f}" if pos.get("pnl") is not None else "—", pct(pos.get("pnl_pct")),
-               pct(pos.get("weight"), 1, False)]
+        row = [stock_link(t["code"], t["name"], linked=t["code"] in judged), f"{t.get('shares', 0):,.0f}"]
+        row += [num(t.get("cost"))] if costs else []
+        row += [num(last), f"{pos['value']:,.0f}" if pos.get("value") is not None else "—"]
+        row += [f"{pos['pnl']:+,.0f}" if pos.get("pnl") is not None else "—", pct(pos.get("pnl_pct"))] if costs else []
+        row += [pct(pos.get("weight"), 1, False)]
         if output:
             row += [md(c.get("action") or "—"), prob_cell((judged.get(t["code"]) or {}).get("prob_up_4w")),
                     level_cell(c.get("add_level"), t.get("levels"), last),

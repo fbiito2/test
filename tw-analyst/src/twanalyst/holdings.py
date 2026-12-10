@@ -2,6 +2,7 @@
 
 參考價位全部由歷史收盤價算出，AI 只能從裡面選（用代號），不能自己提出價位數字。
 損益只算價差：現價 × 股數 − 成本 × 股數，沒有算手續費、證交稅，也沒有算持有期間領到的股利。
+買進成本是選填的：沒填的持股照樣有市值、占比與參考價位，只是沒有損益，也沒有「你的成本」這個價位。
 """
 
 from __future__ import annotations
@@ -64,27 +65,55 @@ def levels(ps: PriceSeries, cost: float | None = None, horizon_weeks: int = 4, l
 
 
 def position(h: Holding, ps: PriceSeries) -> dict:
-    row = {"code": h.code, "shares": h.shares, "cost": h.cost, "bought": h.bought, "cost_value": h.shares * h.cost,
+    """一檔持股的市值與損益。沒有填成本的：cost、cost_value、pnl、pnl_pct 都是 None。"""
+    row = {"code": h.code, "shares": h.shares, "cost": h.cost, "bought": h.bought,
+           "cost_value": h.shares * h.cost if h.cost else None,
            "last_close": None, "last_date": None, "value": None, "pnl": None, "pnl_pct": None, "weight": None}
     if not ps.empty:
         last = float(ps.last_close)
-        row.update({"last_close": last, "last_date": ps.last_date.isoformat(), "value": h.shares * last,
-                    "pnl": h.shares * (last - h.cost), "pnl_pct": last / h.cost - 1})
+        row.update({"last_close": last, "last_date": ps.last_date.isoformat(), "value": h.shares * last})
+        if h.cost:
+            row.update({"pnl": h.shares * (last - h.cost), "pnl_pct": last / h.cost - 1})
     return row
 
 
 def positions(holdings: list[Holding], series: dict[str, PriceSeries]) -> tuple[list[dict], dict]:
-    """回傳（每檔一列, 合計）。weight：占全部持股市值的比例（只算有現價的）。"""
+    """回傳（每檔一列, 合計）。weight：占全部持股市值的比例（只算有現價的）。
+
+    合計的成本與損益只算「有現價、也有填成本」的那幾檔（n_costed 檔，市值 costed_value）；
+    其餘的只計入市值合計 value。"""
     rows = [position(h, series[h.code]) for h in holdings]
     total_value = sum(r["value"] for r in rows if r["value"] is not None)
     for r in rows:
         if r["value"] is not None and total_value > 0:
             r["weight"] = r["value"] / total_value
     priced = [r for r in rows if r["value"] is not None]
-    cost_value = sum(r["cost_value"] for r in priced)
-    total = {"n": len(rows), "n_priced": len(priced), "value": total_value, "cost_value": cost_value,
-             "pnl": total_value - cost_value, "pnl_pct": (total_value / cost_value - 1) if cost_value > 0 else None}
+    costed = [r for r in priced if r["cost_value"] is not None]
+    costed_value = sum(r["value"] for r in costed)
+    cost_value = sum(r["cost_value"] for r in costed)
+    total = {"n": len(rows), "n_priced": len(priced), "n_costed": len(costed), "value": total_value,
+             "costed_value": costed_value, "cost_value": cost_value, "pnl": costed_value - cost_value,
+             "pnl_pct": (costed_value / cost_value - 1) if cost_value > 0 else None}
     return rows, total
+
+
+def costed_count(total: dict) -> int:
+    """合計裡有幾檔算了損益。舊的事實包沒有這一欄：那時成本是必填的，有現價的每一檔都算。"""
+    return total.get("n_costed", total.get("n_priced", 0))
+
+
+def total_text(total: dict) -> str:
+    """合計那一句裡的市值、成本與損益；沒填成本的持股不算進成本與損益，並寫明算了幾檔。"""
+    text = f"市值合計 {total['value']:,.0f} 元"
+    n = costed_count(total)
+    others = total["n_priced"] - n
+    if not n:
+        return text + "；每一檔都沒有填買進成本，所以沒有損益數字"
+    pnl = f"未實現損益 {total['pnl']:+,.0f} 元（{total['pnl_pct'] * 100:+.1f}%）"
+    if others:
+        return text + (f"；其中有填買進成本的 {n} 檔市值 {total['costed_value']:,.0f} 元、成本 {total['cost_value']:,.0f} 元，"
+                       f"{pnl}，另外 {others} 檔沒有填成本、不計入損益")
+    return text + f"，成本合計 {total['cost_value']:,.0f} 元，{pnl}"
 
 
 def level_text(lv: dict[str, float]) -> str:

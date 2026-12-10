@@ -684,12 +684,14 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
             h, pos = held[t.code], pos_by.get(t.code)
             row.update({"shares": h.shares, "cost": h.cost})
             if pos and pos["value"] is not None:
-                days = hold.held_days(h, as_of)
-                text = (f"[持股] {tid}：持有 {h.shares:,.0f} 股，每股成本 {num(h.cost)}"
-                        + (f"（{h.bought} 買進，已持有 {days} 天）" if h.bought else "")
-                        + f"，現價 {num(pos['last_close'])}，市值 {pos['value']:,.0f} 元，"
-                          f"未實現損益 {pos['pnl']:+,.0f} 元（{pct(pos['pnl_pct'])}），占全部持股市值 {pct(pos['weight'], 1, False)}。"
-                          "損益只算價差，不含手續費、證交稅與已領的股利")
+                since = f"（{h.bought} 買進，已持有 {hold.held_days(h, as_of)} 天）" if h.bought else ""
+                text = f"[持股] {tid}：持有 {h.shares:,.0f} 股" + (f"，每股成本 {num(h.cost)}" if h.cost else "") + since
+                text += f"，現價 {num(pos['last_close'])}，市值 {pos['value']:,.0f} 元，"
+                if h.cost:
+                    text += (f"未實現損益 {pos['pnl']:+,.0f} 元（{pct(pos['pnl_pct'])}），"
+                             f"占全部持股市值 {pct(pos['weight'], 1, False)}。損益只算價差，不含手續費、證交稅與已領的股利")
+                else:
+                    text += f"占全部持股市值 {pct(pos['weight'], 1, False)}。使用者沒有提供買進成本，所以沒有損益數字"
                 fid = add("Q", "holding", text, t.code)
                 related.append(fid)
                 lv = hold.levels(ps, h.cost, horizon, lookback)
@@ -730,9 +732,8 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
             top = max(priced, key=lambda r: r["value"])
             missing = len(pos_rows) - len(priced)
             gap = f"（其中 {missing} 檔沒有價格資料，不計入合計）" if missing else ""
-            fid = add("Q", "holding", f"[持股合計] {pos_total['n']} 檔{gap}，市值合計 {pos_total['value']:,.0f} 元，成本合計 "
-                                      f"{pos_total['cost_value']:,.0f} 元，未實現損益 {pos_total['pnl']:+,.0f} 元"
-                                      f"（{pct(pos_total['pnl_pct'])}）；市值最大的是 {top['code']}，占 {pct(top['weight'], 1, False)}")
+            fid = add("Q", "holding", f"[持股合計] {pos_total['n']} 檔{gap}，{hold.total_text(pos_total)}；"
+                                      f"市值最大的是 {top['code']}，占 {pct(top['weight'], 1, False)}")
             pos_total["fact"] = fid
         sections["holdings"] = {"total": pos_total, "codes": [r["code"] for r in pos_rows]}
     if scr is not None:

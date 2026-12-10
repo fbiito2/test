@@ -40,17 +40,24 @@ def test_parse_holdings_merges_lots():
     # 分批買進：股數相加、成本取加權平均、買進日期取最早的；順序照第一次出現
     assert hs == [Holding(code="2330", shares=1500.0, cost=950.0, bought="2024-11-01"),
                   Holding(code="0056", shares=5000.0, cost=36.2, bought=None)]
+    # 成本可以不填；同一檔只要有一筆沒填，加權平均算不出來，整檔當作沒填
+    hs = parse_holdings([{"code": "1101", "shares": 2000}, {"code": "1216", "shares": 1500, "cost": None},
+                         {"code": "2412", "shares": 600, "cost": 120.0}, {"code": "2412", "shares": 400, "bought": "2026-01-05"}])
+    assert hs == [Holding("1101", 2000.0), Holding("1216", 1500.0), Holding("2412", 1000.0, None, "2026-01-05")]
+    assert hs[0].cost is None
 
 
 @pytest.mark.parametrize("items, message", [
     ("2330", "holdings 必須是清單"),
     (["2330"], "holdings 第 1 筆：每筆要寫成"),
     ([{"code": 2330, "shares": 1, "cost": 1}], "證券代號必須加引號"),
-    ([{"code": "2330", "cost": 1}], "holdings 第 1 筆（2330）：shares（股數）與 cost（每股買進均價）都要填數字"),
-    ([{"code": "2330", "shares": "一張", "cost": 1}], "都要填數字"),
-    ([{"code": "2330", "shares": 0, "cost": 1}], "shares 與 cost 都必須大於 0"),
-    ([{"code": "2330", "shares": 1, "cost": -5}], "shares 與 cost 都必須大於 0"),
-    ([{"code": "2330", "shares": float("nan"), "cost": 1}], "shares 與 cost 都必須大於 0"),
+    ([{"code": "2330", "cost": 1}], "holdings 第 1 筆（2330）：shares（股數）要填數字；cost（每股買進均價）有填的話也要是數字"),
+    ([{"code": "2330", "shares": "一張", "cost": 1}], "shares（股數）要填數字"),
+    ([{"code": "2330", "shares": 1, "cost": "不知道"}], "cost（每股買進均價）有填的話也要是數字"),
+    ([{"code": "2330", "shares": 0, "cost": 1}], "holdings 第 1 筆（2330）：shares 必須大於 0"),
+    ([{"code": "2330", "shares": float("nan")}], "shares 必須大於 0"),
+    ([{"code": "2330", "shares": 1, "cost": -5}], "holdings 第 1 筆（2330）：cost 必須大於 0（不知道成本就不要寫 cost 這一項）"),
+    ([{"code": "2330", "shares": 1, "cost": 0}], "cost 必須大於 0"),
     ([{"code": "0050", "shares": 1, "cost": 1}, {"code": "2330", "shares": 1, "cost": 1, "bought": "2026/03/01"}],
      "holdings 第 2 筆（2330）：bought 要寫成 YYYY-MM-DD"),
 ])
@@ -81,13 +88,38 @@ def test_positions():
     assert (b["value"], b["pnl"], b["weight"]) == (25000.0, -5000.0, 0.2) and b["pnl_pct"] == pytest.approx(-1 / 6)
     # 沒有價格的持股：市值、損益、占比都留空，也不計入合計
     assert c["cost_value"] == 50.0 and all(c[k] is None for k in ("last_close", "last_date", "value", "pnl", "pnl_pct", "weight"))
-    assert total == {"n": 3, "n_priced": 2, "value": 125000.0, "cost_value": 120000.0, "pnl": 5000.0,
-                     "pnl_pct": pytest.approx(5000 / 120000)}
+    assert total == {"n": 3, "n_priced": 2, "n_costed": 2, "value": 125000.0, "costed_value": 125000.0,
+                     "cost_value": 120000.0, "pnl": 5000.0, "pnl_pct": pytest.approx(5000 / 120000)}
+    assert hold.total_text(total) == "市值合計 125,000 元，成本合計 120,000 元，未實現損益 +5,000 元（+4.2%）"
 
+    nothing = {"n_priced": 0, "n_costed": 0, "value": 0, "costed_value": 0, "cost_value": 0, "pnl": 0, "pnl_pct": None}
     rows, total = hold.positions([Holding("C", 10, 5.0)], data)
-    assert rows[0]["weight"] is None
-    assert total == {"n": 1, "n_priced": 0, "value": 0, "cost_value": 0, "pnl": 0, "pnl_pct": None}
-    assert hold.positions([], data) == ([], {"n": 0, "n_priced": 0, "value": 0, "cost_value": 0, "pnl": 0, "pnl_pct": None})
+    assert rows[0]["weight"] is None and total == {"n": 1, **nothing}
+    assert hold.positions([], data) == ([], {"n": 0, **nothing})
+
+
+def test_positions_without_cost():
+    data = {"A": series([90.0, 95.0, 100.0], code="A"), "B": series([60.0, 50.0], code="B"), "C": EMPTY}
+    rows, total = hold.positions([Holding("A", 1000, 90.0), Holding("B", 500), Holding("C", 10)], data)
+    a, b, c = rows
+    # 沒填成本的那一檔照樣有市值與占比，成本與損益留空；合計的成本與損益只算有填成本的
+    assert (a["pnl"], a["weight"]) == (10000.0, 0.8)
+    assert (b["value"], b["weight"]) == (25000.0, 0.2) and all(b[k] is None for k in ("cost", "cost_value", "pnl", "pnl_pct"))
+    assert all(c[k] is None for k in ("cost", "cost_value", "value", "pnl", "pnl_pct", "weight"))
+    assert total == {"n": 3, "n_priced": 2, "n_costed": 1, "value": 125000.0, "costed_value": 100000.0,
+                     "cost_value": 90000.0, "pnl": 10000.0, "pnl_pct": pytest.approx(1 / 9)}
+    assert hold.total_text(total) == ("市值合計 125,000 元；其中有填買進成本的 1 檔市值 100,000 元、成本 90,000 元，"
+                                      "未實現損益 +10,000 元（+11.1%），另外 1 檔沒有填成本、不計入損益")
+
+    rows, total = hold.positions([Holding("A", 1000), Holding("B", 500)], data)
+    assert [r["weight"] for r in rows] == [0.8, 0.2] and all(r["pnl"] is None for r in rows)
+    assert (total["n_costed"], total["value"], total["cost_value"], total["pnl"], total["pnl_pct"]) == (0, 125000.0, 0, 0, None)
+    assert hold.total_text(total) == "市值合計 125,000 元；每一檔都沒有填買進成本，所以沒有損益數字"
+
+    # 成本還是必填的時候存下來的事實包沒有 n_costed：有現價的每一檔都算了損益
+    old = {"n": 3, "n_priced": 2, "value": 125000.0, "cost_value": 120000.0, "pnl": 5000.0, "pnl_pct": 5000 / 120000}
+    assert hold.costed_count(old) == 2
+    assert hold.total_text(old) == "市值合計 125,000 元，成本合計 120,000 元，未實現損益 +5,000 元（+4.2%）"
 
 
 def test_level_text_and_held_days():
@@ -237,3 +269,87 @@ def test_holdings_in_the_report(conn, cfg):
     assert "| 標的 | 股數 | 每股成本 | 現價 | 市值 | 未實現損益 | 報酬 | 占比 |\n" in part and "AI 評估" not in part
     assert "### 2330 台積電\n" in part and "AI 選的" not in part
     assert AS_OF.isoformat() in dry
+
+
+def test_holdings_without_cost_in_the_report(conn, cfg):
+    cfg = with_local(cfg, "holdings", 'holdings:\n  - {code: "2330", shares: 1000, bought: 2026-03-02}\n'
+                                      '  - {code: "3024", shares: 2000}\n')
+    populate(conn, cfg)
+    populate_universe(conn, cfg)
+    fp, out = full_report(conn, cfg)
+    last = {c: ps.last_close for c, ps in universe.series_bulk(conn, ["2330", "3024"]).items()}
+    values = {"2330": 1000 * last["2330"], "3024": 2000 * last["3024"]}
+    value = sum(values.values())
+    top = max(values, key=values.get)
+
+    rows = {t["code"]: t for t in fp.targets}
+    tsmc = rows["2330"]
+    assert tsmc["cost"] is None and tsmc["position"]["pnl"] is None and tsmc["position"]["pnl_pct"] is None
+    assert tsmc["position"]["value"] == pytest.approx(1000 * last["2330"])
+    assert tsmc["position"]["weight"] == pytest.approx(1000 * last["2330"] / value)
+    # 價位照算，只是少了「你的成本」
+    assert list(tsmc["levels"]) == [k for k in hold.LEVELS if k != "cost"]
+    total = fp.sections["holdings"]["total"]
+    assert (total["n"], total["n_priced"], total["n_costed"]) == (2, 2, 0) and total["value"] == pytest.approx(value)
+    texts = {f.id: f.text for f in fp.facts if f.id[0] in "QL"}
+    assert list(texts) == ["Q1", "L1", "Q2", "L2", "Q3"]
+    assert texts["Q1"] == (f"[持股] 台積電(2330)：持有 1,000 股（2026-03-02 買進，已持有 282 天），現價 {last['2330']:.2f}，"
+                           f"市值 {1000 * last['2330']:,.0f} 元，占全部持股市值 {1000 * last['2330'] / value:.1%}。"
+                           "使用者沒有提供買進成本，所以沒有損益數字")
+    assert texts["Q2"].startswith(f"[持股] 合成24(3024)：持有 2,000 股，現價 {last['3024']:.2f}，市值 ")
+    assert "cost（你的成本）" not in texts["L1"] and "成本" not in texts["L2"]
+    assert texts["Q3"] == (f"[持股合計] 2 檔，市值合計 {value:,.0f} 元；每一檔都沒有填買進成本，所以沒有損益數字；"
+                           f"市值最大的是 {top}，占 {values[top] / value:.1%}")
+    assert not any("成本" in w for w in fp.warnings)
+
+    v = validate(out, fp)
+    assert v.ok, v.errors
+    md = render(cfg, fp, out, None, v, dry_run=False)
+    part = md.split("## 我的持股")[1].split("## 全球情勢")[0]
+    assert f"共 2 檔，市值合計 {value:,.0f} 元；每一檔都沒有填買進成本，所以沒有損益數字。\n" in part
+    assert "沒有填買進成本的持股只列市值與占比：在 `config/holdings.local.yaml` 替它加上 `cost`（每股買進均價）" in part
+    assert "損益只算價差" not in part and "未實現損益 +" not in part and "未實現損益 -" not in part
+    # 成本與損益那三欄整個不列
+    assert "| 標的 | 股數 | 現價 | 市值 | 占比 | AI 評估 | 4週上漲機率 | 加碼參考價位 | 減碼／停損參考價位 |\n" in part
+    line = next(x for x in part.splitlines() if x.startswith("| [2330 台積電"))
+    lv = tsmc["levels"]
+    assert line == (f"| [2330 台積電](#t-2330) | 1,000 | {last['2330']:.2f} | {1000 * last['2330']:,.0f} | "
+                    f"{1000 * last['2330'] / value:.1%} | 續抱 | 0.60 | "
+                    f"60 日均線 {lv['ma60']:.2f}（{lv['ma60'] / last['2330'] - 1:+.1%}） | "
+                    f"近 12 週最低收盤 {lv['low_12w']:.2f}（{lv['low_12w'] / last['2330'] - 1:+.1%}） |")
+    detail = part.split("### 2330 台積電：續抱")[1].split("### ")[0]
+    assert "你的成本" not in detail and "| 60 日均線 |" in detail
+
+    dry = render(cfg, fp, None, None, None, dry_run=True)
+    part = dry.split("## 我的持股")[1].split("\n## ")[0]
+    assert "| 標的 | 股數 | 現價 | 市值 | 占比 |\n" in part and "每股成本" not in part
+
+
+def test_holdings_with_some_costs_in_the_report(conn, cfg):
+    cfg = with_local(cfg, "holdings", 'holdings:\n  - {code: "2330", shares: 1000, cost: 90.0}\n'
+                                      '  - {code: "3024", shares: 2000}\n')
+    populate(conn, cfg)
+    populate_universe(conn, cfg)
+    fp, out = full_report(conn, cfg)
+    last = {c: ps.last_close for c, ps in universe.series_bulk(conn, ["2330", "3024"]).items()}
+    tsmc_value, other_value = 1000 * last["2330"], 2000 * last["3024"]
+    value = tsmc_value + other_value
+    total = fp.sections["holdings"]["total"]
+    assert (total["n_priced"], total["n_costed"], total["cost_value"]) == (2, 1, 90000.0)
+    assert total["costed_value"] == pytest.approx(tsmc_value) and total["pnl"] == pytest.approx(tsmc_value - 90000)
+    q3 = next(f.text for f in fp.facts if f.text.startswith("[持股合計]"))
+    assert q3.startswith(f"[持股合計] 2 檔，市值合計 {value:,.0f} 元；其中有填買進成本的 1 檔市值 {tsmc_value:,.0f} 元、"
+                         f"成本 90,000 元，未實現損益 {tsmc_value - 90000:+,.0f} 元（{tsmc_value / 90000 - 1:+.1%}），"
+                         "另外 1 檔沒有填成本、不計入損益；市值最大的是 ")
+    rows = {t["code"]: t for t in fp.targets}
+    assert "cost" in rows["2330"]["levels"] and "cost" not in rows["3024"]["levels"]
+
+    md = render(cfg, fp, out, None, validate(out, fp), dry_run=False)
+    part = md.split("## 我的持股")[1].split("## 全球情勢")[0]
+    assert "另外 1 檔沒有填成本、不計入損益。損益只算價差，沒有算手續費、證交稅，也沒有算持有期間領到的股利。\n" in part
+    assert "沒有填買進成本的持股只列市值與占比" in part
+    # 有任何一檔填了成本就列出成本與損益欄；沒填的那一檔留空
+    assert "| 標的 | 股數 | 每股成本 | 現價 | 市值 | 未實現損益 | 報酬 | 占比 | AI 評估 |" in part
+    line = next(x for x in part.splitlines() if x.startswith("| [3024 合成24"))
+    assert line.startswith(f"| [3024 合成24](#t-3024) | 2,000 | — | {last['3024']:.2f} | {other_value:,.0f} | — | — | "
+                           f"{other_value / value:.1%} | ")
