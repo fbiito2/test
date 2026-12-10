@@ -304,9 +304,10 @@ sudo docker compose up -d --build     # 如果系統說沒有 compose 這個指�
 
 - 改設定：直接改 NAS 上的 `config/*.local.yaml`。收集與週報每次執行都會重新讀設定；`schedule` 只在啟動時讀，改了要重新啟動 `app` 容器。
 - 更新程式：替換資料夾裡的程式後重新建置（Container Manager 專案的建置，或 `sudo docker compose up -d --build`）。
+- 改 `.env`（例如換 Claude 金鑰或 FinMind token）：執行 `sudo docker compose up -d`，它會用新的值重建容器。容器的環境變數在建立容器時就固定了，`docker restart` 或 `docker compose restart` 都讀不到新值。
 - 備份：每週日的 `backup` 寫到 NAS 的 `data/backups/`（保留最新 8 個）。請把這個資料夾納入 NAS 的備份工作（例如 Hyper Backup），或定期複製到別台機器。資料庫本身在 Docker volume 裡，`docker compose down -v` 會把它刪掉。
-- 改資料庫密碼：`sudo docker compose exec db psql -U twanalyst -c "ALTER ROLE twanalyst PASSWORD '新密碼'"`，再改 `.env` 的 `TWANALYST_DB_PASSWORD` 並重新啟動 `app`。`.env` 的密碼只在第一次建立資料庫時使用，之後只改 `.env` 不會改到資料庫。
-- 從筆電直接連 NAS 的資料庫：把 `docker-compose.yml` 裡 `ports` 兩行的 `#` 拿掉後重新啟動；筆電安裝 `.[postgres]`，設定 `TWANALYST_DATABASE_URL=postgresql://twanalyst@<NAS 的 IP>:5433/twanalyst` 與 `PGPASSWORD`。
+- 改資料庫密碼：`sudo docker compose exec db psql -U twanalyst -c "ALTER ROLE twanalyst PASSWORD '新密碼'"`，再改 `.env` 的 `TWANALYST_DB_PASSWORD` 並執行 `sudo docker compose up -d`。`.env` 的密碼只在第一次建立資料庫時使用，之後只改 `.env` 不會改到資料庫。
+- 從筆電直接連 NAS 的資料庫：把 `docker-compose.yml` 裡 `ports` 兩行的 `#` 拿掉後執行 `sudo docker compose up -d`；筆電安裝 `.[postgres]`，設定 `TWANALYST_DATABASE_URL=postgresql://twanalyst@<NAS 的 IP>:5433/twanalyst` 與 `PGPASSWORD`。
 
 **排解問題**
 
