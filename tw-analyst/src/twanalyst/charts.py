@@ -1,0 +1,330 @@
+"""網頁版週報的圖表。每個函式回傳一段 HTML（<figure>），沒有資料時回傳空字串；樣式與互動在 webpage.py。
+
+顏色全頁同一套：紅＝正值／上漲／買超／偏多／位於高檔，藍＝負值／下跌／賣超／偏空／位於低檔，灰＝中性。
+圖只用事實包（FactPack）和 AI 輸出裡已有的數字，不另外計算結論；每張圖下面仍保留原本的表格。
+所有外部文字（標的名稱、設定檔的標籤）都經過 html.escape；數字由本模組格式化。
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import math
+
+from twanalyst.config import Config
+from twanalyst.factpack import FactPack, num, pct
+from twanalyst.journal import label_for
+from twanalyst.signals import finite
+
+SCENARIOS = (("bear", "悲觀情境", "down"), ("base", "基本情境", "mid"), ("bull", "樂觀情境", "up"))
+TAG_CLASS = {"偏多": "up", "偏空": "down", "中性": "flat"}
+ARROW = {1: "↑", -1: "↓", 0: "?"}
+SEG_LABEL_MIN = 0.12   # 情境長條：占比小於這個值的區塊放不下數字，只在提示與表格顯示
+HIGH, LOW = 0.9, 0.1   # 百分位圖：高檔、低檔的界線
+TIERS = (0.01, 0.02)   # 敏感度矩陣的深淺分界（1σ 影響的絕對值）
+T_SIGNIFICANT = 2      # 和 sensitivity.verdict 的顯著門檻相同
+
+
+def esc(x) -> str:
+    return html.escape("" if x is None else str(x), quote=True)
+
+
+def figure(name: str, title: str, sub: str, body: str, note: str = "") -> str:
+    return (f'<figure class="chart" id="chart-{name}"><figcaption><b>{esc(title)}</b>'
+            + (f"<span>{esc(sub)}</span>" if sub else "") + f"</figcaption>{body}"
+            + (f'<p class="note">{esc(note)}</p>' if note else "") + "</figure>")
+
+
+def legend(items: list[tuple[str, str]]) -> str:
+    """items：[(圖例符號的 class, 文字)]。"""
+    return '<ul class="legend">' + "".join(f'<li><i class="{c}"></i>{esc(t)}</li>' for c, t in items) + "</ul>"
+
+
+def tips_attr(tips: list[str]) -> str:
+    return esc(json.dumps(tips, ensure_ascii=False))
+
+
+def nice_ticks(lo: float, hi: float, n: int = 3) -> list[float]:
+    """[lo, hi] 之間至少 n 個整齊的刻度（間距是 1、2、2.5、5 × 10^k；最多約 2n 個）。"""
+    if not hi > lo:
+        return [lo]
+    raw = (hi - lo) / n
+    mag = 10 ** math.floor(math.log10(raw))
+    step = max(s * mag for s in (1, 2, 2.5, 5) if s * mag <= raw)
+    first = math.ceil(lo / step - 1e-9)
+    ticks = [round(k * step, 10) for k in range(first, math.floor(hi / step + 1e-9) + 1)]
+    return ticks or [lo]
+
+
+def tick_text(v: float) -> str:
+    return f"{v:,.0f}" if float(v).is_integer() else f"{v:,.1f}"
+
+
+# ---------- 1. 情境機率 ----------
+
+
+def scenarios(output: dict | None) -> str:
+    probs = {s.get("name"): s.get("probability") for s in (output or {}).get("scenarios") or []}
+    parts = [(label, cls, float(probs[key])) for key, label, cls in SCENARIOS
+             if isinstance(probs.get(key), (int, float)) and finite(probs[key]) and probs[key] > 0]
+    if not parts:
+        return ""
+    total = sum(p for _, _, p in parts)
+    segs = "".join(
+        f'<div class="seg-part {cls}" style="flex-grow:{p / total * 100:.2f}" tabindex="0" '
+        f'data-tip="{esc(label)} {pct(p, 0, False)}">'
+        + (f"<span>{pct(p, 0, False)}</span>" if p / total >= SEG_LABEL_MIN else "") + "</div>"
+        for label, cls, p in parts)
+    summary = "、".join(f"{label} {pct(p, 0, False)}" for label, _, p in parts)
+    body = (f'<div class="seg" role="img" aria-label="{esc(summary)}">{segs}</div>'
+            + legend([(f"sw {cls}", label) for label, cls, _ in parts]))
+    return figure("scenarios", "三種情境的機率", "AI 依編號事實給的機率，由悲觀到樂觀排列", body)
+
+
+# ---------- 2. 標的判斷：AI 機率 vs 基準率 ----------
+
+
+def calls(output: dict | None, fp: FactPack, band: tuple[float, float]) -> str:
+    meta = {t["code"]: t for t in fp.targets}
+    rows = [(t.get("code"), t.get("prob_up_4w")) for t in (output or {}).get("targets") or []]
+    rows = [(c, float(p)) for c, p in rows if c in meta and isinstance(p, (int, float)) and finite(p)]
+    if not rows:
+        return ""
+    rows.sort(key=lambda r: -r[1])
+    bases = [meta[c]["base_rate"] for c, _ in rows if finite(meta[c].get("base_rate"))]
+    lo, hi = (0.2, 0.8) if min([p for _, p in rows] + bases) >= 0.2 and max([p for _, p in rows] + bases) <= 0.8 else (0.0, 1.0)
+
+    def x(v: float) -> float:
+        return (v - lo) / (hi - lo) * 100
+
+    # 每一列的底：中性區間的色塊，加一條 50% 的參考線（畫在色塊上面）
+    band_mark = (f'<i class="db-band" style="left:{x(band[0]):.2f}%;width:{x(band[1]) - x(band[0]):.2f}%"></i>'
+                 f'<i class="db-grid" style="left:{x(0.5):.2f}%"></i>')
+    out = []
+    for code, p in rows:
+        name, b = meta[code].get("name", ""), meta[code].get("base_rate")
+        tag = label_for(p, band)
+        tip = f"{code} {name}：4 週後上漲機率 {pct(p, 0, False)}（{tag}）；" + (
+            f"基準率 {pct(b, 0, False)}，相差 {(p - b) * 100:+.0f} 個百分點" if finite(b) else "還算不出基準率")
+        marks = band_mark
+        if finite(b):
+            a, z = sorted((x(b), x(p)))
+            marks += (f'<i class="db-link" style="left:{a:.2f}%;width:{z - a:.2f}%"></i>'
+                      f'<i class="db-base" style="left:{x(b):.2f}%"></i>')
+        marks += f'<i class="db-dot {TAG_CLASS[tag]}" style="left:{x(p):.2f}%"></i>'
+        out.append(f'<div class="db-row" data-tip="{esc(tip)}"><div class="db-name"><b>{esc(code)}</b> {esc(name)}</div>'
+                   f'<div class="db-track">{marks}</div>'
+                   f'<div class="db-val"><b>{pct(p, 0, False)}</b> {tag}</div></div>')
+    axis = ('<div class="db-row db-axis" aria-hidden="true"><div></div><div class="db-track">'
+            + "".join(f'<span style="left:{x(v):.2f}%">{pct(v, 0, False)}</span>' for v in (lo, (lo + hi) / 2, hi))
+            + "</div><div></div></div>")
+    body = ('<div class="db">' + "".join(out) + axis + "</div>"
+            + legend([("db-dot up", "偏多"), ("db-dot flat", "中性"), ("db-dot down", "偏空"),
+                      ("db-base", "基準率"), ("sw zone", f"中性區間 {pct(band[0], 0, False)}–{pct(band[1], 0, False)}")]))
+    return figure("calls", f"各標的 {fp.horizon_weeks} 週後上漲的機率：AI 判斷與基準率",
+                  "實心點是 AI 給的機率，空心圈是基準率（過去約 3 年同樣條件下上漲的比例）；依 AI 機率由高到低排列", body)
+
+
+# ---------- 3. 大盤與外資 ----------
+
+
+def _panel(height: int, lo: float, hi: float, ticks: list[float], marks: str, extra: str, tips: str, label: str) -> str:
+    def y(v: float) -> float:
+        return (hi - v) / (hi - lo) * 100
+
+    grid = "".join(f'<line class="grid" x1="0" x2="1000" y1="{y(t):.2f}" y2="{y(t):.2f}"/>' for t in ticks)
+    ylab = "".join(f'<span style="top:{y(t):.2f}%">{tick_text(t)}</span>' for t in ticks)
+    return (f'<div class="ts-panel" style="--h:{height}px"><div class="ts-y" aria-hidden="true">{ylab}</div>'
+            f'<div class="ts-plot" role="img" aria-label="{esc(label)}" data-tips="{tips}">'
+            f'<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">{grid}{marks}</svg>'
+            f'{extra}<i class="cross" hidden></i></div></div>')
+
+
+def market(fp: FactPack) -> str:
+    m = (fp.sections.get("charts") or {}).get("market") or {}
+    idx, flow = m.get("index") or {}, m.get("flow") or {}
+    ipts, fpts = dict(map(tuple, idx.get("points", []))), dict(map(tuple, flow.get("points", [])))
+    dates = sorted(set(ipts) | set(fpts))
+    n = len(dates)
+    if n < 2:
+        return ""
+
+    def x(i: int) -> float:
+        return (i + 0.5) / n * 1000
+
+    unit = flow.get("unit", "")
+    tips = tips_attr([d + (f"\n{idx.get('label', '指數')} {num(ipts[d], 2)}" if d in ipts else "")
+                      + (f"\n{flow.get('label', '外資')} {fpts[d]:+,.1f} {unit}" if d in fpts else "") for d in dates])
+    months = [(i, int(dates[i][5:7])) for i in range(1, n) if dates[i][:7] != dates[i - 1][:7]]
+    vlines = "".join(f'<line class="grid" x1="{x(i):.2f}" x2="{x(i):.2f}" y1="0" y2="100"/>' for i, _ in months)
+    panels, keys = [], []
+
+    if len(ipts) >= 2:
+        vals = list(ipts.values())
+        pad = (max(vals) - min(vals)) * 0.08 or 1.0
+        lo, hi = min(vals) - pad, max(vals) + pad
+        pts = " ".join(f"{x(i):.2f},{(hi - ipts[d]) / (hi - lo) * 100:.2f}" for i, d in enumerate(dates) if d in ipts)
+        last = max(ipts)
+        dot = (f'<i class="ts-dot" style="left:{x(dates.index(last)) / 10:.2f}%;'
+               f'top:{(hi - ipts[last]) / (hi - lo) * 100:.2f}%"></i>')
+        first = min(ipts)
+        chg = ipts[last] / ipts[first] - 1 if ipts[first] else None
+        cap = f"{idx.get('label', '指數')}　{last[5:]} 為 {num(ipts[last], 2)}" + (
+            f"，{first[5:]} 以來 {pct(chg)}" if finite(chg) else "")
+        panels.append(f'<div class="ts-cap">{esc(cap)}</div>'
+                      + _panel(150, lo, hi, nice_ticks(lo, hi, 3), vlines + f'<polyline class="ln" points="{pts}"/>',
+                               dot, tips, cap))
+        keys.append(("key", idx.get("label", "指數")))
+
+    if fpts:
+        vals = list(fpts.values())
+        pad = (max(vals + [0]) - min(vals + [0])) * 0.08 or 1.0
+        lo, hi = min(vals + [0]) - pad, max(vals + [0]) + pad
+
+        def y(v: float) -> float:
+            return (hi - v) / (hi - lo) * 100
+
+        w = 0.6 / n * 1000
+        bars = "".join(
+            f'<rect class="{"up" if fpts[d] >= 0 else "down"}" x="{x(i) - w / 2:.2f}" width="{w:.2f}" '
+            f'y="{y(max(fpts[d], 0)):.2f}" height="{abs(y(fpts[d]) - y(0)):.2f}"/>'
+            for i, d in enumerate(dates) if d in fpts)
+        zero = f'<line class="axis" x1="0" x2="1000" y1="{y(0):.2f}" y2="{y(0):.2f}"/>'
+        last = max(fpts)
+        cap = f"{flow.get('label', '外資買賣超')}（{unit}）　{last[5:]} 為 {fpts[last]:+,.1f}"
+        ticks = [t for t in nice_ticks(lo, hi, 3) if t != 0]
+        panels.append(f'<div class="ts-cap">{esc(cap)}</div>' + _panel(96, lo, hi, ticks, vlines + zero + bars, "", tips, cap))
+        keys += [("sw up", "買超"), ("sw down", "賣超")]
+
+    if not panels:
+        return ""
+    xl = [f'<span class="first">{dates[0][5:]}</span>']
+    xl += [f'<span style="left:{x(i) / 10:.2f}%">{mo}月</span>' for i, mo in months if 14 <= x(i) / 10 <= 86]
+    xl += [f'<span class="last">{dates[-1][5:]}</span>']
+    xaxis = f'<div class="ts-panel"><div class="ts-y"></div><div class="ts-x" aria-hidden="true">{"".join(xl)}</div></div>'
+    body = f'<div class="ts" data-sync>{"".join(panels)}{xaxis}</div>' + legend(keys)
+    return figure("market", "大盤走勢與外資買賣超（最近約 12 週）",
+                  "每個交易日一筆；上下兩格共用同一條時間軸，直線是每個月的第一個交易日", body)
+
+
+# ---------- 4. 觀察標的 12 週走勢 ----------
+
+
+def targets(fp: FactPack) -> str:
+    data = (fp.sections.get("charts") or {}).get("targets") or {}
+    rows = [t for t in fp.sections.get("targets", []) if len((data.get(t["code"]) or {}).get("points", [])) >= 2]
+    if not rows:
+        return ""
+    allv = [v for t in rows for _, v in data[t["code"]]["points"]] + [100.0]
+    pad = (max(allv) - min(allv)) * 0.08 or 1.0
+    lo, hi = min(allv) - pad, max(allv) + pad
+
+    def y(v: float) -> float:
+        return (hi - v) / (hi - lo) * 100
+
+    cells = []
+    for t in rows:
+        d = data[t["code"]]
+        pts, n = d["points"], len(d["points"])
+        ret = t.get("ret_12w") if d.get("full") and finite(t.get("ret_12w")) else pts[-1][1] / 100 - 1
+        span = "12 週" if d.get("full") else f"自 {pts[0][0][5:]}"
+        cls = "up" if ret > 0 else "down" if ret < 0 else "flat"
+        line = " ".join(f"{(i + 0.5) / n * 1000:.2f},{y(v):.2f}" for i, (_, v) in enumerate(pts))
+        tips = tips_attr([f"{t['code']} {t['name']}\n{day}　{pct(v / 100 - 1)}" for day, v in pts])
+        label = f"{t['code']} {t['name']}：{span}還原報酬 {pct(ret)}"
+        cells.append(
+            f'<div class="sp"><div class="sp-name"><b>{esc(t["code"])}</b> {esc(t["name"])}</div>'
+            f'<div class="sp-plot" role="img" aria-label="{esc(label)}" data-tips="{tips}">'
+            f'<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">'
+            f'<line class="axis" x1="0" x2="1000" y1="{y(100):.2f}" y2="{y(100):.2f}"/>'
+            f'<polyline class="ln" points="{line}"/></svg>'
+            f'<i class="ts-dot {cls}" style="left:{(n - 0.5) / n * 100:.2f}%;top:{y(pts[-1][1]):.2f}%"></i>'
+            f'<i class="cross" hidden></i></div>'
+            f'<div class="sp-val">{span} <b>{pct(ret)}</b></div></div>')
+    body = '<div class="sps">' + "".join(cells) + "</div>" + legend(
+        [("ts-dot up", "期間上漲"), ("ts-dot down", "期間下跌"), ("key axis", "起點價位")])
+    return figure("targets", "觀察標的最近約 12 週的還原股價走勢", "每格都以起點為 100，並用同一個縱軸刻度，可以直接比較漲跌幅度", body)
+
+
+# ---------- 5. 總經與風險指標的 3 年百分位 ----------
+
+
+def macro(fp: FactPack) -> str:
+    rows = []
+    items = [m for m in list(fp.sections.get("macro", [])) + list(fp.sections.get("risk", [])) if finite(m.get("pct_rank_3y"))]
+    for m in sorted(items, key=lambda m: -m["pct_rank_3y"]):
+        p = m["pct_rank_3y"]
+        cls = "up" if p >= HIGH else "down" if p <= LOW else "flat"
+        when = m.get("last_date") or m.get("period") or "—"
+        tip = f"{m['label']}：最新 {num(m.get('last'), 2)}（{when}），位於過去 3 年第 {p * 100:.0f} 百分位"
+        rows.append(f'<div class="pr-row" data-tip="{esc(tip)}"><div class="pr-name">{esc(m["label"])}</div>'
+                    f'<div class="pr-track"><i class="pr-zone lo"></i><i class="pr-zone hi"></i>'
+                    f'<i class="db-dot {cls}" style="left:{p * 100:.2f}%"></i></div>'
+                    f'<div class="pr-val">{p * 100:.0f}</div></div>')
+    if not rows:
+        return ""
+    axis = ('<div class="pr-row pr-axis" aria-hidden="true"><div></div><div class="pr-track">'
+            '<span style="left:0">0</span><span style="left:50%">50</span><span style="left:100%">100</span>'
+            "</div><div></div></div>")
+    body = '<div class="pr">' + "".join(rows) + axis + "</div>" + legend(
+        [("db-dot up", f"高檔（第 {HIGH * 100:.0f} 百分位以上）"), ("db-dot flat", "中間"),
+         ("db-dot down", f"低檔（第 {LOW * 100:.0f} 百分位以下）"), ("sw zone", "最高與最低的 10%")])
+    return figure("macro", "各指標目前在過去 3 年的位置（百分位）",
+                  "越靠右代表目前的水準在過去 3 年裡越高，由高到低排列；位置高低不等於利多或利空", body)
+
+
+# ---------- 6. 曝險假設：敏感度矩陣 ----------
+
+
+def exposure(fp: FactPack, cfg: Config) -> str:
+    rows = fp.sections.get("sensitivity", [])
+    if not rows:
+        return ""
+    names = {t["code"]: t.get("name", "") for t in fp.targets}
+    count: dict[str, int] = {}
+    for r in rows:
+        count[r["factor"]] = count.get(r["factor"], 0) + 1
+    factors = sorted(count, key=lambda k: -count[k])  # 假設最多的因子排前面（sorted 穩定，同數量維持原順序）
+    codes = list(dict.fromkeys(r["code"] for r in rows))
+    by = {(r["code"], r["factor"]): r for r in rows}
+    label = {r["factor"]: r["factor_label"] for r in rows}
+
+    def short(k: str) -> str:
+        f = cfg.factors.get(k)
+        return (f.short if f and f.short else "") or label[k]
+
+    def cell(code: str, k: str) -> str:
+        r = by.get((code, k))
+        if r is None:
+            return "<td></td>"
+        e, t = r.get("effect_1sd"), r.get("t")
+        head = f"{code} {names.get(code, '')} × {r['factor_label']}（假設 {ARROW.get(r['sign'], '?')}）：{r['verdict']}"
+        if not finite(e) or not finite(t):
+            return f'<td class="ns" data-tip="{esc(head)}；{r["n"]} 週">不足</td>'
+        tip = f"{head}；因子變動一個標準差時，同週報酬平均差 {pct(e)}；t={t:+.1f}，{r['n']} 週"
+        cls = "ns"
+        if abs(t) >= T_SIGNIFICANT:
+            cls = ("up" if e > 0 else "down") + str(1 + sum(abs(e) >= b for b in TIERS))
+        if r["verdict"] == "與假設相反":
+            cls += " against"
+        return f'<td class="{cls}" data-tip="{esc(tip)}">{pct(e)}</td>'
+
+    head = "<tr><th>標的</th>" + "".join(f'<th title="{esc(label[k])}">{esc(short(k))}</th>' for k in factors) + "</tr>"
+    body_rows = "".join(
+        f'<tr><th scope="row"><b>{esc(c)}</b> <span>{esc(names.get(c, ""))}</span></th>'
+        + "".join(cell(c, k) for k in factors) + "</tr>"
+        for c in codes)
+    lo, hi = (pct(b, 0, False) for b in TIERS)
+    body = (f'<div class="scroll"><table class="mx"><thead>{head}</thead><tbody>{body_rows}</tbody></table></div>'
+            + legend([("sw up3", "因子上升時，同週報酬較高"), ("sw down3", "因子上升時，同週報酬較低"),
+                      ("sw ns", f"不顯著（|t| < {T_SIGNIFICANT}）"), ("sw against", "與設定的假設相反")]))
+    return figure("exposure", "各標的對各因子的敏感度（1σ 影響）",
+                  "格子裡的數字：因子週變化一個標準差時，同週報酬平均差多少", body,
+                  f"有底色的是顯著（|t| ≥ {T_SIGNIFICANT}）的結果，顏色分三級：小於 {lo}、{lo} 到 {hi}、{hi} 以上；"
+                  "空白表示沒有設這個假設。這是過去同一週一起變動的程度，不代表可以預測。")
+
+
+def build_all(cfg: Config, fp: FactPack, output: dict | None) -> dict[str, str]:
+    band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
+    return {"scenarios": scenarios(output), "calls": calls(output, fp, band), "exposure": exposure(fp, cfg),
+            "macro": macro(fp), "market": market(fp), "targets": targets(fp)}

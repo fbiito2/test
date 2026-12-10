@@ -90,6 +90,7 @@ class Factor:
     transform: str
     agg: str
     scale: float = 1.0  # 先把原始序列乘上這個數，例如 1e-8 把「元」換成「億元」
+    short: str = ""     # 圖表欄位用的短名稱；沒填就用 label
 
 
 @dataclass(frozen=True)
@@ -212,7 +213,8 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
         if not math.isfinite(scale) or scale <= 0:
             raise ConfigError(f"exposure 因子 {key}：scale 需為正數")
         factors[str(key)] = Factor(key=str(key), label=str(f["label"]), source=f["source"],
-                                   series=str(f["series"]), transform=f["transform"], agg=f["agg"], scale=scale)
+                                   series=str(f["series"]), transform=f["transform"], agg=f["agg"], scale=scale,
+                                   short=str(f.get("short") or ""))
 
     hypotheses: list[Hypothesis] = []
     for raw_code, items in (ex.get("hypotheses") or {}).items():

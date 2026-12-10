@@ -161,6 +161,62 @@ def previous_report(conn: Connection) -> dict | None:
             "targets": [{"code": t.get("code"), "prob_up_4w": t.get("prob_up_4w")} for t in out.get("targets", [])]}
 
 
+CHART_DAYS = 91          # 走勢圖的起點：最後一個交易日往前 91 天，和表格「12週」報酬的算法相同
+BASE_TOLERANCE_DAYS = 5  # 起點那天沒有交易時最多往前找幾天，和 PriceSeries.index_at 相同
+
+
+def chart_series(conn: Connection, series: dict[str, PriceSeries], cuts: dict[str, str] | None = None) -> dict:
+    """網頁版走勢圖要用的序列。只放在 sections["charts"]，不會交給 AI（to_prompt 不含 sections）。
+
+    cuts：重畫舊報告時用，{"taiex_tri": 日期, "foreign_twse": 日期, 標的代號: 日期, …}；每個序列只取那天（含）以前的
+    資料，沒列到的序列不畫，圖才會和當時的報告一致。None 表示用資料庫現有的全部資料。
+    """
+    def cut(s: pd.Series, key: str) -> pd.Series:
+        if cuts is None:
+            return s
+        return s.loc[:pd.Timestamp(cuts[key])] if cuts.get(key) else s.iloc[0:0]
+
+    def points(s: pd.Series, digits: int) -> list[list]:
+        return [[d.date().isoformat(), round(float(v), digits)] for d, v in s.items()]
+
+    out: dict = {"market": {}, "targets": {}}
+    start = None
+    for key, src, sid, label in (("taiex_tri", "finmind", "TRI:TAIEX", "加權報酬指數（含息）"),
+                                 ("taiex", "twse", "TAIEX", "加權指數")):
+        s = cut(signals.load_series(conn, src, sid), key)
+        if not s.empty:
+            start = s.index[-1] - pd.Timedelta(days=CHART_DAYS)
+            out["market"]["index"] = {"key": key, "label": label, "points": points(s.loc[start:], 2)}
+            break
+    flow = cut(signals.load_series(conn, "finmind", "inst:Foreign_Investor:net"), "foreign_twse")
+    if not flow.empty:
+        if start is None:
+            start = flow.index[-1] - pd.Timedelta(days=CHART_DAYS)
+        out["market"]["flow"] = {"key": "foreign_twse", "label": "上市外資買賣超", "unit": "億元",
+                                 "points": points(flow.loc[start:] / 1e8, 2)}
+
+    for code, ps in series.items():
+        idx = cut(ps.daily["index"], code) if not ps.empty else pd.Series(dtype=float)
+        if idx.empty:
+            continue
+        start = idx.index[-1] - pd.Timedelta(days=CHART_DAYS)
+        before = idx.loc[:start]
+        # full：起點是 12 週前那一天（或它之前 5 天內最近的交易日），圖的終點就等於表格的 12 週還原報酬
+        full = not before.empty and (start - before.index[-1]).days <= BASE_TOLERANCE_DAYS
+        window = idx.loc[before.index[-1]:] if full else idx.loc[start:]
+        base = float(window.iloc[0])
+        if base > 0:
+            out["targets"][code] = {"full": full, "points": points(window / base * 100, 4)}
+    return out
+
+
+def chart_cuts(fp: "FactPack") -> dict[str, str]:
+    """舊報告的事實包沒有走勢序列時，每個序列該截到哪一天：事實包記下的各序列最後日期。"""
+    cuts = {m["key"]: m["last_date"] for m in fp.sections.get("market", []) if m.get("last_date")}
+    cuts.update({t["code"]: t["last_date"] for t in fp.sections.get("targets", []) if t.get("last_date")})
+    return cuts
+
+
 def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
     ids = _Ids()
     facts: list[Fact] = []
@@ -386,6 +442,8 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
         row["related_fact_ids"] = related
         targets_meta.append(row)
         sections["targets"].append(row)
+
+    sections["charts"] = chart_series(conn, series)
 
     # --- 產業營收 ---
     focus = sorted({r.get("industry") for r in targets_meta if r.get("industry")})

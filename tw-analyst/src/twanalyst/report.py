@@ -66,6 +66,11 @@ def headline_line(h: dict) -> str:
     return f"- [{h['id']}] {h['date']} {md(h.get('domain'))}：" + (f"[{title}]({url})" if url else title)
 
 
+def chart(name: str) -> list[str]:
+    """圖表的位置記號。HTML 註解在 Markdown 裡看不到；網頁版（webpage.build）會把圖放在這裡。"""
+    return [f"<!-- chart:{name} -->", ""]
+
+
 def table(headers: list[str], rows: list[list[str]]) -> str:
     def esc(x) -> str:
         return str(x).replace("|", "\\|").replace("\n", " ")
@@ -77,7 +82,8 @@ def table(headers: list[str], rows: list[list[str]]) -> str:
 def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResult | None,
            validation: Validation | None, dry_run: bool, error: str | None = None) -> str:
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
-    names = {t.code: t.name for t in cfg.targets}
+    # 名稱以事實包為準：重畫舊報告時，觀察清單可能已經改過
+    names = {t.code: t.name for t in cfg.targets} | {t["code"]: t["name"] for t in fp.targets}
     out: list[str] = [f"# 全球情勢 × 台股週報（資料日 {fp.as_of}）", "", DISCLAIMER, ""]
     meta = [f"產生時間（UTC）：{fp.generated_at}"]
     if synth:
@@ -101,7 +107,7 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
         for i, c in enumerate(output.get("top_changes") or [], 1):
             out += [f"### {i}. {md(c.get('title'))}", "", md(c.get("detail"), True) + " " + cite(c.get("fact_ids")), "",
                     f"**對台股的意義：** {md(c.get('taiwan_impact'))}", ""]
-        out += ["## 情境", ""]
+        out += ["## 情境", ""] + chart("scenarios")
         rows = []
         for s in sorted(output.get("scenarios") or [], key=lambda s: ["base", "bull", "bear"].index(s.get("name"))
                         if s.get("name") in ("base", "bull", "bear") else 9):
@@ -116,7 +122,7 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
                  cite(t.get("fact_ids"))] for t in output.get("transmission") or []]
         out += [table(["驅動因素", "傳導變數與機制", "影響標的", "方向", "信心", "依據"], rows), ""]
 
-        out += ["## 標的判斷（4 週後還原報酬 > 0 的機率）", ""]
+        out += ["## 標的判斷（4 週後還原報酬 > 0 的機率）", ""] + chart("calls")
         base = {t["code"]: t for t in fp.targets}
         rows = []
         for t in output.get("targets") or []:
@@ -153,13 +159,14 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
             "同週週資料的單變數迴歸（標的週報酬 ~ 因子週變化），代表過去一起動的方向與強度，不代表可預測。"
             "β 的單位跟著因子走（例如每億元、每點），不同因子之間不能比大小；"
             "「1σ影響」＝因子週變化一個標準差時，同週報酬平均差多少（β × 標準差），可以跨因子比較。", ""]
+    out += chart("exposure")
     arrow = {1: "↑", -1: "↓", 0: "?"}
     rows = [[f"{md(r['code'])} {md(names.get(r['code'], ''))}", md(r["factor_label"]), arrow[r["sign"]],
              sig(r["beta"]), pct(r.get("effect_1sd")), num(r["t"], 1, True), num(r["corr"], 2, True), r["n"],
              md(r["verdict"]), f"[{r['id']}](#fact-{r['id']})"] for r in s.get("sensitivity", [])]
     out += [table(["標的", "因子", "假設", "β", "1σ影響", "t", "相關", "週數", "結果", "事實"], rows), ""]
 
-    out += ["## 總經與風險指標", ""]
+    out += ["## 總經與風險指標", ""] + chart("macro")
     rows = []
     for m in s.get("macro", []):
         if m["freq"] == "daily":
@@ -198,11 +205,11 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
                  num(m["volume"], 0), f"[{m['id']}](#fact-{m['id']})"] for m in s["pm"]]
         out += [table(["市場", "Yes 機率", "1週變化", "到期", "累計成交量", "事實"], rows), ""]
 
-    out += ["## 台股大盤", ""]
+    out += ["## 台股大盤", ""] + chart("market")
     out += [f"- {md(f.text)} [{f.id}](#fact-{f.id})" for f in fp.facts if f.cat == "market"] or ["- （沒有資料）"]
     out += [""]
 
-    out += ["## 觀察標的資料", ""]
+    out += ["## 觀察標的資料", ""] + chart("targets")
     rows = []
     for t in s.get("targets", []):
         rows.append([f"{md(t['code'])} {md(t['name'])}", num(t.get("last_close")), t.get("last_date", "—"),

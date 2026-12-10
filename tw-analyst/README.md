@@ -12,7 +12,7 @@
 
 ## 快速開始
 
-這是在你自己電腦上執行的命令列程式，沒有網頁介面。設定好排程後，它每個交易日收集資料，每週在 `reports/` 產生一份 Markdown 週報（例如 `reports/2026-12-12.md`），用 VS Code（Ctrl+Shift+V 預覽）或任何 Markdown 檢視器打開來讀。想讓它在 NAS 上一直執行（PostgreSQL＋內建排程），見「[在 Synology NAS 上常駐執行](#在-synology-nas-上常駐執行)」。
+這是在你自己電腦上執行的命令列程式，不需要架網站。設定好排程後，它每個交易日收集資料，每週在 `reports/` 產生一份週報，同一份內容有兩個檔案：含圖表的網頁版（例如 `reports/2026-12-12.html`，用瀏覽器直接打開，不需要網路）和 Markdown（`reports/2026-12-12.md`，用 VS Code 的 Ctrl+Shift+V 預覽或任何 Markdown 檢視器打開）。想讓它在 NAS 上一直執行（PostgreSQL＋內建排程），見「[在 Synology NAS 上常駐執行](#在-synology-nas-上常駐執行)」。
 
 **1. 取得程式碼**（目前在 `claude/awesome-noether-tf3x9u` 分支，還沒合併到 master）
 
@@ -169,8 +169,9 @@ twanalyst collect --only fred,gpr    # 只收集部分來源：fred,gpr,polymark
 twanalyst status                     # 各來源狀態、資料累積進度與漏收的交易日、判斷驗證進度
 twanalyst factpack --out fp.json     # 輸出 AI 會拿到的事實包
 twanalyst report --dry-run           # 不呼叫 AI，只產生資料段落
-twanalyst report                     # 呼叫 Claude 產生週報：reports/<日期>.md
+twanalyst report                     # 呼叫 Claude 產生週報：reports/<日期>.md 與含圖表的 reports/<日期>.html
 twanalyst report --collect           # 先收集再產生報告
+twanalyst render                     # 不呼叫 AI：用資料庫裡存的最近一份週報重新產生網頁版（--id N 指定哪一份）
 twanalyst score                      # 只做到期判斷的驗證
 twanalyst db-copy --from 舊.db       # 把另一個資料庫（SQLite 檔或 postgresql:// 網址）匯入目前的資料庫
 twanalyst backup                     # 備份成 data/backups/ 裡的 SQLite 檔
@@ -358,6 +359,25 @@ sudo docker compose up -d --build     # 如果系統說沒有 compose 這個指�
 
 ## 怎麼讀報告
 
+### 網頁版與圖表
+
+`report` 會在 Markdown 旁邊多存一個同名的 `.html`：一個檔案，樣式、圖表和互動都在裡面，不連外，可以直接用瀏覽器打開或傳到手機上看。內容和 Markdown 相同，另外在對應的段落放了六張圖；每張圖下面仍保留原本的表格，圖只是把表格裡的數字畫出來，沒有多出任何結論。
+
+| 圖 | 在哪個段落 | 怎麼看 |
+|---|---|---|
+| 三種情境的機率 | 情境 | 一條長條分成悲觀、基本、樂觀三段，寬度就是機率 |
+| AI 機率與基準率 | 標的判斷 | 每檔一列：實心點是 AI 給的 4 週上漲機率，空心圈是基準率，中間的灰色區塊是中性區間；依 AI 機率由高到低排列 |
+| 敏感度矩陣 | 曝險假設與歷史檢驗 | 標的 × 因子。格子裡是「1σ影響」；顯著（\|t\| ≥ 2）的才有底色，顏色越深影響越大（分界 1%、2%）；粗框是與設定的假設相反；空白是沒有設這個假設 |
+| 3 年百分位 | 總經與風險指標 | 每個指標目前的水準在過去 3 年裡排在哪裡，越右越高；兩端的陰影是最高與最低的 10% |
+| 大盤與外資 | 台股大盤 | 上格是加權報酬指數（沒有 FinMind 時是加權指數），下格是每天的上市外資買賣超，共用同一條時間軸 |
+| 12 週走勢 | 觀察標的資料 | 每檔一小格，起點都是 100、縱軸刻度相同，可以直接比較漲跌幅度；終點的數字就是表格的 12 週還原報酬 |
+
+顏色全頁同一套：**紅＝正值、上漲、買超、偏多、位於高檔；藍＝負值、下跌、賣超、偏空、位於低檔；灰＝中性**（紅與藍在常見的色覺辨認障礙下仍分得出來）。滑鼠移到圖上或在手機上點一下，會顯示那一點的數字。頁面會跟著系統的深色模式切換。
+
+畫走勢圖用的每日序列跟著事實包存進資料庫，但**不會交給 AI**（不增加 token）。所以之後可以用 `twanalyst render` 重新產生網頁版而不必再呼叫 AI：例如這個功能加入之前產生的週報、`reports/` 裡的檔案不見了、或更新程式後想套用新的版面。`render` 只會補上不存在的 `.md`，已經存在的不會改動。
+
+網頁版需要 `markdown-it-py` 這個套件（已列在相依套件裡）。更新程式後如果 `report` 提示「沒有產生網頁版：缺少套件」，在專案目錄重新執行一次 `pip install -e .`（Windows：`.venv\Scripts\python -m pip install -e .`；NAS：`sudo docker compose up -d --build`）；Markdown 週報與判斷紀錄不受影響，裝好後執行 `twanalyst render` 就能補出網頁版。
+
 ### 事實編號
 
 | 前綴 | 內容 | 前綴 | 內容 |
@@ -383,7 +403,7 @@ sudo docker compose up -d --build     # 如果系統說沒有 compose 這個指�
 
 每個假設用最近最多 156 週的**同週**資料做單變數迴歸（標的週報酬 ~ 因子週變化），報告 β、t 值、相關係數，並判斷「支持／方向一致但不顯著／與假設相反／相反但不顯著」；不足 52 週時結果是「資料不足」。
 
-β 的單位跟著因子走（例如外資買賣超是「每億元」、VIX 是「每點」），所以不同因子的 β 不能比大小，很小的 β 會用有效位數顯示（例如 `+2.02e-05`）。報告另列「1σ影響」＝β × 因子週變化的標準差，也就是因子變動一個標準差時，同週報酬平均差多少，可以跨因子比較。因子的原始序列可以用 `exposure.yaml` 的 `scale` 先換單位（外資買賣超用 `1.0e-8` 把元換成億元）。
+β 的單位跟著因子走（例如外資買賣超是「每億元」、VIX 是「每點」），所以不同因子的 β 不能比大小，很小的 β 會用有效位數顯示（例如 `+2.02e-05`）。報告另列「1σ影響」＝β × 因子週變化的標準差，也就是因子變動一個標準差時，同週報酬平均差多少，可以跨因子比較。因子的原始序列可以用 `exposure.yaml` 的 `scale` 先換單位（外資買賣超用 `1.0e-8` 把元換成億元）。因子的 `short` 是網頁版敏感度矩陣欄位用的短名稱（選填，沒填就用 `label`）。
 
 事實裡的「最近一週因子值」是週五為界的最後一週。那週的資料不完整時，會寫「資料只到 YYYY-MM-DD」；如果今天還在那週裡，還會加「這週還沒過完」。這時的數值不能直接跟整週的標準差比，例如週加總的外資買賣超只加了已收到的那幾天。另一種情況是那週已經過了，但來源只更新到週中，例如 FRED 的布蘭特油價會晚幾天。
 
@@ -442,6 +462,8 @@ src/twanalyst/
   synthesize.py 呼叫 Claude（結構化 JSON 輸出）
   validate.py   AI 輸出檢查
   report.py     Markdown 週報
+  charts.py     網頁版的六張圖表（HTML＋SVG，不用外部圖表函式庫）
+  webpage.py    Markdown → 單一 HTML 檔（樣式、提示框的少量 JavaScript 都內嵌）
   journal.py    判斷紀錄與驗證
   cli.py        命令列
   schedule.py   常駐排程（twanalyst schedule）

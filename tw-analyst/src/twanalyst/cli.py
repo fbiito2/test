@@ -1,4 +1,4 @@
-"""命令列介面：twanalyst collect | factpack | report | score | status | db-copy | backup | schedule"""
+"""命令列介面：twanalyst collect | factpack | report | render | score | status | db-copy | backup | schedule"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import re
 import sys
 import time
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from twanalyst import factpack, journal, pg, progress, store
 from twanalyst.collect import SOURCES, run_collect
@@ -56,6 +56,23 @@ def cmd_factpack(args) -> int:
     else:
         print(text)
     return 0
+
+
+def _write_html(cfg, fp, output, markdown: str, md_path: Path) -> Path | None:
+    """和 Markdown 同名的網頁版（含圖表）。做不出來時只提示原因，不影響報告本身。"""
+    try:
+        from twanalyst import charts, webpage
+    except ImportError as e:
+        print(f"沒有產生網頁版：缺少套件（{e}）。請在專案目錄重新執行 pip install -e .", file=sys.stderr)
+        return None
+    try:
+        path = md_path.with_suffix(".html")
+        path.write_text(webpage.build(markdown, charts.build_all(cfg, fp, output)), encoding="utf-8")
+    except Exception as e:  # 圖表只是輔助：出錯時 Markdown 報告與判斷紀錄都已存好，之後可用 render 重做
+        print(f"沒有產生網頁版：{type(e).__name__}: {e}（Markdown 報告不受影響；修正後可執行 twanalyst render）",
+              file=sys.stderr)
+        return None
+    return path
 
 
 def cmd_report(args) -> int:
@@ -119,7 +136,58 @@ def cmd_report(args) -> int:
         print(f"tokens：輸入 {synth.input_tokens:,}、輸出 {synth.output_tokens:,}{cost}"
               + ("（使用了伺服器端備援模型）" if synth.fallback_ran else ""))
     print(f"報告：{path}")
+    html_path = _write_html(cfg, fp, output, md, path)  # 放在最後：報告與判斷都存好之後才做
+    if html_path:
+        print(f"網頁版（含圖表）：{html_path}")
     return 0 if error is None else 2
+
+
+def cmd_render(args) -> int:
+    """用資料庫裡存的事實包與 AI 輸出重新產生報告檔，不呼叫 AI。"""
+    from twanalyst.prices import price_series
+    from twanalyst.report import render
+    from twanalyst.synthesize import SynthesisResult
+    from twanalyst.validate import validate
+
+    cfg, conn = _setup(args)
+    if args.id is not None:
+        row = conn.execute("SELECT * FROM reports WHERE id=?", (args.id,)).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM reports WHERE dry_run=0 AND output_json IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        print("找不到報告" + (f" {args.id}" if args.id is not None else "（資料庫裡還沒有 AI 彙整成功的報告；可用 --id 指定）"),
+              file=sys.stderr)
+        return 1
+    fp = factpack.FactPack.from_json(row["factpack_json"])
+    if "charts" not in fp.sections:
+        # 這份報告產生時還沒有存走勢序列：從資料庫補，每個序列只取到事實包記下的最後日期，圖才會和當時一致
+        series = {t["code"]: price_series(conn, t["code"]) for t in fp.targets}
+        fp.sections["charts"] = factpack.chart_series(conn, series, factpack.chart_cuts(fp))
+    output = json.loads(row["output_json"]) if row["output_json"] else None
+    synth = validation = error = None
+    if output:
+        synth = SynthesisResult(output=output, model=row["model"] or "", served_model=row["served_model"] or "",
+                                fallback_ran=bool(row["fallback_ran"]), input_tokens=row["input_tokens"] or 0,
+                                output_tokens=row["output_tokens"] or 0, cost_usd=row["cost_usd"], stop_reason="end_turn")
+        validation = validate(output, fp, [t["code"] for t in fp.targets])
+    elif not row["dry_run"]:
+        error = "當時的錯誤訊息沒有存進資料庫"
+    md = render(cfg, fp, output, synth, validation, dry_run=bool(row["dry_run"]), error=error)
+
+    cfg.reports_dir.mkdir(parents=True, exist_ok=True)
+    suffix = "-dryrun" if row["dry_run"] else ("-ai-failed" if output is None else "")
+    # 資料庫可能是從別台電腦搬來的（例如 Windows 筆電 → NAS）：只取檔名，兩種路徑分隔符號都認得
+    name = PureWindowsPath(row["markdown_path"]).name if row["markdown_path"] else f"{fp.as_of}{suffix}.md"
+    path = cfg.reports_dir / name
+    if path.exists():
+        print(f"報告 {row['id']}（資料日 {fp.as_of}）：{path} 已存在，沒有改動")
+    else:
+        path.write_text(md, encoding="utf-8")
+        print(f"報告 {row['id']}（資料日 {fp.as_of}）：{path}")
+    html_path = _write_html(cfg, fp, output, md, path)
+    if html_path:
+        print(f"網頁版（含圖表）：{html_path}")
+    return 0 if html_path else 1
 
 
 def cmd_score(args) -> int:
@@ -292,6 +360,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--skip", help=argparse.SUPPRESS)
     r.add_argument("--overwrite", action="store_true", help="同一天的報告直接覆蓋")
     r.set_defaults(func=cmd_report)
+
+    rd = sub.add_parser("render", help="用資料庫裡存的報告重新產生網頁版（含圖表），不呼叫 AI")
+    rd.add_argument("--id", type=int, help="報告編號（預設為最近一份 AI 彙整成功的報告）")
+    rd.set_defaults(func=cmd_render)
 
     s = sub.add_parser("score", help="驗證到期的判斷")
     s.set_defaults(func=cmd_score)

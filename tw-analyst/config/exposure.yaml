@@ -8,19 +8,20 @@
 #   transform  diff（差值）| pct（變動率）| level（原值）
 #   agg        週資料取法：last（週五值）| mean（週平均）| sum（週加總）
 #   scale      （選填）先把原始序列乘上這個數再計算，例如 1.0e-8 把「元」換成「億元」；預設 1
+#   short      （選填）網頁版圖表欄位用的短名稱；沒填就用 label
 # hypotheses:
 #   sign  +1：因子上升時標的傾向上漲；-1：傾向下跌；0：方向不確定，交給資料判斷
 factors:
-  us10y:        {label: "美國10年期殖利率週變化（百分點）", source: fred,    series: DGS10,        transform: diff,  agg: last}
-  usd_twd:      {label: "美元兌台幣週變化率（正值＝台幣貶值）", source: fred, series: DEXTAUS,      transform: pct,   agg: last}
-  vix:          {label: "VIX 週變化（點）",                 source: fred,    series: VIXCLS,       transform: diff,  agg: last}
-  nasdaq:       {label: "那斯達克週報酬",                   source: fred,    series: NASDAQCOM,    transform: pct,   agg: last}
-  oil:          {label: "布蘭特油價週變化率",               source: fred,    series: DCOILBRENTEU, transform: pct,   agg: last}
-  usd_broad:    {label: "美元指數週變化率",                 source: fred,    series: DTWEXBGS,     transform: pct,   agg: last}
-  epu:          {label: "美國政策不確定性（週平均）變化",   source: fred,    series: USEPUINDXD,   transform: diff,  agg: mean}
-  gprd:         {label: "全球地緣政治風險（週平均）變化",   source: gpr,     series: GPRD,         transform: diff,  agg: mean}
-  foreign_flow: {label: "外資買賣超週加總（億元）", source: finmind, series: "inst:Foreign_Investor:net", transform: level, agg: sum, scale: 1.0e-8}
-  margin:       {label: "融資餘額（金額）週變化率",         source: finmind, series: "margin:MarginPurchaseMoney:TodayBalance", transform: pct, agg: last}
+  us10y:        {short: "美債10年", label: "美國10年期殖利率週變化（百分點）", source: fred,    series: DGS10,        transform: diff,  agg: last}
+  usd_twd:      {short: "台幣貶值", label: "美元兌台幣週變化率（正值＝台幣貶值）", source: fred, series: DEXTAUS,      transform: pct,   agg: last}
+  vix:          {short: "VIX", label: "VIX 週變化（點）",                 source: fred,    series: VIXCLS,       transform: diff,  agg: last}
+  nasdaq:       {short: "那斯達克", label: "那斯達克週報酬",                   source: fred,    series: NASDAQCOM,    transform: pct,   agg: last}
+  oil:          {short: "油價", label: "布蘭特油價週變化率",               source: fred,    series: DCOILBRENTEU, transform: pct,   agg: last}
+  usd_broad:    {short: "美元指數", label: "美元指數週變化率",                 source: fred,    series: DTWEXBGS,     transform: pct,   agg: last}
+  epu:          {short: "政策不確定", label: "美國政策不確定性（週平均）變化",   source: fred,    series: USEPUINDXD,   transform: diff,  agg: mean}
+  gprd:         {short: "地緣風險", label: "全球地緣政治風險（週平均）變化",   source: gpr,     series: GPRD,         transform: diff,  agg: mean}
+  foreign_flow: {short: "外資買超", label: "外資買賣超週加總（億元）", source: finmind, series: "inst:Foreign_Investor:net", transform: level, agg: sum, scale: 1.0e-8}
+  margin:       {short: "融資餘額", label: "融資餘額（金額）週變化率",         source: finmind, series: "margin:MarginPurchaseMoney:TodayBalance", transform: pct, agg: last}
 
 hypotheses:
   "0050":
