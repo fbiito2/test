@@ -37,7 +37,7 @@ python3 -m venv .venv
 
 **3. 設定 Claude（只要做一次）**
 
-- 憑證（擇一）：`ant auth login`（安裝方式見下方「Claude API 憑證」），或在 [Console](https://platform.claude.com/settings/keys) 建立 API 金鑰後設定環境變數 `ANTHROPIC_API_KEY`。Windows 可用 `setx ANTHROPIC_API_KEY "<金鑰>"`，重開終端機後生效。
+- 憑證（擇一）：`ant auth login`（安裝方式見下方「Claude API 憑證」），或在 [Console](https://platform.claude.com/settings/keys) 建立 API 金鑰後設定環境變數 `ANTHROPIC_API_KEY`。金鑰只在要跑 tw-analyst 的終端機視窗設定（PowerShell：`$env:ANTHROPIC_API_KEY = "<金鑰>"`，關掉視窗就失效）。不建議用 `setx` 設成永久變數：之後開的每個程式都會讀到它，也會蓋過 `ant auth login` 的登入。
 - 建立 `config/settings.local.yaml`（不會進 git），寫入模型 ID 與單價：
 
   ```yaml
@@ -129,7 +129,7 @@ ant auth login       # 或設定環境變數 ANTHROPIC_API_KEY
 ant auth status      # 確認登入狀態
 ```
 
-安裝 `ant`：macOS 用 `brew install anthropics/tap/ant`；有 Go 的話 `go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`；Linux／WSL 請照 [官方 CLI 快速入門](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)。也可以改用 API 金鑰（在 [Console](https://platform.claude.com/settings/keys) 建立）並設定 `ANTHROPIC_API_KEY`。
+安裝 `ant`：macOS 用 `brew install anthropics/tap/ant`；有 Go 的話 `go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`；Linux／WSL 請照 [官方 CLI 快速入門](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)；Windows 官方文件沒有原生安裝方式，可用 WSL、`go install`，或從 [GitHub Releases](https://github.com/anthropics/anthropic-cli/releases) 下載 Windows 版 zip。也可以改用 API 金鑰（在 [Console](https://platform.claude.com/settings/keys) 建立）並設定 `ANTHROPIC_API_KEY`。
 
 **限制花費（建議）**：在 [Console](https://platform.claude.com) 為本工具另建一個工作區（workspace），設定每月花費上限，金鑰從這個工作區建立（放在 NAS 上的金鑰尤其建議這樣做）。達到上限時 API 會拒絕請求，週報會存成 `-ai-failed` 並寫明原因。整個組織的上限在 [Spend limits](https://platform.claude.com/spending/spend-limits) 設定。
 
