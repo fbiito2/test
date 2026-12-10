@@ -81,6 +81,16 @@ class Theme:
 
 
 @dataclass(frozen=True)
+class Group:
+    """題材股名單：使用者想追蹤「市場有沒有開始注意」的一組股票（例如新聞整理的概念股）。"""
+    key: str
+    label: str
+    stocks: tuple[str, ...]
+    note: str = ""    # 名單的出處或備註（選填）
+    theme: str = ""   # 對應 themes.yaml 的新聞主題代號（選填）：報告會把新聞熱度列在旁邊
+
+
+@dataclass(frozen=True)
 class FredSeries:
     id: str
     label: str
@@ -123,6 +133,7 @@ class Config:
     hypotheses: list[Hypothesis]
     warnings: list[str] = field(default_factory=list)
     holdings: list[Holding] = field(default_factory=list)
+    groups: list[Group] = field(default_factory=list)
 
     @property
     def db_path(self) -> Path:
@@ -205,6 +216,35 @@ def parse_holdings(items: Any) -> list[Holding]:
             for c, m in merged.items()]
 
 
+def parse_groups(items: Any, theme_keys: set[str], warnings: list[str]) -> list[Group]:
+    """題材股名單（groups.yaml）。同一份名單裡重複的代號只算一次。"""
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise ConfigError("groups 必須是清單")
+    out: list[Group] = []
+    seen: set[str] = set()
+    for i, g in enumerate(items):
+        where = f"groups 第 {i + 1} 筆"
+        if not isinstance(g, dict) or not str(g.get("key") or "").strip():
+            raise ConfigError(f"{where}：每筆要寫成 {{key: example, label: \"範例題材\", stocks: [\"2330\", \"2454\"]}}")
+        key = str(g["key"]).strip()
+        if key in seen:
+            raise ConfigError(f"groups：key {key} 重複")
+        seen.add(key)
+        stocks = g.get("stocks")
+        if not isinstance(stocks, list) or not stocks:
+            raise ConfigError(f"{where}（{key}）：stocks 要列出至少一個證券代號")
+        codes = tuple(dict.fromkeys(_code(c, f"{where}（{key}）") for c in stocks))
+        theme = str(g.get("theme") or "").strip()
+        if theme and theme not in theme_keys:
+            warnings.append(f"groups {key}：主題 {theme} 不在 themes.yaml 中，已忽略")
+            theme = ""
+        out.append(Group(key=key, label=str(g.get("label") or key).strip(), stocks=codes,
+                         note=" ".join(str(g.get("note") or "").split()), theme=theme))
+    return out
+
+
 def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
                 reports_dir: Path | None = None) -> Config:
     config_dir = Path(config_dir or PROJECT_ROOT / "config")
@@ -270,6 +310,7 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
                                    short=str(f.get("short") or ""))
 
     holdings = parse_holdings(load_yaml(config_dir, "holdings").get("holdings"))
+    groups = parse_groups(load_yaml(config_dir, "groups").get("groups"), theme_keys, warnings)
     evaluated = seen | {h.code for h in holdings}
 
     hypotheses: list[Hypothesis] = []
@@ -292,4 +333,4 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
 
     return Config(config_dir=config_dir, data_dir=data_dir, reports_dir=reports_dir, settings=settings,
                   targets=targets, themes=themes, fred_series=fred, factors=factors,
-                  hypotheses=hypotheses, warnings=warnings, holdings=holdings)
+                  hypotheses=hypotheses, warnings=warnings, holdings=holdings, groups=groups)

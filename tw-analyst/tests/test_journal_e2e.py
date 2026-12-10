@@ -105,11 +105,16 @@ def universe_codes() -> list[str]:
     return [f"3{i:03d}" for i in range(1, 25)]
 
 
-def populate_universe(conn, cfg, disposed: str | None = None) -> list[str]:
+SURGE_DAYS = 8   # populate_universe(surge=…)：成交金額放大的最後幾個交易日
+SURGE_X = 10
+
+
+def populate_universe(conn, cfg, disposed: str | None = None, surge: str | None = None) -> list[str]:
     """全市場篩選名單（populate 之後呼叫）：24 家合成公司，每個產業六家；2330、2317 也在名單裡（成交金額最大）。
 
     週報酬＝β × 那斯達克週報酬＋雜訊，β 從 −1.0（3001）線性到 +1.3（3024）：AI 看那斯達克往上時，代號越大的名次越前面。
-    月營收年增率也隨代號增加。disposed：把這個代號設成處置中。回傳合成公司的代號。"""
+    月營收年增率也隨代號增加。disposed：把這個代號設成處置中。
+    surge：這個產業的前五家，最後 SURGE_DAYS 個交易日的成交金額放大 SURGE_X 倍（市場關注度用）。回傳合成公司的代號。"""
     rng = np.random.default_rng(11)
     days = pd.bdate_range(UNIVERSE_START, END)
     nq = pd.Series({r["date"]: r["value"] for r in conn.execute(
@@ -122,8 +127,10 @@ def populate_universe(conn, cfg, disposed: str | None = None) -> list[str]:
         beta = -1.0 + 0.1 * i
         px = 50 * np.cumprod(1 + beta * nret + rng.normal(0.0002, 0.006, len(days)))
         value = 2e8 - i * 1e6  # 成交金額：排在 2330、2317 之後，代號越小越前面
-        prices += [{"code": code, "date": ds(d), "close": round(float(v), 2), "volume": 1e6, "value": value}
-                   for d, v in zip(days, px)]
+        hot = surge is not None and INDUSTRIES[i % 4] == surge and i // 4 < 5
+        prices += [{"code": code, "date": ds(d), "close": round(float(v), 2), "volume": 1e6,
+                    "value": value * (SURGE_X if hot and k >= len(days) - SURGE_DAYS else 1)}
+                   for k, (d, v) in enumerate(zip(days, px))]
         yoy = -20.0 + 4.0 * i
         revenue.append({"code": code, "ym": "2026-10", "market": "twse" if i % 2 == 0 else "tpex", "name": f"合成{i + 1:02d}",
                         "industry": INDUSTRIES[i % 4], "revenue": 100.0 + yoy, "last_year_revenue": 100.0, "mom": 1.0,
@@ -291,7 +298,7 @@ def test_two_prompts_split_the_facts(db, cfg):
     prep = screen.prepare(db, cfg, AS_OF)
     fp = factpack.build_global(db, cfg, AS_OF, prep)
     assert fp.targets == [] and {f.stage for f in fp.facts} == {"global"}
-    assert {f.id[0] for f in fp.facts} == set("MNHPTFIDJ")
+    assert {f.id[0] for f in fp.facts} == set("MNHPTFIDJA")  # A＝市場關注度
 
     # 第一次呼叫：全球事實，加上可以表態的因子與產業（篩選名單裡不到 3 檔的產業不能表態）
     first = fp.prompt_global()
@@ -312,13 +319,17 @@ def test_two_prompts_split_the_facts(db, cfg):
     assert len(fp.ids()) == len(fp.facts)  # 第二階段接著編號，不會和第一階段重複
     assert all(f.stage == "global" for f in fp.facts[:n_global]) and all(f.stage == "stock" for f in fp.facts[n_global:])
 
-    # 第二次呼叫：逐檔事實、大盤與過往紀錄，加上第一次引用過的全球事實；沒引用的全球事實不再送一次
+    # 第二次呼叫：逐檔事實、大盤、過往紀錄與市場關注度，加上第一次引用過的全球事實，
+    # 以及逐檔資料列為相關的全球事實（例如所屬產業的營收）；其餘沒引用的全球事實不再送一次
     second = fp.prompt_stocks(view)
     sent = {f["id"] for f in second["facts"]}
     cited = factpack.cited_ids(view)
     assert cited and cited <= sent
-    assert {f.id for f in fp.facts if f.stage == "stock" or f.cat in ("market", "journal")} <= sent
-    unused = {f.id for f in fp.facts if f.stage == "global" and f.cat not in ("market", "journal")} - cited
+    always = ("market", "journal", "attention")
+    assert {f.id for f in fp.facts if f.stage == "stock" or f.cat in always} <= sent
+    related = {fid for s in second["stocks"] for fid in s.get("related_fact_ids") or []}
+    assert related and related <= sent and related <= fp.ids()  # stocks 裡寫到的編號都對得到內容
+    unused = {f.id for f in fp.facts if f.stage == "global" and f.cat not in always} - cited - related
     assert unused and not unused & sent
     assert second["candidates"] == scr["candidates"] and second["watch"] == cfg.target_codes() and second["holdings"] == []
     assert second["picks_wanted"] == 10 and second["global_view"]["headline"] == "測試標題"
@@ -374,9 +385,9 @@ def test_full_report_with_screen(db, cfg):
     assert v.ok, v.errors
     assert v.valid_codes == set(out["picks"]) | set(cfg.target_codes()) and v.valid_passed == set(scr["candidates"][10:])
     md = render(cfg, fp, out, None, v, dry_run=False)
-    assert headings(md)[:11] == [
-        "一句話總結", "本週推薦（由高到低，共 10 檔）", "我的持股", "全球情勢", "本週主要變化", "情境", "全球 → 台股 傳導路徑",
-        "因子展望與產業傾向", "逐檔說明", "沒有推薦的候選", "篩選過程"]
+    assert headings(md)[:12] == [
+        "一句話總結", "本週推薦（由高到低，共 10 檔）", "我的持股", "市場關注度（產業與題材）", "全球情勢", "本週主要變化", "情境",
+        "全球 → 台股 傳導路徑", "因子展望與產業傾向", "逐檔說明", "沒有推薦的候選", "篩選過程"]
     # 推薦表：照 AI 的推薦順序，名稱連到逐檔說明
     table = md.split("## 本週推薦")[1].split("## 我的持股")[0]
     ranked = re.findall(r"^\| (\d+) \| \[(\d{4}) [^\]]*\]\(#t-(\d{4})\) \|", table, re.M)
@@ -419,7 +430,8 @@ def test_report_without_ai_lists_screened_candidates(db, cfg):
     factpack.add_stocks(fp, db, cfg, AS_OF, targets, roles, scr, prep, None)
 
     dry = render(cfg, fp, None, None, None, dry_run=True)
-    assert headings(dry)[:4] == ["AI 摘要", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股", "篩選過程"]
+    assert headings(dry)[:5] == ["AI 摘要", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股", "市場關注度（產業與題材）",
+                                 "篩選過程"]
     assert "這是程式算分數排出來的名單，不是推薦" in dry and "## 逐檔說明" not in dry
     assert "這次沒有用到「總經契合」：沒有 AI 的因子展望" in dry
     assert "| 總經契合 |" not in dry.split("## 本週候選")[1].split("## 我的持股")[0]
@@ -430,8 +442,8 @@ def test_report_without_ai_lists_screened_candidates(db, cfg):
     assert v.ok, v.errors
     part = render(cfg, fp, view, result(view), v, dry_run=False, error="第二步（逐檔評估）失敗：逾時")
     assert "**AI 彙整只完成一部分：** 第二步（逐檔評估）失敗：逾時" in part
-    assert headings(part)[:5] == ["一句話總結", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股", "全球情勢",
-                                  "本週主要變化"]
+    assert headings(part)[:6] == ["一句話總結", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股", "市場關注度（產業與題材）",
+                                  "全球情勢", "本週主要變化"]
     assert "## 因子展望與產業傾向" in part and "## 逐檔說明" not in part and "## 本週推薦" not in part
 
 

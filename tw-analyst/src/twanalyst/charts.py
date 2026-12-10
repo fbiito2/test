@@ -11,6 +11,7 @@ import html
 import json
 import math
 
+from twanalyst import attention as att_mod
 from twanalyst import holdings as hold
 from twanalyst import screen
 from twanalyst.config import Config
@@ -27,6 +28,8 @@ TIERS = (0.01, 0.02)   # 敏感度矩陣的深淺分界（1σ 影響的絕對值
 Z_TIERS = (1.0, 2.0)   # 篩選分數矩陣的深淺分界（z 分數的絕對值）
 Z_FLAT = 0.5           # |z| 小於這個值的不上色（接近平均）
 T_SIGNIFICANT = 2      # 和 sensitivity.verdict 的顯著門檻相同
+ATT_ROWS = (8, 14)     # 關注度圖：不到 8 列時用「平常」的產業補到 8 列當對照；最多 14 列
+ATT_CELLS = 8          # 關注度走勢：最多畫幾格
 
 
 def esc(x) -> str:
@@ -446,10 +449,118 @@ def screen_matrix(fp: FactPack, output: dict | None) -> str:
                   "分數是過去的關係與常見的選股條件，沒有驗證過能預測未來。")
 
 
+# ---------- 9. 市場關注度：各產業與題材裡異常活躍的比例，以及最近的變化 ----------
+
+
+def _attention_rows(fp: FactPack) -> tuple[dict, list[dict], list[dict]]:
+    """回傳（關注度資料, 有狀態的題材＋不是「平常」的產業, 平常範圍的產業依比例由高到低）。"""
+    att = fp.sections.get("attention") or {}
+    if not att.get("ready"):
+        return att, [], []
+    inds = att.get("industries") or []
+    marked = [g for g in att.get("groups") or [] if g.get("stage")] + [g for g in inds if g.get("stage") != "normal"]
+    return att, marked, sorted((g for g in inds if g.get("stage") == "normal"), key=lambda g: -g["active"])
+
+
+def _direction(g: dict) -> str:
+    r = g.get("ret_4w")
+    return "up" if finite(r) and r > 0 else "down" if finite(r) and r < 0 else "flat"
+
+
+def _att_name(g: dict) -> str:
+    return ("<b>題材</b> " if g.get("kind") == "group" else "") + esc(g["label"])
+
+
+def attention(fp: FactPack) -> str:
+    att, marked, rest = _attention_rows(fp)
+    rows = (marked + rest[:max(0, ATT_ROWS[0] - len(marked))])[:ATT_ROWS[1]]
+    if not rows:
+        return ""
+    base = att["base"]["active"]
+
+    def x(v: float) -> float:
+        return min(max(v, 0.0), 1.0) * 100
+
+    out = []
+    for g in rows:
+        now, then = g["active"], g.get("active_4w")
+        marks = f'<i class="db-grid" style="left:{x(base):.2f}%"></i>'
+        tip = [f"{g['label']}：{g['n']} 檔裡 {g['n_active']} 檔異常活躍（{pct(now, 0, False)}），全部成員是 {pct(base, 0, False)}"]
+        if finite(then):
+            a, z = sorted((x(then), x(now)))
+            marks += (f'<i class="db-link" style="left:{a:.2f}%;width:{z - a:.2f}%"></i>'
+                      f'<i class="db-base" style="left:{x(then):.2f}%"></i>')
+            tip.append(f"4 週前 {g['n_active_4w']}／{g['n_4w']} 檔（{pct(then, 0, False)}）")
+        marks += f'<i class="db-dot {_direction(g)}" style="left:{x(now):.2f}%"></i>'
+        if finite(g.get("ret_4w")):
+            tip.append(f"近 4 週還原報酬的中位數 {pct(g['ret_4w'])}")
+        stage = att_mod.STAGES[g["stage"]]
+        tip.append(f"狀態：{stage}" + (f"，整組從 {att_mod.since_text(g)}明顯偏高" if g.get("since") else ""))
+        out.append(f'<div class="db-row" data-tip="{esc(chr(10).join(tip))}"><div class="db-name">{_att_name(g)}</div>'
+                   f'<div class="db-track">{marks}</div>'
+                   f'<div class="db-val"><b>{pct(now, 0, False)}</b> {stage}</div></div>')
+    axis = ('<div class="db-row db-axis" aria-hidden="true"><div></div><div class="db-track">'
+            + "".join(f'<span style="left:{v}%">{v}%</span>' for v in (0, 50, 100)) + "</div><div></div></div>")
+    body = ('<div class="db att">' + "".join(out) + axis + "</div>"
+            + legend([("db-dot up", "現在（這組股票近 4 週漲跌的中位數為正）"), ("db-dot down", "現在（中位數為負）"),
+                      ("db-base", "4 週前"), ("key axis v", f"全部成員（{pct(base, 0, False)}）")]))
+    st = att["settings"]
+    return figure("attention", "各產業與題材裡，成交異常活躍的股票占多少",
+                  f"異常活躍＝近 {st['smooth']} 日的成交占比排到自己{att_mod.window_text(st)}的前 {(1 - st['hot']) * 100:.0f}%；"
+                  "越往右代表越多檔同時放量",
+                  body, "點的顏色是股價方向、不是好壞：成交放大可能是買盤，也可能是賣壓。"
+                        "列出明顯高於全部成員的產業與你追蹤的題材，不到 8 列時補上比例最高的幾個產業當對照。這是已經發生的成交情形，不是預測。")
+
+
+def attention_trend(fp: FactPack) -> str:
+    att, marked, _ = _attention_rows(fp)
+    cells_src = marked[:ATT_CELLS]
+    days = att.get("days") or []
+    n = len(days)
+    if not cells_src or n < 2:
+        return ""
+    base = att["base"]["series"]
+
+    def px(i: int) -> float:
+        return (i + 0.5) / n * 1000
+
+    def y(v: float) -> float:
+        return (1 - min(max(v, 0.0), 1.0)) * 100
+
+    base_line = " ".join(f"{px(i):.2f},{y(v):.2f}" for i, v in enumerate(base))
+    cells = []
+    for g in cells_src:
+        vals = g["series"][-n:]
+        line = " ".join(f"{px(i):.2f},{y(v):.2f}" for i, v in enumerate(vals))
+        tips = tips_attr([f"{g['label']}\n{d}　{pct(v, 0, False)} 異常活躍（全部成員 {pct(b, 0, False)}）"
+                          for d, v, b in zip(days, vals, base)])
+        mark = ""
+        if g.get("since") in days:
+            sx = px(days.index(g["since"]))
+            mark = f'<line class="axis" x1="{sx:.2f}" x2="{sx:.2f}" y1="0" y2="100"/>'
+        since = f"　{g['since'][5:]}{' 或更早' if g.get('open') else ' 起'}" if g.get("since") else ""
+        label = f"{g['label']}：{g['n']} 檔裡 {g['n_active']} 檔異常活躍，{att_mod.STAGES[g['stage']]}"
+        cells.append(
+            f'<div class="sp"><div class="sp-name">{_att_name(g)}</div>'
+            f'<div class="sp-plot" role="img" aria-label="{esc(label)}" data-tips="{tips}">'
+            f'<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">'
+            f'<polyline class="axis" fill="none" points="{base_line}"/>{mark}<polyline class="ln" points="{line}"/></svg>'
+            f'<i class="ts-dot {_direction(g)}" style="left:{(n - 0.5) / n * 100:.2f}%;top:{y(vals[-1]):.2f}%"></i>'
+            f'<i class="cross" hidden></i></div>'
+            f'<div class="sp-val"><b>{g["n_active"]}／{g["n"]} 檔</b>{esc(since)}</div></div>')
+    body = '<div class="sps wide">' + "".join(cells) + "</div>" + legend(
+        [("key", "這個產業或題材"), ("key axis", "全部成員"), ("key axis v", "整組開始明顯偏高的那天"),
+         ("ts-dot up", "近 4 週漲跌中位數為正"), ("ts-dot down", "為負")])
+    return figure("attrend", f"市場從什麼時候開始注意：最近 {n} 個交易日異常活躍的比例",
+                  f"每格的縱軸都是 0% 到 100%，橫軸從 {days[0][5:]} 到 {days[-1][5:]}；下面的數字是現在異常活躍的檔數與這一段的起點",
+                  body, "只畫明顯高於全部成員（或 4 週前明顯偏高）的產業與你追蹤的題材。")
+
+
 def build_all(cfg: Config, fp: FactPack, output: dict | None) -> dict[str, str]:
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
     out = {"scenarios": scenarios(output), "exposure": exposure(fp, cfg), "macro": macro(fp), "market": market(fp),
-           "holdings": holdings(fp, output), "screen": screen_matrix(fp, output), "picks": ""}
+           "holdings": holdings(fp, output), "screen": screen_matrix(fp, output), "picks": "",
+           "attention": attention(fp), "attrend": attention_trend(fp)}
     picks = [c for c in (output or {}).get("picks") or []]
     if picks:
         judged = [t.get("code") for t in output.get("targets") or []]

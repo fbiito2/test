@@ -67,6 +67,16 @@ screen:
   # 就沒有 macro 與 industry）：那一項整個不計，其餘權重等比例放大。
   weights: {macro: 0.4, industry: 0.2, momentum: 0.2, revenue: 0.2}
 
+# 市場關注度：資金是不是開始往某個產業或題材集中、從哪一天開始（報告的「市場關注度」一節）。
+# 只用篩選名單成員每天的成交金額，不另外收集資料。想追蹤的題材股名單寫在 groups.yaml。
+attention:
+  enabled: true
+  window_days: 252            # 每檔股票和自己過去幾個交易日比（約一年）
+  smooth_days: 5              # 成交金額占比先取幾日平均（越長越穩，但越晚反應）
+  hot_percentile: 0.9         # 平均占比排到自己過去一年的前 10% 就算「異常活躍」
+  min_days: 120               # 成交金額歷史不到這麼多個交易日的股票不判斷
+  new_days: 5                 # 「剛開始」：這幾個交易日內才開始異常活躍
+
 twse_tpex:
   min_interval_seconds: 1.0
 

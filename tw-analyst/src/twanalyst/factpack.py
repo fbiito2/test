@@ -10,7 +10,8 @@ build() 一次做完兩個階段（不篩選，只有固定追蹤標的與持股
   P 預測市場（Polymarket）         T 台股大盤                F 因子（篩選用的總經變數）
   I 產業概況（篩選名單內）         D 產業營收                J 過往判斷紀錄
   S 個別標的（價格、估值、營收）   K 篩選名次與因子敏感度    Q 持股部位    L 參考價位
-  X 曝險假設與歷史檢驗             E 即將發生的除權息        R PTT 討論熱度（預設關閉）"""
+  X 曝險假設與歷史檢驗             E 即將發生的除權息        R PTT 討論熱度（預設關閉）
+  A 市場關注度（產業、題材、個股的成交是否異常活躍）"""
 
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 
 from twanalyst import holdings as hold
-from twanalyst import journal, progress, screen, signals, store, universe
+from twanalyst import attention, journal, progress, screen, signals, store, universe
 from twanalyst.config import Config, Target
 from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
 from twanalyst.sensitivity import SensitivityResult, run as run_sensitivity
@@ -142,8 +143,10 @@ class FactPack:
     def prompt_stocks(self, view: dict | None) -> dict:
         """第二次呼叫 AI：第一次的結論、它引用過的全球事實、大盤與過往紀錄，加上逐檔事實。"""
         cited = cited_ids(view)
-        keep = {"market", "journal"}
-        facts = [f for f in self.facts if f.stage == "stock" or f.id in cited or f.cat in keep]
+        keep = {"market", "journal", "attention"}
+        # 逐檔列為相關的事實有些是第一階段就有的（例如所屬產業的營收）：一併給，stocks 裡的編號才對得到內容
+        related = {fid for t in self.targets for fid in t.get("related_fact_ids") or []}
+        facts = [f for f in self.facts if f.stage == "stock" or f.id in cited or f.id in related or f.cat in keep]
         slim = ("code", "name", "role", "kind", "industry", "base_rate", "base_rate_n", "last_date", "levels",
                 "related_fact_ids")
         scr = self.sections.get("screen") or {}
@@ -470,6 +473,27 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
         for d in prep.dropped:
             warnings.append(f"篩選沒有用到的因子：{d}")
 
+        # --- 市場關注度：哪些產業、題材的成交異常活躍，從哪一天開始 ---
+        if cfg.s("attention", "enabled", default=True):
+            att = attention.build(conn, cfg, prep)
+            warnings.extend(att.pop("warnings", []))
+            if att["ready"]:
+                att["id"] = add("A", "attention", attention.summary_text(att))
+                news = {n["key"]: n for n in sections["news"]}
+                for g in att["groups"]:
+                    text = attention.group_text(g, att)
+                    if g.get("theme") in news:
+                        g["news"] = {k: news[g["theme"]].get(k) for k in ("id", "label", "ratio", "recent_count_avg", "last_date")}
+                        text += f"。對應的新聞主題「{news[g['theme']]['label']}」的熱度見 {news[g['theme']]['id']}"
+                    g["id"] = add("A", "attention", text)
+                for g in att["industries"]:
+                    if g["stage"] != "normal":
+                        g["id"] = add("A", "attention", attention.group_text(g, att))
+                text = attention.new_text(att)
+                if text:
+                    att["new_id"] = add("A", "attention", text)
+            sections["attention"] = att
+
     # --- 產業營收（全體，以及年增最高與最低的產業） ---
     ind = signals.industry_revenue(conn, [])
     if ind:
@@ -592,6 +616,11 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
     n_factors = len((scr or {}).get("factors") or (prep.factor_stats if prep else []))
     disposals = store.active_disposals(conn, as_of.isoformat())
     held = {h.code: h for h in cfg.holdings}
+    att = sections.get("attention") or {}
+    att_stocks: dict = (att.get("stocks") or {}) if att.get("ready") else {}
+    att_groups = attention.groups_of(att)
+    att_industry = {g["label"]: g["id"] for g in att.get("industries") or [] if g.get("id")}
+    att_group_ids = {g["label"]: g["id"] for g in att.get("groups") or [] if g.get("id")}
 
     def add(prefix: str, cat: str, text: str, code: str | None = None) -> str:
         fid = ids.next(prefix)
@@ -679,6 +708,15 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
                       t.code)
             related.append(fid)
             row["disposal"] = d
+        # 市場關注度：成交異常活躍的、持股、在題材名單裡的各給一筆；其餘候選沒有這筆事實＝成交在平常範圍
+        a = att_stocks.get(t.code)
+        if a:
+            row["attention"] = {k: a.get(k) for k in ("pct", "active", "ratio", "since", "open")}
+            in_groups = att_groups.get(t.code, [])
+            if a.get("active") or role == "holding" or in_groups:
+                fid = add("A", "attention", attention.stock_text(tid, a, att, in_groups), t.code)
+                related.append(fid)
+                related.extend(att_group_ids[g] for g in in_groups if g in att_group_ids)
 
         if role == "holding":
             h, pos = held[t.code], pos_by.get(t.code)
@@ -758,6 +796,9 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
         for row in targets_meta:
             if row.get("industry") in have:
                 row["related_fact_ids"].append(have[row["industry"]])
+    for row in targets_meta:
+        if row.get("industry") in att_industry:
+            row["related_fact_ids"].append(att_industry[row["industry"]])
 
     # --- 曝險假設與歷史檢驗 ---
     results: list[SensitivityResult] = run_sensitivity(conn, cfg, series)

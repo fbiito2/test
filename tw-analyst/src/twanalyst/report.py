@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from twanalyst import holdings as hold
-from twanalyst import journal, progress, screen
+from twanalyst import attention, journal, progress, screen
 from twanalyst.config import Config
 from twanalyst.factpack import FactPack, fval, num, pct, pp, sig
 from twanalyst.journal import label_for
@@ -260,6 +260,124 @@ def holdings_section(cfg: Config, fp: FactPack, output: dict | None, judged: dic
     return out
 
 
+def fact_link(fid) -> str:
+    return f"[{fid}](#fact-{fid})" if fid else "—"
+
+
+def count_cell(k, n) -> str:
+    return "—" if k is None or n is None else f"{k}／{n} 檔"
+
+
+def rank_cell(v) -> str:
+    return f"{v * 100:.0f}" if finite(v) else "—"
+
+
+def share_cell(g: dict) -> str:
+    """這組股票占全部成員成交金額的比例，括號是 4 週前。"""
+    then = f"（4 週前 {attention.share_text(g['share_4w'])}）" if finite(g.get("share_4w")) else ""
+    return attention.share_text(g.get("share")) + then
+
+
+def stage_cell(g: dict | None) -> str:
+    if not g:
+        return "—"
+    return attention.STAGES.get(g.get("stage"), "—") if g.get("stage") else "檔數太少"
+
+
+def attention_stock_rows(att: dict, codes: list[str]) -> list[list[str]]:
+    rows = []
+    for c in codes:
+        r = att["stocks"].get(c) or {}
+        rows.append([f"{md(c)} {md(r.get('name', ''))}".strip(), md(r.get("industry") or "—"), f"{r['pct'] * 100:.0f}",
+                     f"{r['ratio']:.1f} 倍" if finite(r.get("ratio")) else "—",
+                     attention.since_text(r) if r.get("active") else "—", pct(r.get("ret_4w")), pct(r.get("ret_12w")),
+                     "處置股票" if r.get("disposed") else ""])
+    return rows
+
+
+def attention_section(fp: FactPack) -> list[str]:
+    """市場關注度：哪些產業、題材的成交異常活躍，從哪一天開始。舊報告的事實包沒有這一段，就不列。"""
+    att = fp.sections.get("attention") or {}
+    if not att:
+        return []
+    out = ["## 市場關注度（產業與題材）", ""]
+    if not att.get("ready"):
+        return out + [f"這次沒有算市場關注度：{md(att.get('reason') or '資料不足')}", ""]
+    st, base = att["settings"], att["base"]
+    then = (f"，4 週前（{att['ago']}）是 {pct(base['active_4w'], 0, False)}"
+            if att.get("ago") and finite(base.get("active_4w")) else "")
+    out += [f"資金是不是開始往某個產業或題材集中、從哪一天開始。每檔股票近 {st['smooth']} 日的成交金額占比"
+            f"（占篩選名單全部成員的成交金額），排到它自己過去 {st['window']} 個交易日的前 {(1 - st['hot']) * 100:.0f}% "
+            f"就算「異常活躍」。到 {att['as_of']}，可以判斷的 {base['n']} 檔裡有 {base['n_active']} 檔"
+            f"（{pct(base['active'], 0, False)}）異常活躍{then}；"
+            "一個產業或題材裡異常活躍的比例明顯高於這個數字，才算市場正在注意它。", ""]
+    out += chart("attention") + chart("attrend")
+
+    groups = att.get("groups") or []
+    marked = [g for g in att.get("industries") or [] if g.get("stage") != "normal"]
+    rest = [g for g in att.get("industries") or [] if g.get("stage") == "normal"]
+
+    def row(g: dict) -> list[str]:
+        f = g.get("first")
+        first = f"{md(f['code'])} {md(f['name'])}（{attention.since_text(f)}）" if f else "—"
+        return [("題材｜" if g["kind"] == "group" else "") + md(g["label"]), stage_cell(g),
+                count_cell(g["n_active"], g["n"]), count_cell(g.get("n_active_4w"), g.get("n_4w")),
+                attention.since_text(g), first, share_cell(g), rank_cell(g.get("share_pct")), pct(g.get("ret_4w")),
+                str(g["disposed"]) if g.get("disposed") else "—", fact_link(g.get("id"))]
+
+    if groups or marked:
+        out += [table(["產業／題材", "狀態", "異常活躍", "4 週前", "整組從何時", "最早的一檔", "占成交金額", "占比百分位",
+                       "近4週漲跌中位數", "處置股", "事實"], [row(g) for g in groups + marked]), ""]
+    if not marked:
+        out += ["目前沒有任何產業的異常活躍比例明顯高於全部成員。", ""]
+    if rest:
+        out += [f"<details><summary>其餘 {len(rest)} 個產業（在平常範圍）</summary>", "",
+                table(["產業", "異常活躍", "4 週前", "占成交金額", "占比百分位", "近4週漲跌中位數"],
+                      [[md(g["label"]), count_cell(g["n_active"], g["n"]), count_cell(g.get("n_active_4w"), g.get("n_4w")),
+                        share_cell(g), rank_cell(g.get("share_pct")), pct(g.get("ret_4w"))] for g in rest]), "", "</details>", ""]
+
+    stock_head = ["標的", "產業", "成交占比百分位", f"近{st['smooth']}日／近{attention.RATIO_DAYS}日", "從何時異常活躍",
+                  "近4週", "近12週", "備註"]
+    for g in groups:
+        out += [f"### 題材：{md(g['label'])}", ""]
+        lines = [f"你設定的 {g['n_listed']} 檔名單" + (f"（{md(g['note'])}）" if g.get("note") else "") + "。"]
+        if g.get("stage"):
+            lines.append(f"目前 {g['n']} 檔裡 {g['n_active']} 檔異常活躍，狀態：{stage_cell(g)}"
+                         + (f"，整組從 {attention.since_text(g)}明顯偏高" if g.get("since") else "") + "。")
+        else:
+            lines.append(f"在篩選名單內而且歷史夠長的只有 {g['n']} 檔，不到 {attention.MIN_GROUP} 檔，無法判斷整組的狀態。")
+        if g.get("news"):
+            n = g["news"]
+            lines.append(f"新聞主題「{md(n.get('label'))}」（GDELT）：近 7 天日均 {num(n.get('recent_count_avg'), 0)} 篇，"
+                         f"是前期的 {num(n.get('ratio'), 2)} 倍（資料至 {n.get('last_date') or '—'}，{fact_link(n.get('id'))}）。")
+        if g.get("missing"):
+            lines.append(f"名單裡 {len(g['missing'])} 檔不在篩選名單內或歷史不夠長，沒有納入：{'、'.join(md(c) for c in g['missing'])}。")
+        out += ["".join(lines), ""]
+        codes = sorted(g.get("codes") or [], key=lambda c: (not att["stocks"][c].get("active"),
+                                                            att["stocks"][c].get("since") or "", -att["stocks"][c]["pct"]))
+        if codes:
+            out += [table(stock_head, attention_stock_rows(att, codes)), ""]
+
+    if att.get("n_new"):
+        shown = att.get("new") or []
+        out += ["### 剛開始異常活躍的股票", "",
+                f"最近 {st['new_days']} 個交易日才開始異常活躍的有 {att['n_new']} 檔"
+                + (f"，列出成交金額放大倍數最高的 {len(shown)} 檔" if att["n_new"] > len(shown) else "")
+                + f"（{fact_link(att.get('new_id'))}）：", "", table(stock_head, attention_stock_rows(att, shown)), ""]
+
+    out += ["- 狀態：**高度關注**＝異常活躍的比例明顯高於全部成員，而且過半；**升溫中**＝明顯偏高，比 4 週前多；"
+            "**偏高**＝明顯偏高，但沒有比 4 週前多；**降溫中**＝4 週前明顯偏高，現在不是；其餘是平常。"
+            f"「明顯」指單尾二項檢定 p < {attention.P_ENTER}（把每檔當成各自獨立，只用來排除檔數太少時的巧合）。",
+            "- 「整組從何時」是這一段明顯偏高的起點，「最早的一檔」是目前異常活躍的成員裡最早開始的；"
+            f"中間短暫回落不算中斷，最多往回找 {attention.RUN_DAYS} 個交易日（再早就標「或更早」）。",
+            f"- 「占成交金額」是這組股票合計占篩選名單全部成員成交金額的比例（近 {st['smooth']} 日平均），"
+            f"「占比百分位」是這個比例排在這組自己過去 {st['window']} 個交易日的第幾百分位。"
+            "占比的百分位很高、異常活躍的檔數卻不多，代表資金集中在少數幾檔，不是整組一起動。",
+            "- 這是已經發生的成交情形，不是預測，也沒有驗證過它和之後的報酬有沒有關係。成交放大可能是買盤也可能是賣壓，"
+            f"要和漲跌一起看；{st['smooth']} 日平均會晚幾天才反應；只涵蓋成交金額前幾百檔，冷門股剛開始動的階段看不到。", ""]
+    return out
+
+
 def global_sections(output: dict, fp: FactPack) -> list[str]:
     out = ["## 全球情勢", "", md(output.get("global_summary"), True), "", "## 本週主要變化", ""]
     for i, c in enumerate(output.get("top_changes") or [], 1):
@@ -291,10 +409,22 @@ def global_sections(output: dict, fp: FactPack) -> list[str]:
                     for f in sorted(outlook, key=lambda f: (order.get(f.get("direction"), 9), -(f.get("confidence") or 0)))]
             out += [table(["因子", f"未來 {fp.horizon_weeks} 週的平均水準", "信心", "理由", "依據"], rows), ""]
         if tilts:
-            rows = [[md(t.get("industry")), STANCE.get(t.get("stance"), md(t.get("stance"))), prob_cell(t.get("confidence")),
-                     md(t.get("reason")), cite(t.get("fact_ids"))]
+            att = fp.sections.get("attention") or {}
+            seen = {g["label"]: g for g in att.get("industries") or []} if att.get("ready") else None
+
+            def noticed(ind) -> list[str]:
+                if seen is None:
+                    return []
+                g = seen.get(ind)
+                return [f"{stage_cell(g)}（{count_cell(g['n_active'], g['n'])}異常活躍）" if g else "—"]
+
+            rows = [[md(t.get("industry")), STANCE.get(t.get("stance"), md(t.get("stance"))), prob_cell(t.get("confidence"))]
+                    + noticed(t.get("industry")) + [md(t.get("reason")), cite(t.get("fact_ids"))]
                     for t in sorted(tilts, key=lambda t: (t.get("stance") != "favor", -(t.get("confidence") or 0)))]
-            out += [table(["產業", "看法", "信心", "理由", "依據"], rows), ""]
+            out += [table(["產業", "看法", "信心"] + (["市場關注度"] if seen is not None else []) + ["理由", "依據"], rows), ""]
+            if seen is not None:
+                out += ["「市場關注度」是程式依成交金額算的（見上面的「市場關注度」一節），不是 AI 的判斷："
+                        "看好而且已經高度關注的產業，利多可能已經反映在股價裡；看好但還在平常範圍的，代表市場還沒有明顯反應。", ""]
         else:
             out += ["AI 這次沒有特別看好或看壞的產業。", ""]
     return out
@@ -321,6 +451,8 @@ def detail_sections(fp: FactPack, output: dict, picks: list[str], judged: dict, 
             facts.append(f"收盤 {num(t['last_close'])}（{t.get('last_date', '—')}）")
         if t.get("screen_rank"):
             facts.append(f"篩選第 {t['screen_rank']} 名")
+        if (t.get("attention") or {}).get("active"):
+            facts.append(f"成交異常活躍（{attention.since_text(t['attention'])}）")
         out += ["｜".join(facts), "", md(j.get("thesis"), True), "", "**支持的證據**", ""]
         out += [f"- {md(e.get('point'))} {cite(e.get('fact_ids'))}" for e in j.get("evidence") or []]
         out += ["", "**反方證據**", ""]
@@ -494,6 +626,7 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
                     "全球情勢的判斷已完成；下面的候選沒有經過逐檔評估。排除問題後可重新執行 `twanalyst report`。", ""]
         out += picks_section(fp, scr, picks, judged, band)
         out += holdings_section(cfg, fp, output if has_stocks else None, judged)
+        out += attention_section(fp)
         if output:
             out += global_sections(output, fp)
         if has_stocks:

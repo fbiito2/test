@@ -20,6 +20,7 @@ _PLACEHOLDER = re.compile(r"<!-- chart:([a-z]+) -->\n?")
 # 標題開頭 → (段落代號, 上方導覽列顯示的短名稱)
 SECTIONS = [("⚠️", "check", "檢查未通過"), ("AI 摘要", "summary", "AI 摘要"), ("一句話總結", "summary", "總結"),
             ("本週推薦", "picks", "本週推薦"), ("本週候選", "picks", "本週候選"), ("我的持股", "holdings", "我的持股"),
+            ("市場關注度", "attention", "市場關注度"),
             ("全球情勢", "global", "全球情勢"), ("本週主要變化", "changes", "主要變化"), ("情境", "scenarios", "情境"),
             ("全球 →", "transmission", "傳導路徑"), ("因子展望", "outlook", "因子與產業"),
             ("逐檔說明", "details", "逐檔說明"), ("沒有推薦", "passed", "沒推薦的候選"), ("篩選過程", "screen", "篩選過程"),
@@ -32,12 +33,19 @@ SECTIONS = [("⚠️", "check", "檢查未通過"), ("AI 摘要", "summary", "AI
             ("資料狀態", "status", "資料狀態"), ("附錄", "facts", "事實清單"), ("資料來源", "sources", "資料來源")]
 
 # 頁首的圖表捷徑：(圖表名稱, 顯示的文字)，順序和圖在頁面裡出現的順序相同
-CHART_LINKS = [("picks", "推薦的機率"), ("holdings", "持股位置"), ("scenarios", "情境機率"), ("calls", "AI 機率與基準率"),
+CHART_LINKS = [("picks", "推薦的機率"), ("holdings", "持股位置"), ("attention", "市場關注度"),
+               ("attrend", "關注度走勢"), ("scenarios", "情境機率"), ("calls", "AI 機率與基準率"),
                ("screen", "篩選分數"), ("exposure", "敏感度矩陣"), ("macro", "3 年百分位"), ("market", "大盤與外資"),
                ("targets", "12 週走勢")]
 
+MIN_COL_EM = (7, 16)   # 文字欄的最小寬度上限：一般的欄 7em；內容很長的欄（訊息、題目）16em
+LONG_TEXT_EM = 24      # 最長的一格超過這個寬度就算「內容很長的欄」
+
 _NUM = re.compile(r"[+\-−]?\d[\d,]*(\.\d+)?(e[+\-]?\d+)?\s*(%|個百分點)?(\s*✓)?")
-_NOWRAP = re.compile(r"\d{4}-\d{2}-\d{2}([T ][\d:+\-]+)?(\s*~\s*\d{4}-\d{2}-\d{2})?|[A-Z]\d+")
+# 不換行的欄：日期（可以帶時間、區間，或「起」「或更早」）、事實編號、「8／11 檔」這種計數、四個字以內的標籤、
+# 百分比後面帶一小段括號說明（「4.44%（4 週前 2.13%）」）
+_NOWRAP = re.compile(r"\d{4}-\d{2}-\d{2}([T ][\d:+\-]+)?(\s*~\s*\d{4}-\d{2}-\d{2})?( 起| 或更早)?|[A-Z]\d+"
+                     r"|\d+／\d+ 檔|[\u4e00-\u9fff]{1,4}|[+\-−]?[\d.]+%(（[^（）]{1,12}）)?")
 
 
 def _raw_html(self, tokens, idx, options, env) -> str:
@@ -56,21 +64,25 @@ def _plain(s: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", s)).strip()
 
 
+def _text_width(s: str) -> float:
+    """一段文字排成一行大約多寬（單位 em）：中日韓文字與全形符號算 1，其餘算 0.55。"""
+    return sum(1.0 if ord(ch) >= 0x2E80 else 0.55 for ch in s)
+
+
 def _fix_table(m: re.Match) -> str:
-    """表格包進可以橫向捲動的容器；整欄都是數字的靠右對齊，整欄都是日期或事實編號的不換行。"""
+    """表格包進可以橫向捲動的容器；整欄都是數字的靠右對齊，整欄都是日期、事實編號、計數或短標籤的不換行。
+    其餘的文字欄給一個最小寬度（依內容長短，最多 MIN_COL_EM）：畫面窄的時候表格改成橫向捲動，文字欄不會被擠成一個字一行。"""
     t = m.group(0)
     rows = re.findall(r"<tr[^>]*>.*?</tr>", t, re.S)
     grid = [re.findall(r"<(t[dh])(\s[^>]*)?>(.*?)</\1>", r, re.S) for r in rows]
-    cls = []
+    cls, width = [], []
     for j in range(max((len(r) for r in grid), default=0)):
-        vals = [_plain(r[j][2]) for r in grid[1:] if j < len(r)]
-        vals = [v for v in vals if v not in ("", "—")]
-        if vals and all(_NUM.fullmatch(v) for v in vals):
-            cls.append("num")
-        elif vals and all(_NOWRAP.fullmatch(v) for v in vals):
-            cls.append("nw")
-        else:
-            cls.append("")
+        cells = [_plain(r[j][2]) for r in grid if j < len(r)]
+        vals = [v for v in cells[1:] if v not in ("", "—")]
+        cls.append("num" if vals and all(_NUM.fullmatch(v) for v in vals)
+                   else "nw" if vals and all(_NOWRAP.fullmatch(v) for v in vals) else "")
+        longest = max((_text_width(v) for v in cells), default=0.0)
+        width.append("" if cls[-1] else f"{min(longest, MIN_COL_EM[1] if longest > LONG_TEXT_EM else MIN_COL_EM[0]):.1f}em")
 
     def fix_row(rm: re.Match) -> str:
         k = -1
@@ -79,7 +91,11 @@ def _fix_table(m: re.Match) -> str:
             nonlocal k
             k += 1
             c = cls[k] if k < len(cls) else ""
-            return f'<{om.group(1)} class="{c}"{om.group(2) or ""}>' if c else om.group(0)
+            w = width[k] if k < len(width) else ""
+            rest = om.group(2) or ""
+            if c:
+                return f'<{om.group(1)} class="{c}"{rest}>'
+            return f'<{om.group(1)} style="min-width:{w}"{rest}>' if w and "style=" not in rest else om.group(0)
 
         return re.sub(r"<(t[dh])(\s[^>]*)?>", open_tag, rm.group(0))
 
@@ -216,6 +232,7 @@ blockquote{margin:0 0 16px;padding-left:14px;border-left:2px solid var(--line);c
 .sw.against{background:none;box-shadow:inset 0 0 0 2px var(--ink)}
 .key{width:16px;height:2px;background:var(--ink)}
 .key.axis{height:1px;background:var(--axis)}
+.key.v{width:1px;height:12px}
 
 .seg{display:flex;gap:2px;height:28px}
 .seg-part{flex:0 1 0;display:flex;align-items:center;border-radius:4px;background:var(--c);color:#fff;font-size:13px;font-weight:600;white-space:nowrap}
@@ -245,6 +262,7 @@ blockquote{margin:0 0 16px;padding-left:14px;border-left:2px solid var(--line);c
 .db-track .lv.add{margin-top:6px}
 .db-track .lv.trim{margin-top:-13px}
 .db-val b{display:inline-block;min-width:2.7em;margin-right:4px;text-align:end;color:var(--ink);font-weight:600}
+@media (min-width:601px){.db.att .db-row{grid-template-columns:minmax(0,13em) minmax(0,1fr) auto}}
 .db-axis,.pr-axis{min-height:18px;font-size:11px;color:var(--mute)}
 .db-axis .db-track,.pr-axis .pr-track{height:18px;background:none}
 .db-axis span,.pr-axis span{position:absolute;top:2px;transform:translateX(-50%);font-variant-numeric:tabular-nums}
@@ -258,6 +276,14 @@ blockquote{margin:0 0 16px;padding-left:14px;border-left:2px solid var(--line);c
 .pr-zone{top:3px;bottom:3px}
 .db-axis>div:not(.db-track),.pr-axis>div:not(.pr-track){display:none}
 .db-axis .db-track,.pr-axis .pr-track{grid-row:1}
+}
+/* 欄寬由外層決定、每一列（含刻度列）共用：各列的橫軸才會對齊，刻度也才對得到點的位置 */
+@supports (grid-template-columns:subgrid){
+.db,.pr{display:grid;grid-template-columns:minmax(0,11em) minmax(0,1fr) auto;column-gap:12px;font-size:14px}
+.pr{grid-template-columns:minmax(0,17em) minmax(0,1fr) 2.4em}
+.db.att{grid-template-columns:minmax(0,13em) minmax(0,1fr) auto}
+.db-row,.pr-row,.db.att .db-row{grid-column:1/-1;grid-template-columns:subgrid}
+@media (max-width:600px){.db,.pr,.db.att{grid-template-columns:minmax(0,1fr) auto}}
 }
 
 .ts-cap{margin:12px 0 4px;font-size:13px;color:var(--mute)}
@@ -278,6 +304,7 @@ blockquote{margin:0 0 16px;padding-left:14px;border-left:2px solid var(--line);c
 .ts-x .first{left:0;transform:none}.ts-x .last{right:0;transform:none}
 
 .sps{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:16px}
+.sps.wide{grid-template-columns:repeat(auto-fill,minmax(180px,1fr))}
 .sp-name{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sp-plot{--h:56px;margin:4px 0}
 .sp-val{font-size:13px;color:var(--mute);font-variant-numeric:tabular-nums}

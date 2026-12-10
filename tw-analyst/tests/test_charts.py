@@ -1,4 +1,4 @@
-"""網頁版週報：走勢序列、九張圖表、Markdown → HTML，以及 report／render 指令產生的 .html。全部離線。"""
+"""網頁版週報：走勢序列、十一張圖表、Markdown → HTML，以及 report／render 指令產生的 .html。全部離線。"""
 
 import json
 import re
@@ -8,16 +8,17 @@ import pytest
 
 from conftest import FakeFinMind, with_local
 from test_journal_e2e import AS_OF, END, _argv, fake_ai, full_report, legacy_output_for, populate, populate_universe
-from twanalyst import charts, cli, factpack, store, webpage
+from twanalyst import attention, charts, cli, factpack, store, webpage
 from twanalyst.factpack import Fact, FactPack
 from twanalyst.prices import price_series
 from twanalyst.report import md, render
 
-# 圖在頁面裡出現的順序（有全市場篩選、有持股、AI 彙整成功時九張都有）
-FIGURES = ["chart-picks", "chart-holdings", "chart-scenarios", "chart-calls", "chart-screen", "chart-exposure",
-           "chart-macro", "chart-market", "chart-targets"]
-DATA_FIGURES = FIGURES[5:]  # 只要有收集到的資料就畫得出來的四張
+# 圖在頁面裡出現的順序（有全市場篩選、有持股、有產業或題材的成交明顯偏高、AI 彙整成功時十一張都有）
+FIGURES = ["chart-picks", "chart-holdings", "chart-attention", "chart-attrend", "chart-scenarios", "chart-calls",
+           "chart-screen", "chart-exposure", "chart-macro", "chart-market", "chart-targets"]
+DATA_FIGURES = FIGURES[7:]  # 只要有收集到的資料就畫得出來的四張
 LEGACY_FIGURES = ["chart-scenarios", "chart-calls", *DATA_FIGURES]  # 改成全市場篩選之前的報告
+SURGE = "丁產業"  # 這個產業的成交在最後幾天放大：兩張市場關注度的圖都畫得出來
 HOLDINGS = 'holdings:\n  - {code: "2330", shares: 1000, cost: 90.0}\n  - {code: "3024", shares: 2000, cost: 80.0}\n'
 
 
@@ -314,7 +315,7 @@ def nav_links(html: str) -> list[str]:
 
 
 def test_figures_from_a_full_report(db, cfg):
-    populate_universe(db, cfg)
+    populate_universe(db, cfg, surge=SURGE)
     fp, out = full_report(db, with_local(cfg, "holdings", HOLDINGS))
     figs = charts.build_all(cfg, fp, out)
     assert set(figs) == {name[6:] for name in FIGURES} and all(figs.values())
@@ -345,16 +346,17 @@ def test_figures_from_a_full_report(db, cfg):
     html2 = webpage.build(render(cfg, fp2, out2, None, None, dry_run=False), figs2)
     assert Page(html2).figures == [f for f in FIGURES if f != "chart-holdings"] == nav_links(html2)
 
-    # dry-run：沒有 AI 輸出，剩下持股、程式篩出的候選與資料的四張
+    # dry-run：沒有 AI 輸出，剩下持股、市場關注度、程式篩出的候選與資料的四張
     dry = charts.build_all(cfg, fp, None)
     assert dry["scenarios"] == dry["calls"] == dry["picks"] == "" and "<th>推薦</th>" not in dry["screen"]
     dry_html = webpage.build(render(cfg, fp, None, None, None, dry_run=True), dry)
-    assert Page(dry_html).figures == ["chart-holdings", "chart-screen", *DATA_FIGURES] == nav_links(dry_html)  # 沒畫的圖不放捷徑
+    assert Page(dry_html).figures == ["chart-holdings", "chart-attention", "chart-attrend", "chart-screen",
+                                      *DATA_FIGURES] == nav_links(dry_html)  # 沒畫的圖不放捷徑
     assert '<nav class="figs"' not in webpage.build("# 標題\n\n## 段落\n\n內文\n")  # 沒有圖就沒有這一排
 
 
 def test_figures_for_reports_from_before_the_screen(db, cfg):
-    # 改成全市場篩選之前存下來的報告（輸出裡沒有 picks）：維持當時的六張圖與順序
+    # 改成全市場篩選之前存下來的報告（輸出裡沒有 picks）：維持當時的六張圖與順序；沒有篩選名單，市場關注度的圖也不畫
     fp = factpack.build(db, cfg, AS_OF)
     out = legacy_output_for(fp.to_prompt())
     figs = charts.build_all(cfg, fp, out)
@@ -389,11 +391,22 @@ def test_page_is_self_contained_and_structured():
     # 圖放在記號的位置；沒有對應圖表的記號直接拿掉；圖表自己的表格不經過表格處理
     assert html.index('<h2 id="scenarios">') < html.index('id="chart-scenarios"') < html.index('<div class="scroll"><table>')
     assert "<!-- chart:" not in html and '<table class="mx"></table>' in html
-    # 一般表格：可橫向捲動，數字欄靠右、日期欄不換行
+    # 一般表格：可橫向捲動，數字欄靠右；日期欄與四個字以內的標籤不換行
     assert html.count('<div class="scroll"><table>') == 1
     assert '<td class="num">47%</td>' in html and '<td class="num">+1.5 個百分點</td>' in html
-    assert '<td class="nw">2026-12-09</td>' in html and "<td>基本</td>" in html
+    assert '<td class="nw">2026-12-09</td>' in html and '<td class="nw">基本</td>' in html
     assert "<details><summary>警示（1）</summary>" in html and '<a id="fact-M1"></a>' in html and 'href="#fact-M1"' in html
+
+
+def test_text_columns_keep_a_minimum_width():
+    # 畫面窄的時候，會換行的文字欄不能被旁邊不換行的欄擠成一個字一行：依內容給最小寬度，表格改成橫向捲動
+    text = "\n".join(["# 標題", "", "## 段落", "", "| 名稱 | 說明 | 代號 | 數值 |", "|---|---|---|---|",
+                      "| 後量子密碼概念股 | " + "很長的說明" * 12 + " | ab | 1 |", "| 短 | 短 | abcdef | 2 |"])
+    html = webpage.build(text)
+    assert '<th style="min-width:7.0em">名稱</th>' in html and '<td style="min-width:7.0em">後量子密碼概念股</td>' in html
+    assert html.count('style="min-width:16.0em"') == 3                      # 內容很長的欄（表頭＋兩列）可以寬一點
+    assert html.count('style="min-width:3.3em"') == 3                       # 本來就短的欄：不超過內容本身的寬度
+    assert '<td class="num">1</td>' in html and html.count("min-width:") == 9 + webpage.PAGE.count("min-width:")
 
 
 def test_page_shows_unexpected_html_as_text():
@@ -411,6 +424,23 @@ def test_page_shows_unexpected_html_as_text():
     assert "<figure></figure>" not in html  # 記號和別的 HTML 寫在同一行時，整行都當成文字
 
 
+def attention_data(cfg, name: str) -> dict:
+    """最小的一份市場關注度資料：一個高度關注的題材（兩張圖都畫得出來），題材、產業、公司都叫 name。"""
+    since = {"since": "2026-12-09", "open": False}
+    group = {"key": "g", "label": name, "kind": "group", "n_listed": 4, "n": 3, "n_active": 2, "active": 2 / 3, "n_4w": 3,
+             "n_active_4w": 0, "active_4w": 0.0, "p": 0.01, "series": [0.0, 2 / 3], "share": 0.3, "share_4w": 0.1,
+             "share_pct": 0.9, "ret_4w": 0.1, "up_4w": 2 / 3, "disposed": 1, "stage": "hot", **since,
+             "first": {"code": "2330", "name": name, **since}, "codes": ["2330"], "missing": [name], "note": name,
+             "theme": "", "id": "A2"}
+    stock = {"pct": 0.95, "active": True, "ratio": 2.0, **since, "new": True, "name": name, "industry": name,
+             "ret_4w": 0.1, "ret_12w": 0.2, "disposed": True}
+    return {"ready": True, "as_of": "2026-12-09", "ago": "2026-11-11", "days": ["2026-12-08", "2026-12-09"],
+            "settings": attention.settings(cfg), "base": {"n": 3, "n_active": 2, "active": 0.2, "active_4w": 0.1,
+                                                          "series": [0.1, 0.2]},
+            "industries": [], "groups": [group], "stocks": {"2330": stock}, "new": ["2330"], "n_new": 1, "warnings": [],
+            "id": "A1", "new_id": "A3"}
+
+
 def test_hostile_names_stay_text_in_charts(cfg):
     evil = '<img src=x onerror=alert(1)>"\'&'
     fp = small_fp(
@@ -424,13 +454,14 @@ def test_hostile_names_stay_text_in_charts(cfg):
                 "chg_1w": 0.1, "chg_4w": 0.2, "z_1w": 0.5, "pct_rank_3y": 0.95}],
         sensitivity=[sens("2330", "nasdaq", 1, 0.02, 3.0, "支持") | {"factor_label": evil}],
         charts={"market": {"index": {"key": "taiex", "label": evil, "points": [["2026-12-08", 1.0], ["2026-12-09", 2.0]]}},
-                "targets": {"2330": {"full": True, "points": [["2026-09-09", 100.0], ["2026-12-09", 110.0]]}}})
+                "targets": {"2330": {"full": True, "points": [["2026-09-09", 100.0], ["2026-12-09", 110.0]]}}},
+        attention=attention_data(cfg, evil))
     fp.targets = [{"code": "2330", "name": evil, "base_rate": 0.5}, {"code": "2317", "name": evil, "base_rate": 0.5}]
     out = {"scenarios": [{"name": "base", "probability": 1.0}], "picks": ["2330"],
            "targets": [{"code": "2330", "prob_up_4w": 0.6}, {"code": "2317", "prob_up_4w": 0.4}],
            "holdings": [{"code": "2330", "action": evil, "add_level": "ma20", "trim_level": "low_12w"}]}
     figs = charts.build_all(cfg, fp, out)
-    assert set(figs) == {name[6:] for name in FIGURES} and all(figs.values())  # 九張圖都有畫到這個名稱
+    assert set(figs) == {name[6:] for name in FIGURES} and all(figs.values())  # 十一張圖都有畫到這個名稱
     html = "".join(figs.values())
     page = Page(html)
     assert "img" not in page.tags and page.values("onerror") == [] and "<img" not in html
@@ -460,8 +491,9 @@ def offline_cli(monkeypatch) -> FakeFinMind:
 def test_cli_writes_html_and_render_rebuilds_it(cfg, monkeypatch, capsys):
     seeded(cfg)
     offline_cli(monkeypatch)
-    dry_figures = ["chart-screen", *DATA_FIGURES]
-    ai_figures = [f for f in FIGURES if f != "chart-holdings"]  # 沒有設定持股
+    # 沒有設定持股；合成的名單裡沒有哪個產業的成交特別放大：關注度只有比較圖（補上平常的產業當對照），沒有走勢圖
+    dry_figures = ["chart-attention", "chart-screen", *DATA_FIGURES]
+    ai_figures = [f for f in FIGURES if f not in ("chart-holdings", "chart-attrend")]
 
     assert cli.main(_argv(cfg, "report", "--dry-run")) == 0
     dry = cfg.reports_dir / "2026-12-09-dryrun.html"

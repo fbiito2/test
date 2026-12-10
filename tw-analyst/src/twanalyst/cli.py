@@ -1,4 +1,4 @@
-"""命令列介面：twanalyst collect | factpack | report | render | score | status | db-copy | backup | schedule"""
+"""命令列介面：twanalyst collect | factpack | report | render | attention | score | status | db-copy | backup | schedule"""
 
 from __future__ import annotations
 
@@ -276,6 +276,36 @@ def cmd_render(args) -> int:
     return 0 if html_path else 1
 
 
+def cmd_attention(args) -> int:
+    """印出市場關注度：哪些產業、題材的成交異常活躍，從哪一天開始。不產生報告、不呼叫 AI。"""
+    from twanalyst import attention, screen
+
+    cfg, conn = _setup(args)
+    att = attention.build(conn, cfg, screen.prepare(conn, cfg, taipei_today()))
+    for w in att.get("warnings") or []:
+        print(f"[警示] {w}", file=sys.stderr)
+    if not att["ready"]:
+        print(f"沒有算市場關注度：{att['reason']}", file=sys.stderr)
+        return 1
+    print(attention.summary_text(att))
+    smooth = att["settings"]["smooth"]
+    for g in att["groups"]:
+        print("\n" + attention.group_text(g, att))
+        for c in g["codes"]:
+            r = att["stocks"][c]
+            state = f"異常活躍（{attention.since_text(r)}）" if r["active"] else "平常"
+            ratio = (f"，近 {smooth} 日成交金額是近 {attention.RATIO_DAYS} 日平均的 {r['ratio']:.1f} 倍"
+                     if r.get("ratio") is not None else "")
+            print(f"  {c} {r.get('name', '')}：第 {r['pct'] * 100:.0f} 百分位，{state}{ratio}")
+    marked = [g for g in att["industries"] if g["stage"] != "normal"]
+    print("\n" + ("\n".join(attention.group_text(g, att) for g in marked) if marked
+                  else "目前沒有任何產業的異常活躍比例明顯高於全部成員。"))
+    fresh = attention.new_text(att, attention.NEW_LIST)
+    if fresh:
+        print("\n" + fresh)
+    return 0
+
+
 def cmd_score(args) -> int:
     cfg, conn = _setup(args)
     scored = journal.score_pending(conn)
@@ -461,6 +491,9 @@ def build_parser() -> argparse.ArgumentParser:
     rd = sub.add_parser("render", help="用資料庫裡存的報告重新產生網頁版（含圖表），不呼叫 AI")
     rd.add_argument("--id", type=int, help="報告編號（預設為最近一份 AI 彙整成功的報告）")
     rd.set_defaults(func=cmd_render)
+
+    at = sub.add_parser("attention", help="列出成交異常活躍的產業與題材、從哪一天開始（不產生報告、不呼叫 AI）")
+    at.set_defaults(func=cmd_attention)
 
     s = sub.add_parser("score", help="驗證到期的判斷")
     s.set_defaults(func=cmd_score)
