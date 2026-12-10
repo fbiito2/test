@@ -36,6 +36,9 @@ class FakeHttp:
         what = self.plan.get(key, "ok")
         if what == "throttle":
             raise HttpError(url, 429, "Please limit requests to one every 5 seconds")
+        if what == "timeout":  # 2026-12-10 在雲端環境實際收到的訊息
+            raise HttpError(url, None, "連線失敗：ReadTimeout: HTTPSConnectionPool(host='api.gdeltproject.org', "
+                                       "port=443): Read timed out. (read timeout=10)")
         if what == "invalid":
             return Resp("Your query was too short or too long.", "text/html; charset=utf-8")
         if params["mode"] == "timelinevolraw":
@@ -71,3 +74,12 @@ def test_other_errors_do_not_stop_collection(cfg, conn):
     http, logs, err = run(cfg, conn, {keys[0]: "invalid", keys[1]: "invalid", keys[2]: "throttle"})
     assert {k for k, _ in http.calls} == set(keys)  # 每個主題都有嘗試
     assert len(err.errors) == 3 and "查詢無效" in err.errors[0]
+
+
+def test_throttle_and_timeout_messages_are_short(cfg, conn):
+    keys = [t.key for t in cfg.themes]
+    http, logs, err = run(cfg, conn, {keys[0]: "timeout", keys[1]: "throttle"})
+    assert err.errors[0] == f"{keys[0]}: 沒有回應（ReadTimeout）"
+    assert err.errors[1] == f"{keys[1]}: HTTP 429（GDELT 限流）"
+    assert "略過" in err.errors[2]  # 沒有回應也算被限流：連續 2 個主題就停止
+    assert [k for k, _ in http.calls] == [keys[0], keys[1]]

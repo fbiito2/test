@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 
 from twanalyst import store
@@ -39,6 +40,18 @@ def _request(ctx: Context, query: str, mode: str, **extra) -> dict:
     if not resp.content.strip():
         return {}
     return load_json_tolerant(resp.content)
+
+
+def short_reason(e: Exception) -> str:
+    """429 的回應內文是一長串固定說明、連線失敗的訊息是一長串 urllib3 細節：只留重點，
+    避免塞滿報告的資料狀態表與事實包。"""
+    if isinstance(e, HttpError):
+        if e.status == 429:
+            return "HTTP 429（GDELT 限流）"
+        if e.status is None:
+            m = re.match(r"連線失敗：(\w+)", e.message)
+            return f"沒有回應（{m.group(1)}）" if m else "沒有回應"
+    return str(e)[:300]
 
 
 def complete_days(points: list[dict], today_utc: datetime) -> list[dict]:
@@ -111,8 +124,7 @@ def collect(ctx: Context) -> int:
             throttled = 0
         except Exception as e:
             ctx.conn.rollback()
-            # 429 的回應內文是一長串固定說明，只留重點，避免塞滿報告的資料狀態表與事實包
-            why = "HTTP 429（GDELT 限流）" if isinstance(e, HttpError) and e.status == 429 else str(e)[:300]
+            why = short_reason(e)
             errors.append(f"{th.key}: {why}")
             ctx.log(f"  GDELT {th.key} 失敗：{why}")
             throttled = throttled + 1 if isinstance(e, HttpError) and e.status in (429, None) else 0
