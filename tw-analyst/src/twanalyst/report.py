@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from twanalyst import progress
 from twanalyst.config import Config
 from twanalyst.factpack import FactPack, num, pct, pp, sig
@@ -19,9 +21,49 @@ DIRECTION = {"positive": "正面", "negative": "負面", "mixed": "方向不一"
 CONFIDENCE = {"low": "低", "medium": "中", "high": "高"}
 
 
+# _ 夾在兩個字母或數字之間（例如 TWANALYST_MODEL）不會變成強調，不跳脫，原始檔比較好讀
+_MD_INLINE = re.compile(r"[\\`*\[\]<>~]|(?<![^\W_])_|_(?![^\W_])")
+_MD_LINE_START = re.compile(r"^([#>+=-]|\d+[.)])", re.M)
+_FACT_ID = re.compile(r"[A-Z]\d+")
+
+
+def md(x, keep_lines: bool = False) -> str:
+    """把不是本模組寫的文字（外部資料、設定檔、AI 輸出）放進 Markdown 前先跳脫。
+
+    跳脫 \\ ` * _ [ ] < > ~：避免 ] 截斷連結、< 被當成 HTML、* 和 _ 變成強調。| 交給 table() 處理。
+    預設把換行與連續空白收成一個空格（清單項目、表格儲存格、標題用）。
+    keep_lines=True 保留換行（段落用），並跳脫行首的 # > - + = 和「1.」，避免變成標題、引言或清單。
+    """
+    s = "" if x is None else str(x)
+    if keep_lines:
+        s = "\n".join(line.strip() for line in s.splitlines())
+    else:
+        s = " ".join(s.split())
+    s = _MD_INLINE.sub(lambda m: "\\" + m.group(0), s)
+    if keep_lines:
+        s = _MD_LINE_START.sub(lambda m: m.group(1)[:-1] + "\\" + m.group(1)[-1], s)
+    return s
+
+
+def md_url(u) -> str | None:
+    """連結網址：只接受 http(s)，用 <...> 包住，空白與 < > \\ 改成百分比編碼；其他回傳 None（不做成連結）。"""
+    s = "" if u is None else str(u).strip()
+    if not re.match(r"https?://", s, re.I):
+        return None
+    return "<" + re.sub(r"\s", "%20", s).replace("<", "%3C").replace(">", "%3E").replace("\\", "%5C") + ">"
+
+
 def cite(fids) -> str:
+    """AI 引用的事實編號做成頁內連結；格式不對的編號（例如夾帶網址）只當文字顯示。"""
     fids = list(fids or [])
-    return "〔" + "、".join(f"[{f}](#fact-{f})" for f in fids) + "〕" if fids else ""
+    links = [f"[{f}](#fact-{f})" if _FACT_ID.fullmatch(str(f)) else md(f) for f in fids]
+    return "〔" + "、".join(links) + "〕" if fids else ""
+
+
+def headline_line(h: dict) -> str:
+    url = md_url(h.get("url"))
+    title = md(h.get("title"))
+    return f"- [{h['id']}] {h['date']} {md(h.get('domain'))}：" + (f"[{title}]({url})" if url else title)
 
 
 def table(headers: list[str], rows: list[list[str]]) -> str:
@@ -50,25 +92,27 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
 
     if validation and validation.errors:
         out += ["## ⚠️ AI 輸出檢查未通過", "", "以下問題代表這份報告的 AI 段落可能不可靠：", ""]
-        out += [f"- {e}" for e in validation.errors] + [""]
+        out += [f"- {md(e)}" for e in validation.errors] + [""]
 
     if output:
-        out += ["## 一句話總結", "", output.get("headline", ""), "", "## 全球情勢", "", output.get("global_summary", ""), ""]
+        out += ["## 一句話總結", "", md(output.get("headline"), True), "",
+                "## 全球情勢", "", md(output.get("global_summary"), True), ""]
         out += ["## 本週主要變化", ""]
         for i, c in enumerate(output.get("top_changes") or [], 1):
-            out += [f"### {i}. {c.get('title', '')}", "", c.get("detail", "") + " " + cite(c.get("fact_ids")), "",
-                    f"**對台股的意義：** {c.get('taiwan_impact', '')}", ""]
+            out += [f"### {i}. {md(c.get('title'))}", "", md(c.get("detail"), True) + " " + cite(c.get("fact_ids")), "",
+                    f"**對台股的意義：** {md(c.get('taiwan_impact'))}", ""]
         out += ["## 情境", ""]
         rows = []
         for s in sorted(output.get("scenarios") or [], key=lambda s: ["base", "bull", "bear"].index(s.get("name"))
                         if s.get("name") in ("base", "bull", "bear") else 9):
-            rows.append([SCENARIO_NAMES.get(s.get("name"), s.get("name")), pct(s.get("probability"), 0, False),
-                         s.get("description", ""), "；".join(s.get("triggers") or []), cite(s.get("fact_ids"))])
+            rows.append([md(SCENARIO_NAMES.get(s.get("name"), s.get("name"))), pct(s.get("probability"), 0, False),
+                         md(s.get("description")), "；".join(md(x) for x in s.get("triggers") or []), cite(s.get("fact_ids"))])
         out += [table(["情境", "機率", "描述", "觀察指標", "依據"], rows), ""]
         out += ["## 全球 → 台股 傳導路徑", ""]
-        rows = [[t.get("driver", ""), t.get("channel", ""),
-                 "、".join(f"{c} {names.get(c, '')}" for c in t.get("affected_codes") or []),
-                 DIRECTION.get(t.get("direction"), t.get("direction")), CONFIDENCE.get(t.get("confidence"), t.get("confidence")),
+        rows = [[md(t.get("driver")), md(t.get("channel")),
+                 "、".join(f"{md(c)} {md(names.get(c, ''))}" for c in t.get("affected_codes") or []),
+                 md(DIRECTION.get(t.get("direction"), t.get("direction"))),
+                 md(CONFIDENCE.get(t.get("confidence"), t.get("confidence"))),
                  cite(t.get("fact_ids"))] for t in output.get("transmission") or []]
         out += [table(["驅動因素", "傳導變數與機制", "影響標的", "方向", "信心", "依據"], rows), ""]
 
@@ -78,26 +122,28 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
         for t in output.get("targets") or []:
             code, p = t.get("code"), t.get("prob_up_4w")
             b = base.get(code, {}).get("base_rate")
-            rows.append([f"{code} {names.get(code, '')}", num(p, 2), num(b, 2) if finite(b) else "—",
+            thesis = t.get("thesis") or ""
+            rows.append([f"{md(code)} {md(names.get(code, ''))}", num(p, 2), num(b, 2) if finite(b) else "—",
                          label_for(p, band) if isinstance(p, (int, float)) else "—",
-                         (t.get("thesis") or "")[:80] + ("…" if len(t.get("thesis") or "") > 80 else "")])
+                         md(thesis[:80]) + ("…" if len(thesis) > 80 else "")])
         out += [table(["標的", "機率", "基準率", "標籤", "核心看法"], rows), "",
                 f"標籤規則：機率 ≥ {band[1]:.2f} 為偏多、≤ {band[0]:.2f} 為偏空，其餘為中性（不列入命中率）。", ""]
         for t in output.get("targets") or []:
             code = t.get("code")
-            out += [f"### {code} {names.get(code, '')}", "", t.get("thesis", ""), "", "**支持的證據**", ""]
-            out += [f"- {e.get('point', '')} {cite(e.get('fact_ids'))}" for e in t.get("evidence") or []]
+            out += [f"### {md(code)} {md(names.get(code, ''))}", "", md(t.get("thesis"), True), "", "**支持的證據**", ""]
+            out += [f"- {md(e.get('point'))} {cite(e.get('fact_ids'))}" for e in t.get("evidence") or []]
             out += ["", "**反方證據**", ""]
-            out += [f"- {e.get('point', '')} {cite(e.get('fact_ids'))}" for e in t.get("counter_evidence") or []]
-            out += ["", f"**失效條件：** {t.get('invalidation', '')}", ""]
+            out += [f"- {md(e.get('point'))} {cite(e.get('fact_ids'))}" for e in t.get("counter_evidence") or []]
+            out += ["", f"**失效條件：** {md(t.get('invalidation'))}", ""]
             if t.get("watch_next"):
-                out += ["**接下來觀察：** " + "；".join(t["watch_next"]), ""]
+                out += ["**接下來觀察：** " + "；".join(md(w) for w in t["watch_next"]), ""]
         if output.get("sensitivity_notes"):
-            out += ["## AI 對歷史檢驗的說明", "", output["sensitivity_notes"], ""]
+            out += ["## AI 對歷史檢驗的說明", "", md(output["sensitivity_notes"], True), ""]
         if output.get("data_gaps"):
-            out += ["## AI 指出的資料缺口", ""] + [f"- {g}" for g in output["data_gaps"]] + [""]
+            out += ["## AI 指出的資料缺口", ""] + [f"- {md(g)}" for g in output["data_gaps"]] + [""]
     elif error:
-        out += ["## AI 摘要", "", f"**AI 彙整失敗：** {error}", "", "以下只有資料段落；排除問題後可重新執行 `twanalyst report`。", ""]
+        out += ["## AI 摘要", "", f"**AI 彙整失敗：** {md(error)}", "",
+                "以下只有資料段落；排除問題後可重新執行 `twanalyst report`。", ""]
     else:
         out += ["## AI 摘要", "", "（dry-run：未呼叫 AI，本段從缺。）", ""]
 
@@ -108,9 +154,9 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
             "β 的單位跟著因子走（例如每億元、每點），不同因子之間不能比大小；"
             "「1σ影響」＝因子週變化一個標準差時，同週報酬平均差多少（β × 標準差），可以跨因子比較。", ""]
     arrow = {1: "↑", -1: "↓", 0: "?"}
-    rows = [[f"{r['code']} {names.get(r['code'], '')}", r["factor_label"], arrow[r["sign"]],
+    rows = [[f"{md(r['code'])} {md(names.get(r['code'], ''))}", md(r["factor_label"]), arrow[r["sign"]],
              sig(r["beta"]), pct(r.get("effect_1sd")), num(r["t"], 1, True), num(r["corr"], 2, True), r["n"],
-             r["verdict"], f"[{r['id']}](#fact-{r['id']})"] for r in s.get("sensitivity", [])]
+             md(r["verdict"]), f"[{r['id']}](#fact-{r['id']})"] for r in s.get("sensitivity", [])]
     out += [table(["標的", "因子", "假設", "β", "1σ影響", "t", "相關", "週數", "結果", "事實"], rows), ""]
 
     out += ["## 總經與風險指標", ""]
@@ -119,46 +165,47 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
         if m["freq"] == "daily":
             chg1 = pct(m["chg_1w"], 2) if m["transform"] == "pct" else num(m["chg_1w"], 2, True)
             chg4 = pct(m["chg_4w"], 2) if m["transform"] == "pct" else num(m["chg_4w"], 2, True)
-            rows.append([m["label"], num(m["last"], 2), m["last_date"], chg1, chg4, num(m["z_1w"], 1, True),
+            rows.append([md(m["label"]), num(m["last"], 2), m["last_date"], chg1, chg4, num(m["z_1w"], 1, True),
                          pct(m["pct_rank_3y"], 0, False), f"[{m['id']}](#fact-{m['id']})"])
         else:
             chg1 = pct(m["chg_1m"], 2) if m["transform"] == "pct" else num(m["chg_1m"], 2, True)
             chg12 = pct(m["chg_12m"], 2) if m["transform"] == "pct" else num(m["chg_12m"], 2, True)
-            rows.append([m["label"], num(m["last"], 2), m["period"], f"月 {chg1}", f"年 {chg12}", "—", "—",
+            rows.append([md(m["label"]), num(m["last"], 2), m["period"], f"月 {chg1}", f"年 {chg12}", "—", "—",
                          f"[{m['id']}](#fact-{m['id']})"])
     for r in s.get("risk", []):
         if "last_date" in r:
-            rows.append([r["label"], num(r["last"], 1), r["last_date"], num(r["chg_1w"], 1, True), num(r["chg_4w"], 1, True),
-                         num(r["z_1w"], 1, True), pct(r["pct_rank_3y"], 0, False), f"[{r['id']}](#fact-{r['id']})"])
+            rows.append([md(r["label"]), num(r["last"], 1), r["last_date"], num(r["chg_1w"], 1, True),
+                         num(r["chg_4w"], 1, True), num(r["z_1w"], 1, True), pct(r["pct_rank_3y"], 0, False),
+                         f"[{r['id']}](#fact-{r['id']})"])
         else:
-            rows.append([r["label"], num(r["last"], 3), r["period"], f"月 {pct(r['chg_1m'])}", "—", "—",
+            rows.append([md(r["label"]), num(r["last"], 3), r["period"], f"月 {pct(r['chg_1m'])}", "—", "—",
                          pct(r.get("pct_rank_3y"), 0, False), f"[{r['id']}](#fact-{r['id']})"])
     out += [table(["指標", "最新", "日期", "1週/月", "4週/年", "z", "3年百分位", "事實"], rows), ""]
 
     out += ["## 全球新聞主題（GDELT）", ""]
-    rows = [[n["label"], f"{n['recent_count_avg']:,.0f}", num(n["ratio"], 2), num(n["z"], 1, True),
+    rows = [[md(n["label"]), f"{n['recent_count_avg']:,.0f}", num(n["ratio"], 2), num(n["z"], 1, True),
              num(n["tone_recent"], 2, True), num(n["tone_base"], 2, True), n["last_date"], f"[{n['id']}](#fact-{n['id']})"]
             for n in s.get("news", [])]
     out += [table(["主題", "近7天日均篇數", "熱度倍數", "z", "語氣", "前期語氣", "資料至", "事實"], rows), ""]
     if s.get("headlines"):
         out += ["<details><summary>代表性標題</summary>", ""]
-        out += [f"- [{h['id']}] {h['date']} {h['domain']}：[{h['title']}]({h['url']})" for h in s["headlines"]]
+        out += [headline_line(h) for h in s["headlines"]]
         out += ["", "</details>", ""]
 
     if s.get("pm"):
         out += ["## 預測市場（Polymarket）", ""]
-        rows = [[m["question"], pct(m["prob_yes"], 1, False), pp(m["chg_1w"]), m["end_date"] or "—", num(m["volume"], 0),
-                 f"[{m['id']}](#fact-{m['id']})"] for m in s["pm"]]
+        rows = [[md(m["question"]), pct(m["prob_yes"], 1, False), pp(m["chg_1w"]), md(m["end_date"] or "—"),
+                 num(m["volume"], 0), f"[{m['id']}](#fact-{m['id']})"] for m in s["pm"]]
         out += [table(["市場", "Yes 機率", "1週變化", "到期", "累計成交量", "事實"], rows), ""]
 
     out += ["## 台股大盤", ""]
-    out += [f"- {f.text} [{f.id}](#fact-{f.id})" for f in fp.facts if f.cat == "market"] or ["- （沒有資料）"]
+    out += [f"- {md(f.text)} [{f.id}](#fact-{f.id})" for f in fp.facts if f.cat == "market"] or ["- （沒有資料）"]
     out += [""]
 
     out += ["## 觀察標的資料", ""]
     rows = []
     for t in s.get("targets", []):
-        rows.append([f"{t['code']} {t['name']}", num(t.get("last_close")), t.get("last_date", "—"),
+        rows.append([f"{md(t['code'])} {md(t['name'])}", num(t.get("last_close")), t.get("last_date", "—"),
                      pct(t.get("ret_1w")), pct(t.get("ret_4w")), pct(t.get("ret_12w")), pp(t.get("rel_4w")),
                      num(t.get("pe")), num(t.get("dividend_yield")), num(t.get("rev_yoy"), 1, True),
                      pct(t.get("base_rate"), 0, False)])
@@ -168,13 +215,14 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
     ind = s.get("industry") or {}
     if ind.get("items"):
         out += [f"## 產業月營收（{ind['ym']}）", ""]
-        rows = [[i["industry"], pct(i["yoy"]), pct(i["prev_yoy"]), i["n"], f"[{i['id']}](#fact-{i['id']})"] for i in ind["items"]]
+        rows = [[md(i["industry"]), pct(i["yoy"]), pct(i["prev_yoy"]), i["n"], f"[{i['id']}](#fact-{i['id']})"]
+                for i in ind["items"]]
         if ind.get("total"):
             rows.insert(0, ["全體上市櫃", pct(ind["total"]["yoy"]), "—", ind["total"]["n"],
                             f"[{ind['total']['id']}](#fact-{ind['total']['id']})"])
         out += [table(["產業", "年增", "上月年增", "家數", "事實"], rows), ""]
 
-    events = [f"- {f.text} [{f.id}](#fact-{f.id})" for f in fp.facts if f.cat == "event"]
+    events = [f"- {md(f.text)} [{f.id}](#fact-{f.id})" for f in fp.facts if f.cat == "event"]
     if events:
         out += ["## 即將除權息", ""] + events + [""]
 
@@ -195,7 +243,7 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
     out += [""]
 
     out += ["## 資料狀態與警示", ""]
-    rows = [[st["source"], st["last_status"], st["last_run"] or "—", st["last_ok"] or "—", st["message"] or ""]
+    rows = [[st["source"], st["last_status"], st["last_run"] or "—", st["last_ok"] or "—", md(st["message"])]
             for st in fp.source_status]
     out += [table(["來源", "最近狀態", "最近執行", "最近成功", "訊息"], rows), ""]
     prog = s.get("progress")
@@ -204,10 +252,11 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
         out += [f"- {n}" for n in progress.notes(prog)] + [""]
     warns = list(fp.warnings) + (validation.warnings if validation else [])
     if warns:
-        out += ["<details><summary>警示（" + str(len(warns)) + "）</summary>", ""] + [f"- {w}" for w in warns] + ["", "</details>", ""]
+        out += ["<details><summary>警示（" + str(len(warns)) + "）</summary>", ""] + [f"- {md(w)}" for w in warns]
+        out += ["", "</details>", ""]
 
     out += ["## 附錄：事實清單", ""]
-    out += [f"- <a id=\"fact-{f.id}\"></a>**{f.id}** {f.text}" for f in fp.facts]
+    out += [f"- <a id=\"fact-{f.id}\"></a>**{f.id}** {md(f.text)}" for f in fp.facts]
     out += ["", "## 資料來源與授權", "",
             "- 臺灣證券交易所 OpenAPI、證券櫃檯買賣中心 OpenAPI（依政府資料開放授權條款使用，資料來源：臺灣證券交易所、證券櫃檯買賣中心）",
             "- FRED, Federal Reserve Bank of St. Louis",
