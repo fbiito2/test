@@ -1,0 +1,35 @@
+[
+ {
+  "Date": "1151210",
+  "SecuritiesCompanyCode": "1240",
+  "CompanyName": "茂生農經股份有限公司",
+  "CompanyAbbreviation": "茂生農經",
+  "SecuritiesIndustryCode": "33",
+  "DateOfIncorporation": "19670218",
+  "DateOfListing": "20180808",
+  "ParValueOfCommonStock": "新台幣                 10.0000元",
+  "Paidin.Capital.NTDollars": "464439920"
+ },
+ {
+  "Date": "1151210",
+  "SecuritiesCompanyCode": "6488",
+  "CompanyName": "環球晶圓股份有限公司",
+  "CompanyAbbreviation": "環球晶",
+  "SecuritiesIndustryCode": "24",
+  "DateOfIncorporation": "20111018",
+  "DateOfListing": "20150925",
+  "ParValueOfCommonStock": "新台幣                 10.0000元",
+  "Paidin.Capital.NTDollars": "5281137250"
+ },
+ {
+  "Date": "1151210",
+  "SecuritiesCompanyCode": "7856",
+  "CompanyName": "漢民測試系統股份有限公司",
+  "CompanyAbbreviation": "漢測",
+  "SecuritiesIndustryCode": "24",
+  "DateOfIncorporation": "20040908",
+  "DateOfListing": "20260922",
+  "ParValueOfCommonStock": "新台幣                 10.0000元",
+  "Paidin.Capital.NTDollars": "330000000"
+ }
+]

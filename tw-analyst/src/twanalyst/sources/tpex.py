@@ -9,7 +9,7 @@ from twanalyst import store, universe
 from twanalyst.context import Context
 from twanalyst.dates import parse_tw_date, to_float
 from twanalyst.sources import PartialFailure
-from twanalyst.sources.twse import parse_disposals, parse_revenue
+from twanalyst.sources.twse import parse_disposals, parse_listings, parse_revenue
 
 BASE = "https://www.tpex.org.tw/openapi/v1"
 HOST = "www.tpex.org.tw"
@@ -103,6 +103,7 @@ def collect(ctx: Context) -> int:
         ("/tpex_mainboard_peratio_analysis", lambda d: universe.store_valuation(conn, cfg, parse_peratio(d), "tpex_openapi")),
         ("/tpex_exright_daily", lambda d: store.upsert_events(conn, parse_exright_daily(d))),
         ("/tpex_disposal_information", lambda d: store.upsert_disposals(conn, parse_disposals(d, "tpex"))),
+        ("/mopsfin_t187ap03_O", lambda d: store.upsert_listings(conn, parse_listings(d, "tpex"))),
     ]
     for path, handler in steps:
         try:

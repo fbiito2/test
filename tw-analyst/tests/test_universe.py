@@ -1,5 +1,6 @@
 """全市場篩選用的資料：名單怎麼排、每日行情與估值怎麼存、向 FinMind 補歷史股價（含額度用完）、處置股。全部離線。"""
 
+import math
 from datetime import date, timedelta
 
 import pandas as pd
@@ -164,10 +165,18 @@ def test_series_bulk_matches_price_series(conn, cfg):
                          (day,)).fetchone()["close"]
     store.upsert_events(conn, [{"code": "3001", "date": day, "kind": "dividend", "source": "finmind",
                                 "before_price": close, "ref_price": round(close - 2.0, 2)}])
+    # 3002：停止買賣五個交易日，恢復那天收盤比停止前高 20%（減資，但沒有事件資料）
+    halt = [ds(d) for d in pd.bdate_range(end=END, periods=20)[:6]]
+    before = conn.execute("SELECT close FROM universe_prices WHERE code='3002' AND date<? ORDER BY date DESC LIMIT 1",
+                          (halt[0],)).fetchone()["close"]
+    back = conn.execute("SELECT close FROM universe_prices WHERE code='3002' AND date=?", (halt[5],)).fetchone()["close"]
+    conn.execute("DELETE FROM universe_prices WHERE code='3002' AND date>=? AND date<?", (halt[0], halt[5]))
+    conn.execute("UPDATE universe_prices SET close=close*? WHERE code='3002' AND date>=?", (1.2 * before / back, halt[5]))
+    store.upsert_listings(conn, [{"code": "3002", "market": "twse", "listed": "2015-03-02"}])
     conn.commit()
-    codes = ["2330", "3001", "0050", "9999", "2330"]
+    codes = ["2330", "3001", "0050", "9999", "2330", "3002"]
     bulk = universe.series_bulk(conn, codes)
-    assert list(bulk) == ["2330", "3001", "0050", "9999"] and bulk["9999"].empty
+    assert list(bulk) == ["2330", "3001", "0050", "9999", "3002"] and bulk["9999"].empty
     for code in bulk:
         one = price_series(conn, code)
         pd.testing.assert_frame_equal(bulk[code].daily, one.daily)
@@ -178,6 +187,16 @@ def test_series_bulk_matches_price_series(conn, cfg):
     r = bulk["3001"].daily["ret"]
     assert r.loc[day] == pytest.approx(bulk["3001"].daily["close"].loc[day] / round(close - 2.0, 2) - 1)  # 除息日用參考價
     assert bulk["0050"].unadjusted_note is None  # 全部來自 FinMind
+    # 超過漲跌停、又沒有事件的那一天：兩種讀法都當缺值（別檔在停止買賣期間有行情，所以不放寬）
+    assert math.isnan(bulk["3002"].daily["ret"].loc[halt[5]]) and halt[0] not in bulk["3002"].daily.index.strftime("%Y-%m-%d")
+    assert [w for w in bulk["3002"].warnings if halt[5] in w and "+20.0%" in w and "超過漲跌停幅度" in w]
+    assert not bulk["3001"].warnings
+    # 查不到上市櫃日期就不套用（分不出是不是興櫃期間的真實漲跌）
+    conn.execute("DELETE FROM listings")
+    conn.commit()
+    kept = universe.series_bulk(conn, ["3002"])["3002"]
+    assert kept.daily["ret"].loc[halt[5]] == pytest.approx(0.2) and not kept.warnings
+    assert price_series(conn, "3002").daily["ret"].loc[halt[5]] == pytest.approx(0.2)
 
 
 # ---------- 向 FinMind 補歷史 ----------
@@ -373,11 +392,12 @@ def test_active_disposals_covers_both_ends_of_the_period(conn):
 
 TWSE_PATHS = {"/opendata/t187ap05_L": "twse_t187ap05_L.json", "/exchangeReport/STOCK_DAY_ALL": "twse_stock_day_all.json",
               "/exchangeReport/FMTQIK": "twse_fmtqik.json", "/exchangeReport/BWIBBU_ALL": "twse_bwibbu_all.json",
-              "/exchangeReport/TWT48U_ALL": "twse_twt48u_all.json", "/announcement/punish": "twse_punish.json"}
+              "/exchangeReport/TWT48U_ALL": "twse_twt48u_all.json", "/announcement/punish": "twse_punish.json",
+              "/opendata/t187ap03_L": "twse_t187ap03_L.json"}
 TPEX_PATHS = {"/mopsfin_t187ap05_O": "tpex_t187ap05_O.json", "/tpex_mainboard_daily_close_quotes": "tpex_close_quotes.json",
               "/tpex_index": "tpex_index.json", "/tpex_3insti_summary": "tpex_3insti_summary.json",
               "/tpex_mainboard_peratio_analysis": "tpex_peratio.json", "/tpex_exright_daily": "tpex_exright_daily.json",
-              "/tpex_disposal_information": "tpex_disposal_information.json"}
+              "/tpex_disposal_information": "tpex_disposal_information.json", "/mopsfin_t187ap03_O": "tpex_t187ap03_O.json"}
 
 
 class FakeOpenApi:
@@ -401,7 +421,7 @@ def test_twse_and_tpex_collect_store_the_whole_market(conn, cfg):
     http = FakeOpenApi(twse.BASE, TWSE_PATHS)
     n = twse.collect(ctx_for(cfg, conn, http, logs))
     assert http.asked == list(TWSE_PATHS)  # 月營收排第一：它的公司名單決定哪些代號的行情要留
-    assert n == sum(int(line.split(": ")[1].split(" ")[0]) for line in logs) and len(logs) == 6
+    assert n == sum(int(line.split(": ")[1].split(" ")[0]) for line in logs) and len(logs) == 7
     assert {r["code"] for r in conn.execute("SELECT code FROM universe_prices").fetchall()} == {"1101", "2317", "2330"}
     assert {r["code"] for r in conn.execute("SELECT code FROM prices").fetchall()} == {"0050", "2317", "2330"}
     assert {r["code"] for r in conn.execute("SELECT code FROM disposals").fetchall()} == {"074198", "2313", "2485"}
@@ -417,6 +437,12 @@ def test_twse_and_tpex_collect_store_the_whole_market(conn, cfg):
     assert {r["code"] for r in conn.execute("SELECT code FROM valuation WHERE source='tpex_openapi'").fetchall()} == {"1240", "6488"}
     assert {r["code"] for r in conn.execute("SELECT code FROM price_events WHERE source='tpex_exright'").fetchall()} == {
         "6596", "7715", "8942"}
+
+    # 上市／上櫃日期（判斷哪一段股價有漲跌幅限制用）：兩張公司基本資料表的欄位名稱不同
+    assert store.listing_dates(conn) == {"1101": "1962-02-09", "2317": "1991-06-18", "2330": "1994-09-05", "6467": "2026-10-20",
+                                         "1240": "2018-08-08", "6488": "2015-09-25", "7856": "2026-09-22"}
+    assert store.listing_dates(conn, ["6488", "9999"]) == {"6488": "2015-09-25"}
+    assert {r["market"] for r in conn.execute("SELECT market FROM listings WHERE code IN ('1240','7856')").fetchall()} == {"tpex"}
 
     # 兩邊都收過之後就可以排名單
     assert universe.refresh(conn, cfg) == {"ranked": 4, "members": 4, "dates": 2}

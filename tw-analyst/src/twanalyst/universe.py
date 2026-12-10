@@ -273,8 +273,11 @@ def series_bulk(conn: Connection, codes: list[str]) -> dict:
             events.setdefault(r["code"], []).append(dict(r))
     no_full = pd.DataFrame(columns=["date", "close", "ref_next", "source"])
     no_compact = pd.DataFrame(columns=["date", "close"])
+    open_days = {r["date"] for r in conn.execute("SELECT DISTINCT date FROM universe_prices").fetchall()}
+    listed = store.listing_dates(conn, codes)
     return {code: compute_series(code, indexed(merge_prices(full.get(code, no_full), compact.get(code, no_compact))),
-                                 events.get(code, []))
+                                 events.get(code, []), is_open=lambda d: d.strftime("%Y-%m-%d") in open_days,
+                                 listed=listed.get(code))
             for code in codes}
 
 

@@ -11,10 +11,12 @@ series_obs 是通用時間序列表，source / series_id 命名規則：
   finmind    TRI:TAIEX、TRI:TPEx、inst:<name>:net、margin:<name>:TodayBalance
   ptt        posts、mention:<代號>（只存每日計數）
 
-全市場篩選用的三張表：
+全市場篩選用的表：
   universe_prices  上市櫃公司的每日收盤價與成交金額（未還原；只給篩選用，資料量大所以欄位精簡）
   universe         篩選名單：依近期平均成交金額排名，member=1 的才補歷史、才參與篩選
   disposals        處置股票（證交所／櫃買公布的處置期間）：處置中的股票不列入推薦
+  listings         上市櫃公司在目前市場的上市／上櫃日期（官方公司基本資料表）：這一天之前（興櫃）與之後的前五個交易日
+                   沒有漲跌幅限制，還原股價時用來判斷「超過漲跌停」的規則從哪一天起適用
   securities       追蹤中的代號（觀察清單、持股、推薦過的標的）的名稱與市場別，以及除權息資料上次向 FinMind 查到哪一天
                    （月營收表查不到 ETF 的名稱，所以另外存）
 """
@@ -103,6 +105,11 @@ CREATE TABLE IF NOT EXISTS securities (
   code TEXT PRIMARY KEY, name TEXT, market TEXT,
   events_checked TEXT,        -- 上次向 FinMind 查這個代號除權息／減資資料的日期；NULL 表示沒查過
   updated TEXT);
+
+CREATE TABLE IF NOT EXISTS listings (
+  code TEXT PRIMARY KEY, market TEXT,
+  listed TEXT,                -- 在目前這個市場（上市或上櫃）的掛牌日期
+  updated TEXT);
 """
 
 # 表已經存在時 CREATE TABLE IF NOT EXISTS 不會補新欄位：舊資料庫缺的欄位在連線時補上（表, 欄位, SQLite 型別）
@@ -110,7 +117,7 @@ ADDED_COLUMNS = [("predictions", "role", "TEXT")]
 
 
 TABLES = ["series_obs", "prices", "price_events", "revenue", "valuation", "articles", "pm_markets",
-          "runs", "reports", "predictions", "universe_prices", "universe", "disposals", "securities"]
+          "runs", "reports", "predictions", "universe_prices", "universe", "disposals", "securities", "listings"]
 IDENTITY_TABLES = ["runs", "reports"]  # id 自動編號的表
 
 
@@ -336,6 +343,30 @@ def active_disposals(conn: Connection, day: str) -> dict[str, dict]:
     rows = conn.execute("SELECT code, start_date, end_date, measure FROM disposals WHERE start_date<=? AND end_date>=? "
                         "ORDER BY code, start_date", (day, day)).fetchall()
     return {r["code"]: dict(r) for r in rows}
+
+
+def upsert_listings(conn: Connection, rows: Sequence[dict]) -> int:
+    now = utcnow()
+    conn.executemany(
+        """INSERT INTO listings(code, market, listed, updated) VALUES (:code,:market,:listed,:updated)
+           ON CONFLICT(code) DO UPDATE SET market=excluded.market, listed=excluded.listed, updated=excluded.updated""",
+        [{**r, "updated": now} for r in rows])
+    return len(rows)
+
+
+def listing_dates(conn: Connection, codes: Sequence[str] | None = None) -> dict[str, str]:
+    """代號 → 上市／上櫃日期（YYYY-MM-DD）。codes 不給就回傳全部；查不到的代號不在結果裡。"""
+    if codes is None:
+        rows = conn.execute("SELECT code, listed FROM listings WHERE listed IS NOT NULL").fetchall()
+        return {r["code"]: r["listed"] for r in rows}
+    out: dict[str, str] = {}
+    codes = list(codes)
+    for i in range(0, len(codes), 400):
+        chunk = codes[i:i + 400]
+        rows = conn.execute(f"SELECT code, listed FROM listings WHERE listed IS NOT NULL AND code IN ({','.join('?' * len(chunk))})",
+                            chunk).fetchall()
+        out.update({r["code"]: r["listed"] for r in rows})
+    return out
 
 
 def company_codes(conn: Connection, market: str | None = None) -> set[str]:

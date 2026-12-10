@@ -5,21 +5,36 @@
   - 事件日 ref_t = 事件參考價（FinMind 的 after_price / after_ref_close / 減資後參考價，
     或櫃買 OpenAPI 的除權息參考價；證交所純現金除息則用 前一日收盤 − 現金股利）；
   - 只有 OpenAPI 快照時，櫃買前一日的「次日參考價」若不等於收盤價，也視為參考價。
-非事件日 |r| > 50% 視為資料問題：該日報酬設為缺值並提出警示。"""
+非事件日 |r| > 50% 視為資料問題：該日報酬設為缺值並提出警示。
+
+全市場篩選用的收盤價（來源 universe）沒有逐檔查除權息，所以多一條規則：非事件日的漲跌超過漲跌停幅度
+（每個交易日 ±10%）時，不會是單純的行情（常見是減資或除權後恢復買賣），該日報酬同樣設為缺值並提出警示。
+  - 只從上市／上櫃後第六個交易日起套用：之前的興櫃期間與掛牌前五個交易日沒有漲跌幅限制，大漲大跌是真的。
+    掛牌日期來自官方公司基本資料表（listings 表）；查不到日期的代號不套用。
+  - 兩筆之間若有全市場都沒有行情的平日（休市，或那幾天沒收到每日快照），容許的幅度按天數放寬，
+    不會把補不到的那幾天的真實漲跌誤刪。
+  - 現金除息的跌幅在漲跌停以內，這條規則抓不到。
+"""
 
 from __future__ import annotations
 
 import bisect
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
+import numpy as np
 import pandas as pd
 
 from twanalyst.store import Connection, read_df
 
 EVENT_PRIORITY = {"finmind": 0, "tpex_exright": 1, "twse_twt48u": 2}
 MIN_BASE_RATE_WINDOWS = 52  # 基準率至少要這麼多個（重疊的）視窗才計算
+DAILY_LIMIT = 0.10          # 上市櫃股票每個交易日的漲跌幅限制
+LIMIT_SLACK = 0.005         # 判斷「超過漲跌停」時留的餘裕
+FREE_DAYS = 5               # 新上市櫃的前幾個交易日沒有漲跌幅限制
+ONE_DAY = pd.Timedelta(days=1)
 
 
 @dataclass
@@ -113,11 +128,44 @@ def _usable(ev: dict) -> bool:
     return ev.get("kind") == "cash_dividend" and bool(ev.get("cash_amount"))
 
 
-def compute_series(code: str, prices: pd.DataFrame, events: list[dict], max_abs_return: float = 0.5) -> PriceSeries:
+def market_open(conn: Connection) -> Callable[[pd.Timestamp], bool]:
+    """回傳一個函式：資料庫裡那一天有沒有任何一檔的全市場行情（有＝當天有開市，而且收到了資料）。"""
+    def has_quotes(day: pd.Timestamp) -> bool:
+        row = conn.execute("SELECT 1 FROM universe_prices WHERE date=? LIMIT 1", (day.strftime("%Y-%m-%d"),)).fetchone()
+        return row is not None
+    return has_quotes
+
+
+def beyond_limit(r: float, prev_day: pd.Timestamp, day: pd.Timestamp, is_open: Callable[[pd.Timestamp], bool]) -> bool:
+    """prev_day → day 的報酬 r 是否超過漲跌停能累積出來的幅度。
+    兩筆之間「全市場都沒有行情」的平日（休市或沒收到快照）每一天多容許一個漲跌停；
+    只有這一檔沒有行情的日子（停止買賣）不放寬，因為恢復買賣當天的漲跌幅是對參考價算的。"""
+    if abs(r) <= DAILY_LIMIT + LIMIT_SLACK:
+        return False
+    days = 1 + sum(1 for d in pd.bdate_range(prev_day + ONE_DAY, day - ONE_DAY) if not is_open(d))
+    up = (1 + DAILY_LIMIT) ** days - 1
+    down = 1 - (1 - DAILY_LIMIT) ** days
+    return r > up + LIMIT_SLACK or -r > down + LIMIT_SLACK
+
+
+def limit_starts_at(dates: list[pd.Timestamp], listed: str | date) -> int:
+    """從第幾筆起有漲跌幅限制：上市櫃日當天起算的第六個交易日。資料若在上市櫃之後才開始，扣掉已經過去的平日。"""
+    day = pd.Timestamp(listed)
+    first = bisect.bisect_left(dates, day)
+    if first > 0:
+        return first + FREE_DAYS
+    return max(0, FREE_DAYS - int(np.busday_count(day.date(), dates[0].date())))
+
+
+def compute_series(code: str, prices: pd.DataFrame, events: list[dict], max_abs_return: float = 0.5,
+                   is_open: Callable[[pd.Timestamp], bool] | None = None, listed: str | date | None = None) -> PriceSeries:
+    """is_open(day)：那一天全市場有沒有行情；listed：上市／上櫃日期。
+    兩個都有給才會套用「超過漲跌停」的規則（只套在來源是 universe 的資料）。"""
     if prices.empty:
         return PriceSeries(code=code, daily=pd.DataFrame(columns=["close", "ret", "index", "source"]))
     warnings: list[str] = []
     dates = list(prices.index)
+    limit_from = limit_starts_at(dates, listed) if is_open is not None and listed else None
     closes = prices["close"].astype(float).tolist()
     ref_next = prices["ref_next"].tolist() if "ref_next" in prices else [None] * len(dates)
     sources = prices["source"].tolist()
@@ -160,6 +208,11 @@ def compute_series(code: str, prices: pd.DataFrame, events: list[dict], max_abs_
             warnings.append(f"{code} {day.date()} 單日報酬 {r:+.1%} 超過 ±{max_abs_return:.0%}，"
                             "疑似缺少除權息/分割資料，該日報酬以缺值處理")
             r = math.nan
+        elif (ev is None and limit_from is not None and i >= limit_from and not math.isnan(r)
+              and "universe" in (sources[i - 1], sources[i]) and beyond_limit(r, dates[i - 1], day, is_open)):
+            warnings.append(f"{code} {day.date()} 單日報酬 {r:+.1%} 超過漲跌停幅度，又查不到除權息、減資資料"
+                            "（常見是減資或除權後恢復買賣），該日報酬以缺值處理")
+            r = math.nan
         rets.append(r)
 
     daily = pd.DataFrame({"close": closes, "ret": rets, "source": sources}, index=pd.DatetimeIndex(dates))
@@ -179,7 +232,9 @@ def compute_series(code: str, prices: pd.DataFrame, events: list[dict], max_abs_
 
 
 def price_series(conn: Connection, code: str) -> PriceSeries:
-    return compute_series(code, load_prices(conn, code), load_events(conn, code))
+    row = conn.execute("SELECT listed FROM listings WHERE code=?", (code,)).fetchone()
+    return compute_series(code, load_prices(conn, code), load_events(conn, code), is_open=market_open(conn),
+                          listed=row["listed"] if row else None)
 
 
 def base_rate(ps: PriceSeries, horizon_weeks: int, lookback_weeks: int,

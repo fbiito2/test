@@ -35,6 +35,17 @@ def test_revenue_roc_month_and_fields():
     assert r["revenue"] == 16357176 and abs(r["yoy"] - 17.828005954078908) < 1e-12
 
 
+def test_listing_dates_from_both_company_tables():
+    rows = twse.parse_listings(load_fixture("twse_t187ap03_L.json"), "twse")
+    assert {"code": "2330", "market": "twse", "listed": "1994-09-05"} in rows and len(rows) == 4
+    rows = twse.parse_listings(load_fixture("tpex_t187ap03_O.json"), "tpex")       # 上櫃的表是英文欄位
+    assert rows[0] == {"code": "1240", "market": "tpex", "listed": "2018-08-08"} and len(rows) == 3
+    # 沒有代號、沒有日期、日期認不得的都跳過，不影響其他家
+    odd = [{"公司代號": "", "上市日期": "20200102"}, {"公司代號": "1234", "上市日期": ""},
+           {"公司代號": "1235", "上市日期": "不適用"}, {"公司代號": " 1236 ", "上市日期": "1090102"}]
+    assert twse.parse_listings(odd, "twse") == [{"code": "1236", "market": "twse", "listed": "2020-01-02"}]
+
+
 def test_twt48u_cash_vs_rights():
     rows = twse.parse_twt48u(load_fixture("twse_twt48u_all.json"), {"2330", "00400A", "1727"})
     by = {r["code"]: r for r in rows}

@@ -84,6 +84,21 @@ def parse_revenue(records: list[dict], market: str) -> list[dict]:
     return rows
 
 
+def parse_listings(records: list[dict], market: str) -> list[dict]:
+    """公司基本資料表：上市 t187ap03_L（中文欄位）與上櫃 mopsfin_t187ap03_O（英文欄位）。只取上市／上櫃日期。"""
+    rows = []
+    for r in records:
+        code = str(r.get("公司代號") or r.get("SecuritiesCompanyCode") or "").strip()
+        raw = str(r.get("上市日期") or r.get("DateOfListing") or "").strip()
+        if not code or not raw:
+            continue
+        try:
+            rows.append({"code": code, "market": market, "listed": _d(raw)})
+        except ValueError:
+            continue  # 日期格式認不得的那一家跳過，其他照存
+    return rows
+
+
 def parse_twt48u(records: list[dict], codes: set[str] | None = None) -> list[dict]:
     """除權除息預告表。純現金除息：參考價 = 前一日收盤價 − 現金股利（還原時計算）。
     含除權（配股、現增）的事件無法只靠此表算出參考價，標記為 rights，報告會提示未還原。"""
@@ -144,6 +159,7 @@ def collect(ctx: Context) -> int:
         ("/exchangeReport/BWIBBU_ALL", lambda d: universe.store_valuation(conn, cfg, parse_bwibbu(d), "twse_openapi")),
         ("/exchangeReport/TWT48U_ALL", lambda d: store.upsert_events(conn, parse_twt48u(d))),
         ("/announcement/punish", lambda d: store.upsert_disposals(conn, parse_disposals(d, "twse"))),
+        ("/opendata/t187ap03_L", lambda d: store.upsert_listings(conn, parse_listings(d, "twse"))),
     ]
     for path, handler in steps:
         try:
