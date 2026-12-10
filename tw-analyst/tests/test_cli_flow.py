@@ -99,6 +99,35 @@ def test_report_ranks_picks_and_records_every_role(cfg, monkeypatch, capsys):
     assert len(query(cfg, "SELECT 1 AS x FROM predictions")) == 31  # dry-run 不記錄判斷
 
 
+def test_screen_is_redone_with_the_dividends_it_fetched(cfg, monkeypatch, capsys):
+    seed(cfg)
+    # 3023 在 11-18 除息 2 元：落在近 12 週裡面
+    prev = query(cfg, "SELECT close FROM universe_prices WHERE code='3023' AND date='2026-11-17'")[0]["close"]
+    fake = use_fake_finmind(monkeypatch, FakeFinMind({(DIVIDEND, "3023"): [dividend("3023", "2026-11-18", prev, prev - 2.0)]}))
+
+    def numbers(report_id: int) -> tuple[float, float, list[str]]:
+        fp, _ = stored(cfg, report_id)
+        row = next(r for r in fp["sections"]["screen"]["rows"] if r["code"] == "3023")
+        target = next(t for t in fp["targets"] if t["code"] == "3023")
+        return row["ret_12w"], target["ret_12w"], fp["sections"]["screen"]["candidates"]
+
+    # 不補除權息：名次表與逐檔資料用的都是未還原的股價
+    with_local(cfg, "settings", "screen: {fetch_events: false}\n")
+    assert cli.main(_argv(cfg, "report", "--dry-run")) == 0
+    raw, raw_target, cands = numbers(1)
+    assert raw == pytest.approx(raw_target) and fake.calls == []
+
+    # 補到除息之後重篩一次：名次表也改用還原後的股價，和逐檔資料是同一個數字（不會一邊還原、一邊沒還原）
+    with_local(cfg, "settings", "screen: {fetch_events: true}\n")
+    capsys.readouterr()
+    assert cli.main(_argv(cfg, "report", "--dry-run")) == 0
+    adjusted, adjusted_target, again = numbers(2)
+    assert adjusted == pytest.approx(adjusted_target) == pytest.approx((1 + raw) * prev / (prev - 2.0) - 1)
+    # 重篩後名單沒有變，所以每檔只查一次；資料庫裡已經查過的不再查
+    assert again == cands and len(fake.calls) == 40
+    assert capsys.readouterr().out.count("補候選股的除權息資料") == 1
+
+
 def test_report_goes_on_when_finmind_cannot_be_reached(cfg, monkeypatch, capsys):
     seed(cfg)
     # 連不上：連續失敗三次就不再試，報告照做，並說明哪些股票沒有還原配息

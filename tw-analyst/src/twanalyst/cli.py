@@ -77,30 +77,32 @@ def _write_html(cfg, fp, output, markdown: str, md_path: Path) -> Path | None:
 
 EVENT_RETRIES = 1    # 產生報告時補候選股的除權息：每個請求最多重試幾次
 EVENT_FAILURES = 3   # 連續這麼多次請求失敗就不再查（FinMind 連不上時，報告不要卡在這裡）
+RESCREENS = 2        # 候選股補到除權息之後，最多用還原後的股價重篩幾次
 
 
-def _candidate_events(cfg, conn, codes: list[str], today) -> list[str]:
+def _candidate_events(cfg, conn, codes: list[str], today) -> tuple[list[str], int]:
     """候選股是剛篩出來的，還沒有除權息資料：向 FinMind 補（每檔 2 個請求，最近查過的不重查），
-    之後算報酬與基準率才會還原配息。查不成不影響報告，回傳要寫進報告的警示。"""
+    之後算報酬與基準率才會還原配息。查不成不影響報告。回傳（要寫進報告的警示, 這次存進資料庫的事件筆數）。"""
     if not codes or not cfg.s("screen", "fetch_events", default=True):
-        return []
+        return [], 0
     from twanalyst.sources import finmind
 
+    stored = 0
     try:
         ctx = Context(cfg=cfg, conn=conn, today=today, log=functools.partial(print, flush=True),
                       http=HttpClient(cfg.s("user_agent", default="tw-analyst/0.1"), max_retries=EVENT_RETRIES))
         todo = finmind.events_due(ctx, codes)
         if not todo:
-            return []
+            return [], 0
         print(f"補候選股的除權息資料：{len(todo)} 檔")
-        _, errors, left = finmind.fetch_events(ctx, codes, max_failures=EVENT_FAILURES)
+        stored, errors, left = finmind.fetch_events(ctx, codes, max_failures=EVENT_FAILURES)
     except Exception as e:  # 報告照做
         errors, left = [f"{type(e).__name__}: {e}"], list(codes)
     if not left:
-        return []
+        return [], stored
     why = "；".join(" ".join(str(e).split())[:160] for e in errors[:2])
     return [f"{len(left)} 檔候選股的除權息資料沒有查成（{'、'.join(left[:10])}{' 等' if len(left) > 10 else ''}）："
-            f"它們的報酬與基準率沒有還原配息。原因：{why or '不明'}"]
+            f"它們的報酬與基準率沒有還原配息。原因：{why or '不明'}"], stored
 
 
 def _predictions(output: dict, fp, validation) -> list[dict]:
@@ -156,20 +158,26 @@ def cmd_report(args) -> int:
     view = first.output if first else None
 
     # 2. 程式依判斷篩選全市場；沒有 AI 判斷時（dry-run 或第一步失敗）只用動能與營收
-    scr = None
-    if prep is not None:
-        skip = set(cfg.target_codes()) | {h.code for h in cfg.holdings}
-        scr = screen.run(prep, cfg, screen.outlook_from(view), exclude=skip)
-        if scr["ready"]:
-            f = scr["funnel"]
-            print(f"篩選：{f['companies']} 家公司 → 成交金額前 {f['members']} 檔 → 有足夠歷史的 {f['eligible']} 檔 → "
-                  f"候選 {f['candidates']} 檔")
-        else:
-            print(f"沒有做全市場篩選：{scr.get('reason', '')}")
-    targets, roles, warns = factpack.stock_targets(conn, cfg, scr)
-    warns += _candidate_events(cfg, conn, [t.code for t in targets if roles[t.code] == "candidate"], today)
-    fp.warnings = sorted(set(fp.warnings) | set(warns))
-    factpack.add_stocks(fp, conn, cfg, today, targets, roles, scr, prep, screen.outlook_from(view))
+    outlook = screen.outlook_from(view)
+    skip = set(cfg.target_codes()) | {h.code for h in cfg.holdings}
+    scr = screen.run(prep, cfg, outlook, exclude=skip) if prep is not None else None
+    for again in range(RESCREENS, -1, -1):
+        targets, roles, warns = factpack.stock_targets(conn, cfg, scr)
+        event_warns, stored = _candidate_events(cfg, conn, [t.code for t in targets if roles[t.code] == "candidate"], today)
+        if not stored or prep is None or not again:
+            break
+        # 候選股補到了除權息：用還原後的股價重篩，名次、分數和後面逐檔的數字才是同一份資料算出來的。
+        # 重篩後才擠進來的候選會在下一圈補資料；圈數有上限，免得來回不停
+        prep = screen.prepare(conn, cfg, today)
+        scr = screen.run(prep, cfg, outlook, exclude=skip)
+    if scr is not None and scr["ready"]:
+        f = scr["funnel"]
+        print(f"篩選：{f['companies']} 家公司 → 成交金額前 {f['members']} 檔 → 有足夠歷史的 {f['eligible']} 檔 → "
+              f"候選 {f['candidates']} 檔")
+    elif scr is not None:
+        print(f"沒有做全市場篩選：{scr.get('reason', '')}")
+    fp.warnings = sorted(set(fp.warnings) | set(warns) | set(event_warns))
+    factpack.add_stocks(fp, conn, cfg, today, targets, roles, scr, prep, outlook)
 
     # 3. AI 逐檔評估候選、持股與固定追蹤的標的
     if first is not None:
