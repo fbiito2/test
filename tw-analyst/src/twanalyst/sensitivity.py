@@ -34,10 +34,26 @@ class SensitivityResult:
     # effect_1sd = β × 因子週變化的標準差 = 因子變動一個標準差時，同週報酬平均差多少，可以跨因子比較。
     x_sd: float | None = None
     effect_1sd: float | None = None
+    # latest_week 那一週裡最後一筆原始資料的日期；早於 latest_week（週五）代表這週還沒過完，
+    # 例如週加總的外資買賣超只加了週一到週三，不能直接拿來跟整週的標準差比。
+    latest_obs: str | None = None
 
 
 def factor_weekly(conn: Connection, f: Factor) -> pd.Series:
+    return factor_data(conn, f)[0]
+
+
+def factor_data(conn: Connection, f: Factor) -> tuple[pd.Series, str | None]:
+    """回傳（因子週序列, 最後一週裡最後一筆原始資料的日期）。"""
     s = load_series(conn, f.source, f.series)
+    x = _weekly(s, f)
+    if x.empty:
+        return x, None
+    # W-FRI 的標籤是該週週五、區間包含週五，所以「≤ 最後一週的標籤」的最後一筆就是那週最後一筆
+    return x, s.index[s.index <= x.index[-1]].max().date().isoformat()
+
+
+def _weekly(s: pd.Series, f: Factor) -> pd.Series:
     if s.empty:
         return s
     if f.scale != 1:
@@ -87,13 +103,13 @@ def verdict(sign: int, beta: float | None, t: float | None, n: int, min_n: int) 
 def run(conn: Connection, cfg: Config, series: dict[str, PriceSeries]) -> list[SensitivityResult]:
     lookback = int(cfg.s("lookback_weeks", default=156))
     min_n = int(cfg.s("min_weeks_for_sensitivity", default=52))
-    cache: dict[str, pd.Series] = {}
+    cache: dict[str, tuple[pd.Series, str | None]] = {}
     out: list[SensitivityResult] = []
     for h in cfg.hypotheses:
         f = cfg.factors[h.factor]
         if f.key not in cache:
-            cache[f.key] = factor_weekly(conn, f)
-        x_all = cache[f.key]
+            cache[f.key] = factor_data(conn, f)
+        x_all, latest_obs = cache[f.key]
         ps = series.get(h.code)
         y_all = ps.weekly_returns() if ps is not None else pd.Series(dtype=float)
         latest = float(x_all.iloc[-1]) if not x_all.empty else None
@@ -106,7 +122,8 @@ def run(conn: Connection, cfg: Config, series: dict[str, PriceSeries]) -> list[S
                                      mechanism=h.mechanism, n=len(df), beta=beta, t=t, corr=corr,
                                      verdict=verdict(h.sign, beta, t, len(df), min_n),
                                      latest_factor_change=latest, latest_week=latest_week,
-                                     x_sd=x_sd, effect_1sd=beta * x_sd if res else None))
+                                     x_sd=x_sd, effect_1sd=beta * x_sd if res else None,
+                                     latest_obs=latest_obs))
     return out
 
 

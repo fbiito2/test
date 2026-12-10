@@ -425,7 +425,14 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
         else:
             text += r.verdict
         if finite(r.latest_factor_change):
-            text += f"。最近一週因子值 {fval(r.latest_factor_change)}（{r.latest_week} 當週）"
+            # 那週的資料不完整時要講清楚（週加總的因子只加了幾天，比整週的標準差小是正常的）。
+            # 兩種情況：這週還沒過完；或那週已過，但來源只更新到週中（例如 FRED 的布蘭特油價）。
+            upto = ""
+            if r.latest_obs and r.latest_week and r.latest_obs < r.latest_week:
+                upto = f"，資料只到 {r.latest_obs}"
+                if as_of.isoformat() <= r.latest_week:
+                    upto += "，這週還沒過完"
+            text += f"。最近一週因子值 {fval(r.latest_factor_change)}（{r.latest_week} 當週{upto}）"
         fid = add("X", "exposure", text, r.code)
         sections["sensitivity"].append({"id": fid, **asdict(r)})
         for row in targets_meta:

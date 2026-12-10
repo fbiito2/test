@@ -10,7 +10,7 @@ from conftest import load_fixture
 from twanalyst import signals, store
 from twanalyst.config import Factor
 from twanalyst.prices import compute_series
-from twanalyst.sensitivity import factor_weekly, ols, run, verdict
+from twanalyst.sensitivity import factor_data, factor_weekly, ols, run, verdict
 from twanalyst.sources import tpex, twse
 
 
@@ -119,6 +119,21 @@ def test_factor_weekly_scale(conn):
     scaled = Factor("ff", "外資（億元）", "finmind", "inst:Foreign_Investor:net", "level", "sum", scale=1e-8)
     assert list(factor_weekly(conn, raw)) == [5e10, 5e10]
     assert list(factor_weekly(conn, scaled)) == pytest.approx([500.0, 500.0])
+
+
+def test_factor_data_reports_last_observation_of_latest_week(conn):
+    """W-FRI 的最後一週只有週一到週三：週加總只加了三天，回報的日期停在週三。"""
+    days = pd.bdate_range("2026-11-30", "2026-12-09")
+    store.upsert_series(conn, "finmind", "inst:Foreign_Investor:net", [(d.strftime("%Y-%m-%d"), 1e10) for d in days])
+    f = Factor("ff", "外資（億元）", "finmind", "inst:Foreign_Investor:net", "level", "sum", scale=1e-8)
+    x, last = factor_data(conn, f)
+    assert list(x.index.date) == [date(2026, 12, 4), date(2026, 12, 11)]
+    assert list(x) == pytest.approx([500.0, 300.0]) and last == "2026-12-09"
+    # 前一週沒資料時最新一週的變化算不出來；回報的日期跟著回到最後一個算得出變化的那週
+    g = Factor("lvl", "水準", "fred", "X", "diff", "last")
+    store.upsert_series(conn, "fred", "X", [("2026-11-20", 1.0), ("2026-11-27", 2.0), ("2026-12-09", 5.0)])
+    x, last = factor_data(conn, g)
+    assert list(x.index.date) == [date(2026, 11, 27)] and last == "2026-11-27"
 
 
 def test_headlines_title_terms(conn):
