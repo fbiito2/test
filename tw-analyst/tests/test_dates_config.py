@@ -41,8 +41,28 @@ def test_example_config_loads(cfg):
     assert cfg.target("6488").market == "tpex"
     assert all(h.code in cfg.target_codes() for h in cfg.hypotheses)
     assert {"nasdaq", "us10y", "gprd"} <= set(cfg.factors)
-    assert cfg.s("gdelt", "artlist_max") == 8
+    assert cfg.s("gdelt", "artlist_max") == 20 and cfg.s("gdelt", "headlines_per_theme") == 8
+    strait = next(t for t in cfg.themes if t.key == "taiwan_strait")
+    assert {"Taiwan", "台灣", "台湾"} <= set(strait.title_terms)
+    assert all(t.title_terms == () for t in cfg.themes if t.key != "taiwan_strait")
+    assert cfg.factors["foreign_flow"].scale == 1e-8 and cfg.factors["nasdaq"].scale == 1
     assert cfg.warnings == []
+
+
+@pytest.mark.parametrize("scale, ok", [("1e-8", True), ("1.0e-8", True), ("0", False), ("-1", False), ("abc", False)])
+def test_factor_scale_parsing(tmp_path, scale, ok):
+    d = tmp_path / "config"
+    d.mkdir()
+    (d / "settings.yaml").write_text("model: ''\n", encoding="utf-8")
+    (d / "themes.yaml").write_text("themes: []\n", encoding="utf-8")
+    (d / "watchlist.yaml").write_text("targets: [{code: '0050', name: A, market: twse, kind: etf}]\n", encoding="utf-8")
+    (d / "exposure.yaml").write_text("factors:\n  f: {label: L, source: finmind, series: S, transform: level, agg: sum, "
+                                     f"scale: {scale}}}\n", encoding="utf-8")
+    if ok:
+        assert load_config(d, tmp_path / "data", tmp_path / "r").factors["f"].scale == pytest.approx(1e-8)
+    else:
+        with pytest.raises(ConfigError, match="scale"):
+            load_config(d, tmp_path / "data", tmp_path / "r")
 
 
 def test_local_override_and_unquoted_code(tmp_path):

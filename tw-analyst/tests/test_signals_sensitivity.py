@@ -103,5 +103,34 @@ def test_sensitivity_end_to_end(conn, cfg):
     assert len(res) == 1 and res[0].sign == 1
     assert res[0].beta == pytest.approx(1.5, abs=0.1) and res[0].verdict == "支持"
     assert res[0].n == 156  # lookback_weeks
+    # 1σ影響 = β × 迴歸樣本中因子週變化的標準差
+    sample = pd.concat({"x": xw, "y": series["2330"].weekly_returns()}, axis=1).dropna().iloc[-156:]
+    assert res[0].x_sd == pytest.approx(sample["x"].std(ddof=1))
+    assert res[0].effect_1sd == pytest.approx(res[0].beta * res[0].x_sd)
     other = [r for r in run(conn, cfg, series) if r.code == "2317"]
     assert all(r.verdict == "資料不足" for r in other)
+
+
+def test_factor_weekly_scale(conn):
+    """外資買賣超原始單位是元；scale=1e-8 換成億元，週加總後再計算。"""
+    days = pd.bdate_range("2026-11-23", "2026-12-04")
+    store.upsert_series(conn, "finmind", "inst:Foreign_Investor:net", [(d.strftime("%Y-%m-%d"), 1e10) for d in days])
+    raw = Factor("ff", "外資", "finmind", "inst:Foreign_Investor:net", "level", "sum")
+    scaled = Factor("ff", "外資（億元）", "finmind", "inst:Foreign_Investor:net", "level", "sum", scale=1e-8)
+    assert list(factor_weekly(conn, raw)) == [5e10, 5e10]
+    assert list(factor_weekly(conn, scaled)) == pytest.approx([500.0, 500.0])
+
+
+def test_headlines_title_terms(conn):
+    def art(url, title, day):
+        return {"theme": "taiwan_strait", "url": url, "title": title, "seendate": f"202612{day:02d}T010000Z",
+                "domain": "example.com", "language": "Chinese", "sourcecountry": "Taiwan", "fetched_at": "x"}
+    store.upsert_articles(conn, [art("u1", "前十月我国软件业务收入超13万亿元", 9), art("u2", "台海局勢升溫", 8),
+                                 art("u3", "Germany ties with TAIWAN not up to China", 7), art("u4", "福建对非洲贸易创新高", 6),
+                                 art("u5", "王義雄觀點：台灣不和談", 5), art("u6", "", 4)])
+    as_of = date(2026, 12, 10)
+    assert [h["url"] for h in signals.headlines(conn, "taiwan_strait", as_of, 10)] == ["u1", "u2", "u3", "u4", "u5"]
+    terms = ("Taiwan", "台灣", "台海")
+    assert [h["url"] for h in signals.headlines(conn, "taiwan_strait", as_of, 10, title_terms=terms)] == ["u2", "u3", "u5"]
+    # 篩選後才取前 N 篇：被濾掉的文章不佔名額
+    assert [h["url"] for h in signals.headlines(conn, "taiwan_strait", as_of, 2, title_terms=terms)] == ["u2", "u3"]

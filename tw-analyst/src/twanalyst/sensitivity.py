@@ -30,12 +30,18 @@ class SensitivityResult:
     verdict: str
     latest_factor_change: float | None
     latest_week: str | None
+    # 因子單位差很多（外資買賣超是億元、VIX 是點），β 的大小不能互相比較；
+    # effect_1sd = β × 因子週變化的標準差 = 因子變動一個標準差時，同週報酬平均差多少，可以跨因子比較。
+    x_sd: float | None = None
+    effect_1sd: float | None = None
 
 
 def factor_weekly(conn: Connection, f: Factor) -> pd.Series:
     s = load_series(conn, f.source, f.series)
     if s.empty:
         return s
+    if f.scale != 1:
+        s = s * f.scale
     r = s.resample("W-FRI")
     w = r.last() if f.agg == "last" else r.mean() if f.agg == "mean" else r.sum(min_count=1)
     if f.transform == "diff":
@@ -95,10 +101,12 @@ def run(conn: Connection, cfg: Config, series: dict[str, PriceSeries]) -> list[S
         df = pd.concat({"x": x_all, "y": y_all}, axis=1).dropna().iloc[-lookback:]
         res = ols(df["x"].to_numpy(), df["y"].to_numpy()) if len(df) >= 3 else None
         beta, t, corr = res if res else (None, None, None)
+        x_sd = float(df["x"].std(ddof=1)) if res else None
         out.append(SensitivityResult(code=h.code, factor=f.key, factor_label=f.label, sign=h.sign,
                                      mechanism=h.mechanism, n=len(df), beta=beta, t=t, corr=corr,
                                      verdict=verdict(h.sign, beta, t, len(df), min_n),
-                                     latest_factor_change=latest, latest_week=latest_week))
+                                     latest_factor_change=latest, latest_week=latest_week,
+                                     x_sd=x_sd, effect_1sd=beta * x_sd if res else None))
     return out
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from twanalyst import progress
 from twanalyst.config import Config
-from twanalyst.factpack import FactPack, num, pct, pp
+from twanalyst.factpack import FactPack, num, pct, pp, sig
 from twanalyst.journal import label_for
 from twanalyst.signals import finite
 from twanalyst.synthesize import SynthesisResult
@@ -104,12 +104,14 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
     # ---- 資料段落（不依賴 AI） ----
     s = fp.sections
     out += ["## 曝險假設與歷史檢驗", "",
-            "同週週資料的單變數迴歸（標的週報酬 ~ 因子週變化），代表過去一起動的方向與強度，不代表可預測。", ""]
+            "同週週資料的單變數迴歸（標的週報酬 ~ 因子週變化），代表過去一起動的方向與強度，不代表可預測。"
+            "β 的單位跟著因子走（例如每億元、每點），不同因子之間不能比大小；"
+            "「1σ影響」＝因子週變化一個標準差時，同週報酬平均差多少（β × 標準差），可以跨因子比較。", ""]
     arrow = {1: "↑", -1: "↓", 0: "?"}
     rows = [[f"{r['code']} {names.get(r['code'], '')}", r["factor_label"], arrow[r["sign"]],
-             num(r["beta"], 3, True), num(r["t"], 1, True), num(r["corr"], 2, True), r["n"], r["verdict"],
-             f"[{r['id']}](#fact-{r['id']})"] for r in s.get("sensitivity", [])]
-    out += [table(["標的", "因子", "假設", "β", "t", "相關", "週數", "結果", "事實"], rows), ""]
+             sig(r["beta"]), pct(r.get("effect_1sd")), num(r["t"], 1, True), num(r["corr"], 2, True), r["n"],
+             r["verdict"], f"[{r['id']}](#fact-{r['id']})"] for r in s.get("sensitivity", [])]
+    out += [table(["標的", "因子", "假設", "β", "1σ影響", "t", "相關", "週數", "結果", "事實"], rows), ""]
 
     out += ["## 總經與風險指標", ""]
     rows = []

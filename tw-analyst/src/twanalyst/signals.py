@@ -129,12 +129,24 @@ def theme_stats(conn: Connection, key: str, recent_days: int = 7, base_days: int
     return out
 
 
-def headlines(conn: Connection, key: str, as_of: date, limit: int, max_age_days: int = 10) -> list[dict]:
+def headlines(conn: Connection, key: str, as_of: date, limit: int, max_age_days: int = 10,
+              title_terms: tuple[str, ...] = ()) -> list[dict]:
+    """最近的代表性標題。GDELT DOC API 是全文搜尋（含機器翻譯），標題完全沒提到主題的文章
+    是被標題以外的內容命中，不適合當代表性標題：有設定 title_terms 時，只留標題含任一詞的文章（不分大小寫）。
+    只影響標題清單；熱度計數由 GDELT 端計算，不受影響。"""
     since = (as_of - timedelta(days=max_age_days)).strftime("%Y%m%d")
     rows = conn.execute("SELECT title, seendate, domain, language, sourcecountry, url FROM articles "
-                        "WHERE theme=? AND seendate>=? ORDER BY seendate DESC, url LIMIT ?",
-                        (key, since, limit)).fetchall()
-    return [dict(r) for r in rows if r["title"]]
+                        "WHERE theme=? AND seendate>=? ORDER BY seendate DESC, url", (key, since)).fetchall()
+    terms = [t.casefold() for t in title_terms]
+    out = []
+    for r in rows:
+        title = r["title"]
+        if not title or (terms and not any(t in title.casefold() for t in terms)):
+            continue
+        out.append(dict(r))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def polymarket_rows(conn: Connection, as_of: date) -> list[dict]:
@@ -174,6 +186,7 @@ def market_stats(conn: Connection) -> dict:
         s = load_series(conn, src, sid)
         if not s.empty:
             out[key] = {"last": float(s.iloc[-1]), "last_date": s.index[-1].date().isoformat(),
+                        "first_date": s.index[0].date().isoformat(),
                         "chg_1w": level_change(s, 7), "chg_4w": level_change(s, 28), "n": len(s)}
     tv = load_series(conn, "twse", "TradeValue")
     if len(tv) >= 2:

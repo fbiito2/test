@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,6 +68,7 @@ class Theme:
     key: str
     label: str
     query: str
+    title_terms: tuple[str, ...] = ()  # 代表性標題只留標題含任一詞的文章；空白＝不篩
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,7 @@ class Factor:
     series: str
     transform: str
     agg: str
+    scale: float = 1.0  # 先把原始序列乘上這個數，例如 1e-8 把「元」換成「億元」
 
 
 @dataclass(frozen=True)
@@ -160,7 +163,8 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
     th = load_yaml(config_dir, "themes")
     ex = load_yaml(config_dir, "exposure")
 
-    themes = [Theme(key=str(t["key"]), label=str(t["label"]), query=str(t["query"]))
+    themes = [Theme(key=str(t["key"]), label=str(t["label"]), query=str(t["query"]),
+                    title_terms=tuple(str(x) for x in t.get("title_terms") or [] if str(x).strip()))
               for t in th.get("themes") or []]
     theme_keys = {t.key for t in themes}
 
@@ -201,8 +205,14 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
             raise ConfigError(f"exposure 因子 {key}：source 需為 {sorted(FACTOR_SOURCES)}")
         if f.get("transform") not in TRANSFORMS or f.get("agg") not in AGGS:
             raise ConfigError(f"exposure 因子 {key}：transform 需為 {sorted(TRANSFORMS)}，agg 需為 {sorted(AGGS)}")
+        try:
+            scale = float(f.get("scale", 1))  # PyYAML 把 1e-8（沒有小數點）讀成字串，這裡一併轉成數字
+        except (TypeError, ValueError):
+            scale = float("nan")
+        if not math.isfinite(scale) or scale <= 0:
+            raise ConfigError(f"exposure 因子 {key}：scale 需為正數")
         factors[str(key)] = Factor(key=str(key), label=str(f["label"]), source=f["source"],
-                                   series=str(f["series"]), transform=f["transform"], agg=f["agg"])
+                                   series=str(f["series"]), transform=f["transform"], agg=f["agg"], scale=scale)
 
     hypotheses: list[Hypothesis] = []
     for raw_code, items in (ex.get("hypotheses") or {}).items():

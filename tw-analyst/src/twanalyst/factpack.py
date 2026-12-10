@@ -36,6 +36,13 @@ def num(x: float | None, digits: int = 2, signed: bool = False) -> str:
     return f"{x:+,.{digits}f}" if signed else f"{x:,.{digits}f}"
 
 
+def sig(x: float | None, digits: int = 3, signed: bool = True) -> str:
+    """有效位數。迴歸係數可能非常小（例如每億元外資買超），固定小數位數會四捨五入成 0。"""
+    if not finite(x):
+        return "—"
+    return f"{x:+.{digits}g}" if signed else f"{x:.{digits}g}"
+
+
 def pp(x: float | None, digits: int = 1) -> str:
     """機率或比率的差（以百分點表示）。"""
     return "—" if not finite(x) else f"{x * 100:+.{digits}f} 個百分點"
@@ -226,7 +233,7 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
         warnings.append("GPR 沒有資料")
 
     # --- 全球新聞（GDELT） ---
-    art_max = int(cfg.s("gdelt", "artlist_max", default=8))
+    n_headlines = int(cfg.s("gdelt", "headlines_per_theme", default=8))
     theme_fact: dict[str, str] = {}
     for th in cfg.themes:
         st = signals.theme_stats(conn, th.key)
@@ -249,7 +256,7 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
         fid = add("N", "news", text)
         theme_fact[th.key] = fid
         sections["news"].append({"id": fid, "key": th.key, "label": th.label, **st})
-        for h in signals.headlines(conn, th.key, as_of, art_max):
+        for h in signals.headlines(conn, th.key, as_of, n_headlines, title_terms=th.title_terms):
             day = (h["seendate"] or "")[:8]
             day = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else "—"
             hid = add("H", "headline", f"[GDELT 標題｜{th.label}] {day} {h['domain']}（{h['language']}）：{h['title']}")
@@ -267,11 +274,21 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
     ms = signals.market_stats(conn)
     names = {"taiex": "加權指數（證交所）", "taiex_tri": "加權報酬指數（含息，FinMind）",
              "tpex": "櫃買指數（櫃買中心）", "tpex_tri": "櫃買報酬指數（含息，FinMind）"}
+
+    def span_chg(st: dict, key: str, days: int) -> str:
+        """變化率算不出來時說明原因：資料從哪天開始、還不夠長（證交所／櫃買 OpenAPI 只有當日資料，要逐日累積）。"""
+        if finite(st[key]):
+            return pct(st[key])
+        first, last = date.fromisoformat(st["first_date"]), date.fromisoformat(st["last_date"])
+        if first > last - timedelta(days=days):
+            return f"—（資料從 {st['first_date']} 開始，還不到 {days // 7} 週）"
+        return "—"
+
     for key, label in names.items():
         if key in ms:
             st = ms[key]
             fid = add("T", "market", f"[台股] {label} {st['last']:,.2f}（{st['last_date']}）；"
-                                     f"1週 {pct(st['chg_1w'])}、4週 {pct(st['chg_4w'])}")
+                                     f"1週 {span_chg(st, 'chg_1w', 7)}、4週 {span_chg(st, 'chg_4w', 28)}")
             sections["market"].append({"id": fid, "key": key, "label": label, **st})
     if "trade_value" in ms and ms["trade_value"]["avg_prev"]:
         st = ms["trade_value"]
@@ -394,14 +411,21 @@ def build(conn: Connection, cfg: Config, as_of: date) -> FactPack:
     arrow = {1: "↑", -1: "↓", 0: "?"}
     for r in results:
         t = cfg.target(r.code)
+        is_pct = cfg.factors[r.factor].transform == "pct"
+
+        def fval(x: float | None, signed: bool = True) -> str:
+            return pct(x, 2, signed) if is_pct else sig(x, 4, signed)
+
         text = (f"[曝險假設] {r.factor_label} 上升 → {t.name}({t.code}) {arrow[r.sign]}（{r.mechanism}）。"
                 f"歷史檢驗（同週週資料，{r.n} 週）：")
         if r.beta is not None:
-            text += f"β={r.beta:+.3f}、t={r.t:+.1f}、相關係數 {r.corr:+.2f} → {r.verdict}"
+            text += f"β={sig(r.beta)}、t={r.t:+.1f}、相關係數 {r.corr:+.2f} → {r.verdict}"
+            if finite(r.effect_1sd):
+                text += f"；因子變動一個標準差（{fval(r.x_sd, False)}）時，同週報酬平均差 {pct(r.effect_1sd)}"
         else:
             text += r.verdict
         if finite(r.latest_factor_change):
-            text += f"。最近一週因子值 {r.latest_factor_change:+.4g}（{r.latest_week} 當週）"
+            text += f"。最近一週因子值 {fval(r.latest_factor_change)}（{r.latest_week} 當週）"
         fid = add("X", "exposure", text, r.code)
         sections["sensitivity"].append({"id": fid, **asdict(r)})
         for row in targets_meta:

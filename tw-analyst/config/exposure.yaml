@@ -7,6 +7,7 @@
 #   series     資料庫中的序列代號
 #   transform  diff（差值）| pct（變動率）| level（原值）
 #   agg        週資料取法：last（週五值）| mean（週平均）| sum（週加總）
+#   scale      （選填）先把原始序列乘上這個數再計算，例如 1.0e-8 把「元」換成「億元」；預設 1
 # hypotheses:
 #   sign  +1：因子上升時標的傾向上漲；-1：傾向下跌；0：方向不確定，交給資料判斷
 factors:
@@ -18,7 +19,7 @@ factors:
   usd_broad:    {label: "美元指數週變化率",                 source: fred,    series: DTWEXBGS,     transform: pct,   agg: last}
   epu:          {label: "美國政策不確定性（週平均）變化",   source: fred,    series: USEPUINDXD,   transform: diff,  agg: mean}
   gprd:         {label: "全球地緣政治風險（週平均）變化",   source: gpr,     series: GPRD,         transform: diff,  agg: mean}
-  foreign_flow: {label: "外資買賣超週加總（FinMind 原始單位）", source: finmind, series: "inst:Foreign_Investor:net", transform: level, agg: sum}
+  foreign_flow: {label: "外資買賣超週加總（億元）", source: finmind, series: "inst:Foreign_Investor:net", transform: level, agg: sum, scale: 1.0e-8}
   margin:       {label: "融資餘額（金額）週變化率",         source: finmind, series: "margin:MarginPurchaseMoney:TodayBalance", transform: pct, agg: last}
 
 hypotheses:

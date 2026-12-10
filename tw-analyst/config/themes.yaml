@@ -1,7 +1,12 @@
 # GDELT DOC 2.0 新聞主題。query 語法見 https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/
-# - 片語用雙引號；OR 必須包在括號內；括號外的詞為 AND。
+# - 片語用雙引號；OR 必須包在括號內，而且括號不能巢狀；括號外的詞為 AND。
 # - GDELT 會把 65 種語言的報導機器翻譯後一起搜尋，所以英文查詢也涵蓋中文媒體。
 # - sourcecountry:taiwan 只看台灣媒體。
+# - repeat3:"word" 要求某個單字在文章裡至少出現 3 次（只能放單字），可排除只是順帶提到的文章。
+# - DOC API 是全文搜尋，沒有「只比對標題」的語法，所以標題沒提到主題的文章也會被算進去。
+#
+# title_terms（選填）：報告列出的代表性標題，只留標題含任一詞的文章（不分大小寫、部分比對即可）。
+#   標題是原文語言，所以要列出各語言的寫法。只影響列出的標題，不影響熱度計數（計數由 GDELT 依 query 算）。
 themes:
   - key: ai_semis
     label: "AI 晶片與資料中心需求"
@@ -12,6 +17,9 @@ themes:
   - key: taiwan_strait
     label: "台海情勢"
     query: 'Taiwan ("Taiwan Strait" OR "military drills" OR blockade)'
+    # 2026-12-10 的報告裡，這個主題的標題混進「中國軟體業營收」「福建對非洲貿易」等標題完全沒提到台灣的文章
+    title_terms: [Taiwan, Taïwan, Taiwán, Tajwan, Tayvan, Тайван, 대만, Đài Loan, ไต้หวัน, تايوان,
+                  台灣, 臺灣, 台湾, 台海, 兩岸, 两岸, 對台, 对台, 解放軍, 解放军, 共軍, 共军]
   - key: us_tariffs
     label: "美國關稅"
     query: '(tariff OR tariffs) (Taiwan OR semiconductor OR semiconductors)'

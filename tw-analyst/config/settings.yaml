@@ -32,7 +32,8 @@ gdelt:
   min_interval_seconds: 6     # GDELT 回應 429 時要求「每 5 秒最多一次」
   timeline_timespan: "3m"     # DOC API 只能查最近 3 個月；每次收集都會存進資料庫，歷史會逐漸累積
   artlist_timespan: "7d"
-  artlist_max: 8
+  artlist_max: 20             # 每個主題每次收集幾篇標題（同一個請求，多抓不會多花請求次數）
+  headlines_per_theme: 8      # 報告與事實包每個主題最多列幾篇（依 themes.yaml 的 title_terms 篩選後）
   max_retries: 2              # 每個請求遇到 429／無回應時最多重試幾次
   stop_after_throttled_themes: 2  # 連續這麼多個主題被限流就停止本次 GDELT 收集（0 = 不停止）
 
