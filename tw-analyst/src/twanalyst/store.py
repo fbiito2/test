@@ -9,7 +9,14 @@ series_obs 是通用時間序列表，source / series_id 命名規則：
   twse       TAIEX、TradeValue
   tpex       TPEX_INDEX、inst:<法人別>:net
   finmind    TRI:TAIEX、TRI:TPEx、inst:<name>:net、margin:<name>:TodayBalance
-  ptt        posts、mention:<代號>（只存每日計數）
+  ptt        posts、mention:<代號>、bull:<代號>、bear:<代號>（只存每日計數；bull／bear 是標題寫「[標的]…多／空」的篇數）
+  ndc        國發會景氣指標（月，日期為「資料月份後第二個月的 1 日」，見 sources/ndc.py）：leading、leading_cyc、
+             coincident、lagging、score、export_orders
+  noaa       ONI（聖嬰指數，三個月移動平均；日期為「季的最後一個月的下個月 1 日」，見 sources/noaa.py）
+
+新聞與公告：
+  articles       GDELT 主題標題（theme＝主題代號）與中央社 RSS（theme＝cna，category＝RSS 分類，summary＝導言）
+  announcements  上市櫃公司重大訊息（證交所／櫃買 OpenAPI，每天只給最近一天，要每天收）
 
 全市場篩選用的表：
   universe_prices  上市櫃公司的每日收盤價與成交金額（未還原；只給篩選用，資料量大所以欄位精簡）
@@ -110,14 +117,20 @@ CREATE TABLE IF NOT EXISTS listings (
   code TEXT PRIMARY KEY, market TEXT,
   listed TEXT,                -- 在目前這個市場（上市或上櫃）的掛牌日期
   updated TEXT);
+
+CREATE TABLE IF NOT EXISTS announcements (
+  code TEXT NOT NULL, ann_date TEXT NOT NULL, ann_time TEXT NOT NULL, subject TEXT NOT NULL,
+  name TEXT, market TEXT, clause TEXT, fact_date TEXT, body TEXT, fetched_at TEXT,
+  PRIMARY KEY (code, ann_date, ann_time, subject));
 """
 
 # 表已經存在時 CREATE TABLE IF NOT EXISTS 不會補新欄位：舊資料庫缺的欄位在連線時補上（表, 欄位, SQLite 型別）
-ADDED_COLUMNS = [("predictions", "role", "TEXT")]
+ADDED_COLUMNS = [("predictions", "role", "TEXT"), ("articles", "category", "TEXT"), ("articles", "summary", "TEXT")]
 
 
 TABLES = ["series_obs", "prices", "price_events", "revenue", "valuation", "articles", "pm_markets",
-          "runs", "reports", "predictions", "universe_prices", "universe", "disposals", "securities", "listings"]
+          "runs", "reports", "predictions", "universe_prices", "universe", "disposals", "securities", "listings",
+          "announcements"]
 IDENTITY_TABLES = ["runs", "reports"]  # id 自動編號的表
 
 
@@ -284,10 +297,21 @@ def upsert_valuation(conn: Connection, rows: Sequence[dict]) -> int:
 
 def upsert_articles(conn: Connection, rows: Sequence[dict]) -> int:
     conn.executemany(
-        """INSERT INTO articles(theme, url, title, seendate, domain, language, sourcecountry, fetched_at)
-           VALUES (:theme,:url,:title,:seendate,:domain,:language,:sourcecountry,:fetched_at)
+        """INSERT INTO articles(theme, url, title, seendate, domain, language, sourcecountry, fetched_at, category, summary)
+           VALUES (:theme,:url,:title,:seendate,:domain,:language,:sourcecountry,:fetched_at,:category,:summary)
            ON CONFLICT(theme, url) DO UPDATE SET title=excluded.title, seendate=excluded.seendate,
-             fetched_at=excluded.fetched_at""", rows)
+             fetched_at=excluded.fetched_at, category=COALESCE(excluded.category, articles.category),
+             summary=COALESCE(excluded.summary, articles.summary)""",
+        [{"category": None, "summary": None, **r} for r in rows])
+    return len(rows)
+
+
+def upsert_announcements(conn: Connection, rows: Sequence[dict]) -> int:
+    cols = ["code", "ann_date", "ann_time", "subject", "name", "market", "clause", "fact_date", "body", "fetched_at"]
+    sql = (f"INSERT INTO announcements({','.join(cols)}) VALUES ({','.join(':' + c for c in cols)}) "
+           f"ON CONFLICT(code, ann_date, ann_time, subject) DO UPDATE SET "
+           + ",".join(f"{c}=excluded.{c}" for c in cols[4:]))
+    conn.executemany(sql, [{c: r.get(c) for c in cols} for r in rows])
     return len(rows)
 
 

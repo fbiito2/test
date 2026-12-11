@@ -5,7 +5,8 @@ import pandas as pd
 
 from conftest import FIXTURES, load_fixture
 from twanalyst import store
-from twanalyst.config import Target
+from twanalyst.context import TAIPEI
+from twanalyst.news import StockMatcher
 from twanalyst.sources import finmind, fred, gdelt, gpr, polymarket, ptt, tpex, twse
 
 
@@ -177,11 +178,30 @@ def test_ptt_index_parsing_and_counts():
     posts, prev = ptt.parse_index(page)
     assert prev == "/bbs/Stock/index100.html"
     assert len(posts) == 4  # 已刪除文章沒有連結、置底文在分隔線後都不算
-    targets = [Target("2330", "台積電", "twse", "stock", ("台積電", "TSMC")), Target("2317", "鴻海", "twse", "stock", ("鴻海",))]
-    per_day, mentions = ptt.count_mentions(posts, targets)
+    matcher = StockMatcher({"2330": ["台積電", "TSMC"], "2317": ["鴻海"]})
+    per_day, mentions, bull, bear = ptt.count_mentions(posts, matcher)
     # 最早那天（12/08）可能只抓到部分，不計
     assert dict(per_day) == {"2026-12-09": 3}
     assert mentions["2330"]["2026-12-09"] == 2 and mentions["2317"]["2026-12-09"] == 1
+    assert bull == {} and bear == {}
+
+
+def test_ptt_stance_counts_only_target_posts():
+    assert ptt.stance("[標的] 2330 台積電 多") == "bull" and ptt.stance("[標的] 2317 鴻海 空") == "bear"
+    assert ptt.stance("[標的] 2330 台積電 多/空 都有可能") is None      # 兩個方向都寫：不算
+    assert ptt.stance("[標的] 2330 台積電 討論") is None                 # 沒寫方向
+    assert ptt.stance("Re: [標的] 2330 台積電 多") is None               # 回文不算
+    assert ptt.stance("[新聞] 台積電 多頭") is None
+    matcher = StockMatcher({"2330": ["台積電"], "2317": ["鴻海"]})
+    d1, d2 = datetime(2026, 12, 8, 9, tzinfo=TAIPEI), datetime(2026, 12, 9, 9, tzinfo=TAIPEI)
+    posts = [(d1, "[標的] 2330 台積電 多"),                   # 最早那天：不計
+             (d2, "[標的] 2330 台積電 多"),
+             (d2, "[標的] 2317 鴻海 空 （順便提 2330）"),       # 方向算給第一檔（標的本身）
+             (d2, "Re: [標的] 2330 台積電 多")]
+    per_day, mentions, bull, bear = ptt.count_mentions(posts, matcher)
+    assert dict(per_day) == {"2026-12-09": 3}
+    assert mentions["2330"]["2026-12-09"] == 3 and mentions["2317"]["2026-12-09"] == 1
+    assert bull == {"2330": {"2026-12-09": 1}} and bear == {"2317": {"2026-12-09": 1}}
 
 
 def test_store_prices_finmind_has_priority(conn):

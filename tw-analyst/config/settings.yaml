@@ -35,6 +35,12 @@ gdelt:
   artlist_max: 20             # 每個主題每次收集幾篇標題（同一個請求，多抓不會多花請求次數）
   headlines_per_theme: 8      # 報告與事實包每個主題最多列幾篇（依 themes.yaml 的 title_terms 篩選後）
   max_retries: 2              # 每個請求遇到 429／無回應時最多重試幾次
+  # 2026-12-11 實測：TCP 連線 0.2 秒，但 TLS 交握每次要 9.5～9.7 秒，而 HTTPS 的交握算在連線逾時裡，
+  # 原本所有來源共用的 10 秒幾乎每次都逾時（NAS 與筆電都一樣）。
+  connect_timeout: 30
+  read_timeout: 120
+  # 同一天實測：兩個請求隔約 19 秒仍收到 429，GDELT 的限流不只「每 5 秒 1 次」；被限流或沒回應時等久一點再重試
+  retry_wait_seconds: 30      # 第 1 次重試等 30 秒、第 2 次 60 秒
   stop_after_throttled_themes: 2  # 連續這麼多個主題被限流就停止本次 GDELT 收集（0 = 不停止）
 
 finmind:
@@ -62,10 +68,15 @@ screen:
   fetch_events: true          # 產生報告時向 FinMind 補候選股的除權息（每檔 2 個請求），報酬與基準率才會還原配息；
                               # 查不成不影響報告，只會在警示裡註明。設 false 就不在 report 時連 FinMind
   # 總分 = 各項分數 × 權重 的加總。macro：對 AI 判斷的總經情境的歷史反應；industry：AI 看好／看壞的產業（−1～+1）；
+  # news：AI 依中央社標題、重大訊息、PTT 篇數判斷的個股利多／利空 × 信心 × news_scale（−3～+3）；
   # momentum：近 12 週報酬；revenue：月營收年增率。macro、momentum、revenue 在通過門檻的股票之間標準化（z 分數）。
   # 某一檔缺某一項資料：那一項當 0（＝平均）。某一項對所有股票都算不出來（例如 dry-run 沒有 AI 的判斷，
-  # 就沒有 macro 與 industry）：那一項整個不計，其餘權重等比例放大。
-  weights: {macro: 0.4, industry: 0.2, momentum: 0.2, revenue: 0.2}
+  # 就沒有 macro、industry 與 news）：那一項整個不計，其餘權重等比例放大。
+  # 2026-12-11 加入 news（使用者：新聞、輿論、國內與國際情勢、氣候都要收集並加入篩選分數）：news 佔 0.2，
+  # 其他四項照原本的比例（0.4：0.2：0.2：0.2）縮成 0.8。所以 AI 沒有對任何個股表態時，排名和加入之前完全一樣。
+  # 權重是起始值，還沒有驗證過。
+  weights: {macro: 0.32, industry: 0.16, news: 0.2, momentum: 0.16, revenue: 0.16}
+  news_scale: 3               # AI 表態「有利、信心 1」的股票，新聞輿論這一項是 +3（和 z 分數的上限相同）
 
 # 市場關注度：資金是不是開始往某個產業或題材集中、從哪一天開始（報告的「市場關注度」一節）。
 # 只用篩選名單成員每天的成交金額，不另外收集資料。想追蹤的題材股名單寫在 groups.yaml。
@@ -81,10 +92,77 @@ twse_tpex:
   min_interval_seconds: 1.0
 
 ptt:
-  enabled: false              # 預設關閉；開啟前請先讀 README 的「PTT」一節
+  enabled: true               # 2026-12-11 使用者決定開啟（README 的「PTT」一節）：只讀索引頁、只存篇數，標題不交給 AI
   board: Stock
-  pages: 5
+  lookback_hours: 36          # 每次往回讀到幾小時前，讓前一天整天都被涵蓋
+  max_pages: 60               # 最多讀幾頁（每頁 20 篇）
   min_interval_seconds: 3
+
+# 中央社 RSS（中央通訊社，https://www.cna.com.tw/）：每個分類只提供最新 20 則（國際最快，2026-12-11 實測 20 則
+# 只涵蓋約 4.7 小時），所以排程每 2 小時收一次。
+# 使用規範（2026-12-11 讀過）：個人、非商業使用，註明出處；只存標題、導言與連結，不存全文。
+cna:
+  feeds: [finance, technology, intworld, mainland, politics]   # 產經、科技、國際、兩岸、政治
+  min_interval_seconds: 2
+
+# 新聞輿論事實（交給 AI 判斷個股的新聞輿論影響，結果進篩選分數的 news 一項）
+news:
+  days: 7                     # 看最近幾天
+  cna_per_stock: 3            # 提到同一檔股票的中央社標題最多給幾則
+  cna_max_stock_headlines: 60 # 提到股票的標題最多給幾則
+  cna_max_theme_headlines: 50 # 沒提到股票、但和下面關鍵詞有關的標題最多給幾則
+  # 單獨的「AI」太廣（2026-12-11 實測：一天裡大半是 AI 資安、監管、應用的國際新聞，和台股供應鏈無關），改用「伺服器」
+  cna_terms: ["關稅", "美中", "中美", "川普", "晶片", "半導體", "伺服器", "輝達", "出口", "外銷訂單", "央行", "升息", "降息",
+              "利率", "通膨", "新台幣", "匯率", "台股", "美股", "油價", "景氣", "經濟成長", "軍演", "共軍", "地震", "颱風",
+              "停電", "缺電", "聖嬰"]
+  announce_max_stocks: 50     # 重大訊息：最多列幾檔（非例行公告多的優先）
+  announce_per_stock: 4       # 每檔最多列幾則
+  announce_subject_chars: 80
+  ptt_top: 15                 # PTT：標題提到最多的前幾檔各給一筆事實
+  # 公司簡稱是一般用語的（例如「世界」「統一」「創意」），標題裡要寫出這些詞才算提到；空清單＝只認代號
+  ambiguous_names:
+    創意: [創意電子]
+    南亞: [南亞塑膠]
+    全新: [全新光電]
+    資通: [資通電腦]
+    大量: [大量科技]
+    世界: [世界先進]
+    力成: [力成科技]
+    尖點: [尖點科技]
+    新代: [新代科技]
+    統一: [統一企業]
+    佳能: [佳能企業]
+    美時: [美時化學, 美時製藥]
+    光環: [光環科技]
+    陽明: [陽明海運]
+    東洋: [東洋製藥]
+    東台: [東台精機]
+    創見: [創見資訊]
+    正達: [正達國際]
+    可成: [可成科技]
+    順德: [順德工業]
+    至上: [至上電子]
+    合一: [合一生技]
+    正文: [正文科技]
+    精誠: [精誠資訊]
+    兆赫: [兆赫電子]
+    大同: [大同公司]
+    新興: [新興航運]
+    長興: [長興材料]
+    東陽: [東陽實業]
+    金寶: [金寶電子]
+    漢唐: [漢唐集成]
+    上銀: [上銀科技]
+    致新: [致新科技]
+    中環: []
+    上品: []
+    精確: []
+    高技: []
+    高力: []
+    安國: []
+    大甲: []
+    騰雲: []
+    青雲: []
 
 polymarket:
   queries: ["taiwan", "fed rate", "tariff", "recession", "semiconductor"]
@@ -115,7 +193,12 @@ fred_series:
 # times 一定要加引號："08:00"（不加引號時 YAML 會把 20:00 讀成數字 1200，程式會拒絕啟動）。
 # run_at_start：排程啟動時先跑一次（NAS 重開機或停機後，補收當天還拿得到的快照）。
 # 錯過的時間（前一個工作還在跑、停機）在 1 小時內會補跑，更早的不補，只記錄在輸出裡。
+# 2026-12-11 加了 GDELT（平日兩次）、中央社與重大訊息（每 2 小時：中央社每個分類只列最新 20 則；
+# 重大訊息的開放資料只給最近一個發言日，櫃買會落後一兩天）、PTT（每天兩次）。同一時間到的工作依這裡的順序一個接一個跑。
 schedule:
-  - {name: collect, days: mon-fri, times: ["08:00", "20:00"], args: [collect, --only, "twse,tpex"], run_at_start: true}
+  - {name: collect, days: mon-fri, times: ["08:00", "20:00"], args: [collect, --only, "twse,tpex,gdelt"], run_at_start: true}
+  - {name: news,    days: mon-sun, times: ["00:00", "02:00", "04:00", "06:00", "08:00", "10:00", "12:00", "14:00", "16:00",
+                                           "18:00", "20:00", "22:00"], args: [collect, --only, "cna,mops"], run_at_start: true}
+  - {name: ptt,     days: mon-sun, times: ["08:30", "20:30"], args: [collect, --only, ptt]}
   - {name: report,  days: sat,     times: ["09:00"],          args: [report, --collect]}
   - {name: backup,  days: sun,     times: ["06:00"],          args: [backup]}   # 備份到 data/backups/，保留最新 8 個

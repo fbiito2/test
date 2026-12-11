@@ -190,7 +190,16 @@ def test_report_section_and_tilt_column(db, cfg):
     fp, out = full_report(db, cfg)
     assert out["industry_tilts"][0]["industry"] == "丁產業"
     text = render(cfg, fp, out, None, None, dry_run=False)
-    assert text.index("## 我的持股") < text.index("## 市場關注度（產業與題材）") < text.index("## 全球情勢")
+    # 依據在前、結論在後（2026-12-11 起）：全球情勢 → 市場關注度 → 持股
+    assert text.index("## 全球情勢") < text.index("## 市場關注度（產業與題材）") < text.index("## 我的持股")
+    # 持股表多兩欄：AI 判斷的全球情勢方向、程式算的關注度狀態；各檔段落是兩項依據的全文，再接動作的理由
+    mine = text.split("## 我的持股")[1].split("## 逐檔說明")[0]
+    assert "| 全球情勢 | 市場關注度 |" in mine
+    hot = next(line for line in mine.splitlines() if line.startswith("| [3004 "))
+    assert "| 有利 | 異常活躍（2026-12-01 起） |" in hot
+    assert "| 有利 | — |" in next(line for line in mine.splitlines() if line.startswith("| [2330 "))  # 不在篩選名單內，沒有關注度
+    assert "**全球情勢的影響（有利）：** 測試：全球情勢對 2330 有利 〔[" in mine
+    assert "**市場關注度：** 測試：2330 的關注度 〔[A" in mine and "**動作的理由：** 測試理由" in mine
     sec = text.split("## 市場關注度（產業與題材）")[1].split("\n## ")[0]
     assert "到 2026-12-08，可以判斷的 24 檔裡有 6 檔（25%）異常活躍，4 週前（2026-11-10）是 0%" in sec
     assert "<!-- chart:attention -->" in sec and "<!-- chart:attrend -->" in sec
@@ -213,7 +222,7 @@ def test_report_section_and_tilt_column(db, cfg):
     assert "最近 5 個交易日才開始異常活躍的有 1 檔（[A5](#fact-A5)）" in fresh and "| 3002 合成02 | 乙產業 |" in fresh
     assert "不是預測" in fresh
     # 產業傾向表多一欄：程式算的關注度
-    tilt = text.split("## 因子展望與產業傾向")[1].split("\n## ")[0]
+    tilt = text.split("## 因子展望、產業傾向與新聞輿論")[1].split("\n## ")[0]
     assert "| 產業 | 看法 | 信心 | 市場關注度 | 理由 | 依據 |" in tilt
     assert "| 丁產業 | 看好 | 0.50 | 高度關注（5／6 檔異常活躍） |" in tilt and "不是 AI 的判斷" in tilt
     # 逐檔說明：異常活躍的標了起始日
@@ -244,8 +253,8 @@ def test_charts(db, cfg):
     # 整頁：兩張圖都在「市場關注度」一節，頁首有捷徑
     html = webpage.build(render(cfg, fp, out, None, None, dry_run=False), charts.build_all(cfg, fp, out))
     assert '<h2 id="attention">' in html and '<a href="#attention">市場關注度</a>' in html
-    assert html.index('<h2 id="attention">') < html.index('id="chart-attention"') < html.index('id="chart-attrend"') < html.index(
-        '<h2 id="global">')
+    assert html.index('<h2 id="global">') < html.index('<h2 id="attention">') < html.index('id="chart-attention"') < html.index(
+        'id="chart-attrend"') < html.index('<h2 id="picks">')
     assert '<a href="#chart-attention">市場關注度</a><a href="#chart-attrend">關注度走勢</a>' in html
     # 沒有明顯偏高的產業或題材：走勢圖不畫，點圖只剩對照
     quiet = factpack.FactPack.from_json(fp.to_json())

@@ -1,10 +1,13 @@
 """全市場篩選：把「對全球情勢的判斷」換成每一檔股票的分數，挑出候選交給 AI 逐檔評估。
 
-四項分數（權重在 settings 的 screen.weights）：
+五項分數（權重在 settings 的 screen.weights）：
   macro     總經契合度。每檔股票的週報酬對所有因子的週變化做多元迴歸（同週、最近最多 lookback_weeks 週，
             因子先標準化），再代入 AI 判斷的情境（每個因子：方向 × 信心，單位是一個標準差），得到「情境成真時
             這檔股票同週報酬平均差多少」；估計不準的（t 值小）往 0 收縮：預估值 × t²／(1＋t²)。
+            因子包含國發會景氣指標與聖嬰指數（月資料，每月變一次，其餘週數變化為 0）。
   industry  產業傾向：AI 看好（+）或看壞（−）的產業 × 信心，範圍 −1～+1。
+  news      新聞輿論：AI 依中央社標題、重大訊息、PTT 篇數判斷「對這檔有利（+）或不利（−）」× 信心 × news_scale，
+            範圍 −news_scale～+news_scale（預設 ±3，和 z 分數同一個尺度）；AI 沒提到的股票是 0。
   momentum  近 12 週還原報酬。
   revenue   月營收年增率與累計年增率的平均（各自截到 −50%～+100%）。
 macro、momentum、revenue 在通過門檻的股票之間標準化成 z 分數（限制在 ±3）；缺資料的項目當 0（＝平均）。
@@ -29,9 +32,11 @@ from twanalyst.sensitivity import factor_data
 from twanalyst.signals import finite
 from twanalyst.store import Connection
 
-PARTS = ("macro", "industry", "momentum", "revenue")
-PART_LABELS = {"macro": "總經契合", "industry": "產業傾向", "momentum": "12週動能", "revenue": "營收成長"}
-DEFAULT_WEIGHTS = {"macro": 0.4, "industry": 0.2, "momentum": 0.2, "revenue": 0.2}
+PARTS = ("macro", "industry", "news", "momentum", "revenue")
+PART_LABELS = {"macro": "總經契合", "industry": "產業傾向", "news": "新聞輿論", "momentum": "12週動能", "revenue": "營收成長"}
+DEFAULT_WEIGHTS = {"macro": 0.32, "industry": 0.16, "news": 0.2, "momentum": 0.16, "revenue": 0.16}
+JUDGED = ("industry", "news")  # AI 表態才有值的項目：全部是 0 代表這次沒有表態，整項不計
+NEWS_SCALE = 3.0
 Z_CLIP = 3.0
 RET_CLIP = 0.3             # 週報酬超過 ±30% 的截到 ±30% 再做迴歸，避免單一極端週決定係數
 REV_CLIP = (-50.0, 100.0)  # 營收年增率（%）截到這個範圍再標準化
@@ -45,12 +50,15 @@ STANCES = {"favor": 1.0, "avoid": -1.0}
 
 @dataclass
 class Outlook:
-    """AI 對未來幾週的判斷，換成數字：因子代號／產業 → 方向 × 信心（−1～+1）。"""
+    """AI 對未來幾週的判斷，換成數字：因子代號／產業／個股 → 方向 × 信心（−1～+1）。"""
     factors: dict[str, float] = field(default_factory=dict)
     industries: dict[str, float] = field(default_factory=dict)
+    stocks: dict[str, float] = field(default_factory=dict)   # 新聞輿論對個股的影響（stock_news）
 
 
-def outlook_from(view: dict | None) -> Outlook | None:
+def outlook_from(view: dict | None, news_by_code: dict[str, list[str]] | None = None) -> Outlook | None:
+    """news_by_code：代號 → 提到這檔的新聞、重大訊息、PTT 事實編號。有給時，新聞輿論的表態必須引用其中至少一筆才算
+    （AI 輸出的格式只限制了代號，沒辦法限制引用的事實；沒引用到的那一筆不進分數，報告的檢查會列出來）。"""
     if not view:
         return None
 
@@ -65,6 +73,13 @@ def outlook_from(view: dict | None) -> Outlook | None:
         o.factors[str(f.get("factor"))] = DIRECTIONS.get(f.get("direction"), 0.0) * conf(f.get("confidence"))
     for t in view.get("industry_tilts") or []:
         o.industries[str(t.get("industry"))] = STANCES.get(t.get("stance"), 0.0) * conf(t.get("confidence"))
+    for s in view.get("stock_news") or []:
+        code = str(s.get("code"))
+        if code in o.stocks:
+            continue   # 重複的只算第一筆
+        if news_by_code is not None and not set(map(str, s.get("fact_ids") or [])) & set(news_by_code.get(code, [])):
+            continue
+        o.stocks[code] = STANCES.get(s.get("stance"), 0.0) * conf(s.get("confidence"))
     return o
 
 
@@ -110,7 +125,7 @@ def prepare(conn: Connection, cfg: Config, as_of: date) -> Prepared:
     cols: dict[str, pd.Series] = {}
     dropped: list[str] = []
     for key, f in cfg.factors.items():
-        x, _ = factor_data(conn, f)
+        x, _ = factor_data(conn, f, cutoff or as_of)
         if cutoff is not None:
             x = x.loc[:pd.Timestamp(cutoff)]
         if int(x.iloc[-lookback:].count()) < min_weeks:
@@ -266,6 +281,9 @@ def run(prep: Prepared, cfg: Config, outlook: Outlook | None = None, exclude: se
     a_full = np.column_stack([np.ones(len(xz)), xz.to_numpy()]) if k else np.empty((0, 1))
     tilts = dict(outlook.industries) if outlook else {}
     have_tilt = any(v != 0 for v in tilts.values())
+    news_scale = float(cfg.s("screen", "news_scale", default=NEWS_SCALE))
+    news = dict(outlook.stocks) if outlook else {}
+    have_news = any(v != 0 for v in news.values())
 
     rows: list[dict] = []
     for m in prep.members:
@@ -286,7 +304,8 @@ def run(prep: Prepared, cfg: Config, outlook: Outlook | None = None, exclude: se
                "ret_4w": ps.trailing_return(28), "ret_12w": ps.trailing_return(91),
                "rev_yoy": rev_yoy, "rev_cum_yoy": rev_cum, "_rev": rev_score, "_macro": None,
                "macro_ret": None, "macro_t": None, "r2": None, "betas": {},
-               "tilt": tilts.get(m["industry"], 0.0) if have_tilt else None}
+               "tilt": tilts.get(m["industry"], 0.0) if have_tilt else None,
+               "_news": news.get(code, 0.0) * news_scale if have_news else None}
         if k:
             fit = regress(y.to_numpy(), a_full, keys, scen if have_macro else None)
             if fit:
@@ -303,14 +322,15 @@ def run(prep: Prepared, cfg: Config, outlook: Outlook | None = None, exclude: se
     z = {"macro": zscores([r["_macro"] for r in rows]) if have_macro else [None] * len(rows),
          "momentum": zscores([r["ret_12w"] for r in rows]),
          "revenue": zscores([r["_rev"] for r in rows]),
-         "industry": [r["tilt"] for r in rows]}
-    active = [p for p in PARTS if weights.get(p, 0) > 0 and any(finite(v) and (p != "industry" or v != 0) for v in z[p])]
+         "industry": [r["tilt"] for r in rows],
+         "news": [r["_news"] for r in rows]}
+    active = [p for p in PARTS if weights.get(p, 0) > 0 and any(finite(v) and (p not in JUDGED or v != 0) for v in z[p])]
     total_w = sum(weights[p] for p in active)
     used = {p: weights[p] / total_w for p in active} if total_w > 0 else {}
     for i, r in enumerate(rows):
         r["parts"] = {p: (z[p][i] if finite(z[p][i]) else None) for p in PARTS}
         r["score"] = float(sum(w * (r["parts"][p] or 0.0) for p, w in used.items()))
-        for tmp in ("_macro", "_rev", "tilt"):
+        for tmp in ("_macro", "_rev", "tilt", "_news"):
             r.pop(tmp)
     rows.sort(key=lambda r: (-r["score"], r["value_rank"] or 10 ** 9))
     for i, r in enumerate(rows, 1):
@@ -341,6 +361,7 @@ def run(prep: Prepared, cfg: Config, outlook: Outlook | None = None, exclude: se
         "scenario": [{"factor": key, "label": cfg.factors[key].label, "move": float(scen[i])}
                      for i, key in enumerate(keys) if scen[i] != 0],
         "tilts": {ind: v for ind, v in tilts.items() if v != 0},
+        "news": {c: v for c, v in news.items() if v != 0}, "news_scale": news_scale,
         "rows": [{kk: v for kk, v in r.items() if kk != "betas"} for r in rows[:TOP_ROWS]],
         "detail": {c: by_code[c] for c in rows_order(rows, keep)},
     })

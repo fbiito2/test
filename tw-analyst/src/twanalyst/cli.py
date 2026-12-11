@@ -158,7 +158,7 @@ def cmd_report(args) -> int:
     view = first.output if first else None
 
     # 2. 程式依判斷篩選全市場；沒有 AI 判斷時（dry-run 或第一步失敗）只用動能與營收
-    outlook = screen.outlook_from(view)
+    outlook = screen.outlook_from(view, fp.sections.get("news_by_code") or {})
     skip = set(cfg.target_codes()) | {h.code for h in cfg.holdings}
     scr = screen.run(prep, cfg, outlook, exclude=skip) if prep is not None else None
     for again in range(RESCREENS, -1, -1):

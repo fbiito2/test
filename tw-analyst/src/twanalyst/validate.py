@@ -9,11 +9,43 @@ from dataclasses import dataclass, field
 
 from twanalyst import holdings as hold
 from twanalyst.factpack import FactPack
+from twanalyst.synthesize import GLOBAL_LINKS, GLOBAL_PREFIXES, MAX_STOCK_NEWS
 
 _NUM = re.compile(r"[-+−]?\d[\d,]*\.\d+%?|[-+−]?\d[\d,]*%")
 DIRECTIONS = ("up", "down", "flat")
 STANCES = ("favor", "avoid")
 MAX_TILTS = 6
+
+# AI 輸出裡寫給人看的文字欄位。其餘欄位是代號、列舉值、數字或事實編號，程式要拿去比對，不能改動
+TEXT_FIELDS = frozenset({"headline", "global_summary", "title", "detail", "taiwan_impact", "description", "triggers",
+                         "driver", "channel", "reason", "data_gaps", "thesis", "point", "invalidation", "watch_next",
+                         "rationale", "portfolio_note", "sensitivity_notes"})
+# 程式內部的英文名稱：小寫、用底線連接（例如 global_view、prob_up_4w、low_12w）
+_INTERNAL_NAME = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
+
+
+def map_text(output, fn):
+    """對 AI 輸出裡寫給人看的文字欄位逐一套用 fn，回傳新的副本（原本的 dict 不動）。"""
+    def walk(x, key=None):
+        if isinstance(x, dict):
+            return {k: walk(v, k) for k, v in x.items()}
+        if isinstance(x, list):
+            return [walk(v, key) for v in x]
+        if isinstance(x, str) and key in TEXT_FIELDS:
+            return fn(x)
+        return x
+    return walk(output)
+
+
+def internal_names(output) -> set[str]:
+    """AI 寫給人看的文字裡出現的程式內部英文名稱。"""
+    found: set[str] = set()
+
+    def collect(s: str) -> str:
+        found.update(_INTERNAL_NAME.findall(s))
+        return s
+    map_text(output, collect)
+    return found
 
 
 @dataclass
@@ -133,6 +165,29 @@ def validate(output: dict, fp: FactPack, codes: list[str] | None = None) -> Vali
         check_ids(where, t.get("fact_ids"))
     if len(tilts) > MAX_TILTS:
         v.warnings.append(f"產業傾向列了 {len(tilts)} 個，超過要求的 {MAX_TILTS} 個")
+    news_by_code: dict = fp.sections.get("news_by_code") or {}
+    seen_n: set[str] = set()
+    stock_news = output.get("stock_news") or []
+    for s in stock_news:
+        code = str(s.get("code"))
+        where = f"新聞輿論 {code}"
+        if code not in news_by_code:
+            v.errors.append(f"{where}：不在可以表態的清單裡（這週沒有提到它的新聞、重大訊息或 PTT 事實）")
+            continue
+        if code in seen_n:
+            v.errors.append(f"{where}：重複出現（篩選只用第一筆）")
+            continue
+        seen_n.add(code)
+        if s.get("stance") not in STANCES:
+            v.errors.append(f"{where}：必須是 favor 或 avoid，收到 {s.get('stance')!r}")
+        if not _prob(s.get("confidence")):
+            v.errors.append(f"{where}：信心不在 0–1：{s.get('confidence')!r}")
+        check_ids(where, s.get("fact_ids"))
+        if s.get("fact_ids") and not set(map(str, s["fact_ids"])) & set(news_by_code[code]):
+            v.errors.append(f"{where}：沒有引用提到這檔的新聞、重大訊息或 PTT 事實（這一筆沒有放進篩選分數）")
+        check_numbers(where, s.get("reason", ""), s.get("fact_ids"))
+    if len(stock_news) > MAX_STOCK_NEWS:
+        v.warnings.append(f"新聞輿論列了 {len(stock_news)} 檔，超過要求的 {MAX_STOCK_NEWS} 檔")
 
     # ---- 推薦與沒推薦的候選 ----
     picks: list[str] = []
@@ -168,6 +223,28 @@ def validate(output: dict, fp: FactPack, codes: list[str] | None = None) -> Vali
             v.warnings.append(f"這些候選既沒有被推薦、也沒有說明為什麼不選：{loose}")
 
     # ---- 逐檔評估 ----
+    has_attention = any(fid.startswith("A") for fid in ids)
+    legacy_basis: list[str] = []   # 改版前的報告沒有這兩項（2026-12-11 起才有）
+
+    def check_basis(where: str, t: dict) -> None:
+        """每檔必填的兩項依據：全球情勢的影響（要引用全球或大盤的事實）、市場關注度（要引用 A 事實）。"""
+        g = t.get("global_link") or {}
+        if not str(g.get("point") or "").strip():
+            v.errors.append(f"{where}：沒有寫全球情勢的影響")
+        if g.get("direction") not in GLOBAL_LINKS:
+            v.errors.append(f"{where}：全球情勢的影響方向必須是 {'、'.join(GLOBAL_LINKS)} 其中之一，收到 {g.get('direction')!r}")
+        check_ids(f"{where} 全球情勢的影響", g.get("fact_ids"))
+        if g.get("fact_ids") and not any(str(f)[:1] in GLOBAL_PREFIXES and f in ids for f in g["fact_ids"]):
+            v.errors.append(f"{where}：全球情勢的影響沒有引用任何全球或大盤的事實（{'、'.join(GLOBAL_PREFIXES)} 開頭）")
+        check_numbers(f"{where} 全球情勢的影響", g.get("point", ""), g.get("fact_ids"))
+        a = t.get("attention_read") or {}
+        if not str(a.get("point") or "").strip():
+            v.errors.append(f"{where}：沒有寫市場關注度")
+        check_ids(f"{where} 市場關注度", a.get("fact_ids"), required=has_attention)
+        if has_attention and a.get("fact_ids") and not any(str(f).startswith("A") and f in ids for f in a["fact_ids"]):
+            v.errors.append(f"{where}：市場關注度沒有引用任何 A 開頭的事實")
+        check_numbers(f"{where} 市場關注度", a.get("point", ""), a.get("fact_ids"))
+
     seen: list[str] = []
     probs: dict[str, float] = {}
     for t in output.get("targets") or []:
@@ -199,12 +276,20 @@ def validate(output: dict, fp: FactPack, codes: list[str] | None = None) -> Vali
             for j, pt in enumerate(items, 1):
                 check_ids(f"{where} {kind} #{j}", pt.get("fact_ids"))
                 check_numbers(f"{where} {kind} #{j}", pt.get("point", ""), pt.get("fact_ids"))
+        if "global_link" in t or "attention_read" in t:
+            check_basis(where, t)
+        else:
+            legacy_basis.append(code)
         if code in passed_prob:
             v.warnings.append(f"{where}：同時出現在逐檔評估與「沒推薦的候選」，機率以逐檔評估的為準")
             v.valid_passed.discard(code)
         if ok:
             v.valid_codes.add(code)
 
+    if legacy_basis and len(legacy_basis) < len(seen):
+        v.errors.append(f"這些標的沒有寫全球情勢的影響與市場關注度：{legacy_basis}")
+    elif legacy_basis:
+        v.warnings.append("這份報告是改版前產生的：逐檔評估沒有「全球情勢的影響」與「市場關注度」兩項")
     if "targets" in output:
         must = picks + [c for c in codes if role.get(c) != "candidate"]
         absent = [c for c in must if c not in seen]
@@ -245,4 +330,9 @@ def validate(output: dict, fp: FactPack, codes: list[str] | None = None) -> Vali
         absent = [c for c in held if c not in seen_h]
         if absent:
             v.warnings.append(f"AI 沒有對這些持股給出動作：{absent}")
+
+    leaked = internal_names(output)
+    if leaked:
+        v.warnings.append(f"AI 的文字裡出現程式內部的英文名稱 {sorted(leaked)}：有對應中文的，報告顯示時已換成中文；"
+                          "其餘請人工確認意思")
     return v

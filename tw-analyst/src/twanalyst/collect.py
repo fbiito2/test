@@ -4,18 +4,22 @@ from __future__ import annotations
 
 from twanalyst import store, universe
 from twanalyst.context import Context
-from twanalyst.sources import PartialFailure, fred, gdelt, gpr, polymarket, ptt, tpex, twse
+from twanalyst.sources import PartialFailure, cna, fred, gdelt, gpr, mops, ndc, noaa, polymarket, ptt, tpex, twse
 from twanalyst.sources import finmind
 
 SOURCES = {
     "fred": fred.collect,
     "gpr": gpr.collect,
     "polymarket": polymarket.collect,
+    "ndc": ndc.collect,            # 國發會景氣指標（月）
+    "noaa": noaa.collect,          # 聖嬰指數 ONI（月）
     "twse": twse.collect,
     "tpex": tpex.collect,
+    "mops": mops.collect,          # 上市櫃重大訊息（只給最近一天，要每天收）
     "finmind": finmind.collect,
     "universe": universe.collect,  # 全市場篩選名單與歷史股價（用 FinMind 補，排在 finmind 之後共用每小時額度）
-    "ptt": ptt.collect,
+    "cna": cna.collect,            # 中央社 RSS（每個分類只有最新 20 則，要常收）
+    "ptt": ptt.collect,            # 要用篩選名單比對股票名稱，排在 universe 之後
     "gdelt": gdelt.collect,  # 最慢（每 6 秒一次請求），放最後
 }
 

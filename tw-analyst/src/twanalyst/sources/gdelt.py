@@ -32,7 +32,11 @@ def load_json_tolerant(raw: bytes | str, max_fixes: int = 100):
 
 def _request(ctx: Context, query: str, mode: str, **extra) -> dict:
     params = {"query": query, "mode": mode, "format": "json", **extra}
-    resp = ctx.http.get(URL, params=params, max_retries=int(ctx.cfg.s("gdelt", "max_retries", default=2)))
+    g = lambda key, default: ctx.cfg.s("gdelt", key, default=default)  # noqa: E731
+    # 2026-12-11 實測：TCP 連線 0.2 秒，但 TLS 交握每次 9.5～9.7 秒；交握算在連線逾時裡，共用的 10 秒幾乎每次都逾時
+    resp = ctx.http.get(URL, params=params, max_retries=int(g("max_retries", 2)),
+                        timeout=(float(g("connect_timeout", 30)), float(g("read_timeout", 120))),
+                        backoff_base=float(g("retry_wait_seconds", 30)))
     ctype = resp.headers.get("Content-Type", "")
     if "text/html" in ctype:
         # 查詢語法錯誤時 GDELT 會回 200 + text/html 的錯誤訊息

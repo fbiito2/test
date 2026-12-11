@@ -241,7 +241,7 @@ def test_holdings_in_the_report(conn, cfg):
     v = validate(out, fp)
     assert v.ok, v.errors
     md = render(cfg, fp, out, None, v, dry_run=False)
-    part = md.split("## 我的持股")[1].split("## 全球情勢")[0]
+    part = md.split("## 我的持股")[1].split("## 逐檔說明")[0]
     assert (f"共 3 檔（其中 1 檔沒有價格資料，不計入合計），市值合計 {value:,.0f} 元，成本合計 250,000 元，"
             f"未實現損益 {value - 250000:+,.0f} 元") in part
     assert "損益只算價差，沒有算手續費、證交稅，也沒有算持有期間領到的股利" in part
@@ -250,10 +250,10 @@ def test_holdings_in_the_report(conn, cfg):
     lv = tsmc["levels"]
     assert lines[0] == (f"| [2330 台積電](#t-2330) | 1,000 | 90.00 | {last['2330']:.2f} | {1000 * last['2330']:,.0f} | "
                         f"{1000 * (last['2330'] - 90):+,.0f} | {last['2330'] / 90 - 1:+.1%} | "
-                        f"{1000 * last['2330'] / value:.1%} | 續抱 | 0.60 | "
+                        f"{1000 * last['2330'] / value:.1%} | 續抱 | 0.60 | 有利 | — | "
                         f"60 日均線 {lv['ma60']:.2f}（{lv['ma60'] / last['2330'] - 1:+.1%}） | "
                         f"近 12 週最低收盤 {lv['low_12w']:.2f}（{lv['low_12w'] / last['2330'] - 1:+.1%}） |")
-    assert lines[2] == "| [9999 9999](#t-9999) | 10 | 5.00 | — | — | — | — | — | 續抱 | 0.50 | — | — |"
+    assert lines[2] == "| [9999 9999](#t-9999) | 10 | 5.00 | — | — | — | — | — | 續抱 | 0.50 | 有利 | — | — | — |"
     assert "AI 不能自己訂價位，也不會建議買賣的股數" in part and "**整體持股：** 整體持股測試" in part
     detail = part.split("### 2330 台積電：續抱")[1].split("### ")[0]
     assert f"| 60 日均線 | {lv['ma60']:.2f} | {lv['ma60'] / last['2330'] - 1:+.1%} | AI 選的加碼參考 |" in detail
@@ -305,16 +305,16 @@ def test_holdings_without_cost_in_the_report(conn, cfg):
     v = validate(out, fp)
     assert v.ok, v.errors
     md = render(cfg, fp, out, None, v, dry_run=False)
-    part = md.split("## 我的持股")[1].split("## 全球情勢")[0]
+    part = md.split("## 我的持股")[1].split("## 逐檔說明")[0]
     assert f"共 2 檔，市值合計 {value:,.0f} 元；每一檔都沒有填買進成本，所以沒有損益數字。\n" in part
     assert "沒有填買進成本的持股只列市值與占比：在 `config/holdings.local.yaml` 替它加上 `cost`（每股買進均價）" in part
     assert "損益只算價差" not in part and "未實現損益 +" not in part and "未實現損益 -" not in part
     # 成本與損益那三欄整個不列
-    assert "| 標的 | 股數 | 現價 | 市值 | 占比 | AI 評估 | 4週上漲機率 | 加碼參考價位 | 減碼／停損參考價位 |\n" in part
+    assert "| 標的 | 股數 | 現價 | 市值 | 占比 | AI 評估 | 4週上漲機率 | 全球情勢 | 市場關注度 | 加碼參考價位 | 減碼／停損參考價位 |\n" in part
     line = next(x for x in part.splitlines() if x.startswith("| [2330 台積電"))
     lv = tsmc["levels"]
     assert line == (f"| [2330 台積電](#t-2330) | 1,000 | {last['2330']:.2f} | {1000 * last['2330']:,.0f} | "
-                    f"{1000 * last['2330'] / value:.1%} | 續抱 | 0.60 | "
+                    f"{1000 * last['2330'] / value:.1%} | 續抱 | 0.60 | 有利 | — | "
                     f"60 日均線 {lv['ma60']:.2f}（{lv['ma60'] / last['2330'] - 1:+.1%}） | "
                     f"近 12 週最低收盤 {lv['low_12w']:.2f}（{lv['low_12w'] / last['2330'] - 1:+.1%}） |")
     detail = part.split("### 2330 台積電：續抱")[1].split("### ")[0]
@@ -345,7 +345,7 @@ def test_holdings_with_some_costs_in_the_report(conn, cfg):
     assert "cost" in rows["2330"]["levels"] and "cost" not in rows["3024"]["levels"]
 
     md = render(cfg, fp, out, None, validate(out, fp), dry_run=False)
-    part = md.split("## 我的持股")[1].split("## 全球情勢")[0]
+    part = md.split("## 我的持股")[1].split("## 逐檔說明")[0]
     assert "另外 1 檔沒有填成本、不計入損益。損益只算價差，沒有算手續費、證交稅，也沒有算持有期間領到的股利。\n" in part
     assert "沒有填買進成本的持股只列市值與占比" in part
     # 有任何一檔填了成本就列出成本與損益欄；沒填的那一檔留空

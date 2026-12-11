@@ -3,7 +3,7 @@
 import re
 
 from twanalyst.factpack import Fact, FactPack
-from twanalyst.report import cite, md, md_url, render
+from twanalyst.report import cite, humanize, md, md_url, render
 
 EVIL = "Taiwan [Exclusive] <script>alert(1)</script> *drills* _x_ `y` ~z~ a|b \\"
 
@@ -64,3 +64,26 @@ def test_render_escapes_outside_text(cfg):
     assert r"### 1. \[點我\](https://evil.example)" in out
     assert r"\*不是強調\* 〔[H1](#fact-H1)、x\](javascript:alert(1))〕" in out
     assert r"**對台股的意義：** \<u\>u\</u\>" in out
+
+
+def test_humanize_replaces_internal_names_only_in_text_written_for_people():
+    # 2026-12-10 的報告：「與本次global_view迴避半導體的判斷方向相反」。報告顯示時換成中文，代號欄位不動
+    fp = FactPack(as_of="2026-12-10", generated_at="t", horizon_weeks=4, benchmark="0050", facts=[], targets=[],
+                  sections={"factors": [{"key": "usd_twd", "label": "美元兌新台幣週變化", "id": "F1"}]},
+                  source_status=[], warnings=[])
+    output = {"portfolio_note": "與本次global_view迴避半導體的判斷方向相反",
+              "factor_outlook": [{"factor": "usd_twd", "direction": "up", "reason": "usd_twd 走升", "fact_ids": ["F1"]}],
+              "holdings": [{"code": "2330", "action": "續抱", "add_level": "low_12w", "trim_level": "ma60",
+                            "rationale": "選 low_12w 與 ma60；機率高於 base_rate", "fact_ids": ["L1"]}],
+              "targets": [{"code": "2330", "thesis": "prob_up_4w 0.57", "evidence": [{"point": "candidates 之外", "fact_ids": []}],
+                           "watch_next": ["global_view 是否改變"]}]}
+    h = humanize(output, fp)
+    assert h["portfolio_note"] == "與本次全球判斷迴避半導體的判斷方向相反"
+    assert h["factor_outlook"][0]["reason"] == "美元兌新台幣週變化 走升"
+    assert h["holdings"][0]["rationale"] == "選 近 12 週最低收盤 與 60 日均線；機率高於 基準率"
+    assert h["targets"][0]["thesis"] == "4 週上漲機率 0.57"
+    assert h["targets"][0]["evidence"][0]["point"] == "候選 之外" and h["targets"][0]["watch_next"] == ["全球判斷 是否改變"]
+    # 程式要拿去比對的欄位不動
+    assert h["factor_outlook"][0]["factor"] == "usd_twd" and h["holdings"][0]["add_level"] == "low_12w"
+    assert h["holdings"][0]["trim_level"] == "ma60" and h["holdings"][0]["code"] == "2330"
+    assert output["portfolio_note"].startswith("與本次global_view")  # 原本的 dict 沒被改到

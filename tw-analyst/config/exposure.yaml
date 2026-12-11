@@ -3,12 +3,13 @@
 # 把結果標成「資料支持／方向一致但不顯著／與假設相反／資料不足」，寫進報告並交給 AI。
 #
 # factors:
-#   source     fred | gpr | finmind
+#   source     fred | gpr | finmind | ndc（國發會景氣指標）| noaa（聖嬰指數）| 其他收集來源
 #   series     資料庫中的序列代號
 #   transform  diff（差值）| pct（變動率）| level（原值）
 #   agg        週資料取法：last（週五值）| mean（週平均）| sum（週加總）
 #   scale      （選填）先把原始序列乘上這個數再計算，例如 1.0e-8 把「元」換成「億元」；預設 1
 #   short      （選填）網頁版圖表欄位用的短名稱；沒填就用 label
+#   ffill      （選填）月資料填 true：沒有新資料的週沿用上一筆（週變化 0），一直延伸到最近一週
 # hypotheses:
 #   sign  +1：因子上升時標的傾向上漲；-1：傾向下跌；0：方向不確定，交給資料判斷
 factors:
@@ -22,6 +23,11 @@ factors:
   gprd:         {short: "地緣風險", label: "全球地緣政治風險（週平均）變化",   source: gpr,     series: GPRD,         transform: diff,  agg: mean}
   foreign_flow: {short: "外資買超", label: "外資買賣超週加總（億元）", source: finmind, series: "inst:Foreign_Investor:net", transform: level, agg: sum, scale: 1.0e-8}
   margin:       {short: "融資餘額", label: "融資餘額（金額）週變化率",         source: finmind, series: "margin:MarginPurchaseMoney:TodayBalance", transform: pct, agg: last}
+  # 2026-12-11 加入（國內景氣與氣候）。月資料：每月公布那一週才有變化，其餘週是 0
+  ndc_score:    {short: "景氣分數", label: "景氣對策信號綜合分數的月變化（分）", source: ndc, series: score,         transform: diff, agg: last, ffill: true}
+  ndc_leading:  {short: "領先指標", label: "領先指標不含趨勢指數的月變化",      source: ndc, series: leading_cyc,   transform: diff, agg: last, ffill: true}
+  export_orders: {short: "外銷訂單", label: "外銷訂單動向指數的月變化",        source: ndc, series: export_orders, transform: diff, agg: last, ffill: true}
+  oni:          {short: "聖嬰指數", label: "聖嬰指數 ONI 的月變化（°C）",      source: noaa, series: ONI,          transform: diff, agg: last, ffill: true}
 
 hypotheses:
   "0050":

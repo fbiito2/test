@@ -269,9 +269,12 @@ def industry_revenue(conn: Connection, focus: list[str], min_companies: int = 10
 
 
 def ptt_stats(conn: Connection, code: str) -> dict | None:
-    s = load_series(conn, "ptt", f"mention:{code}")
-    if s.empty:
+    """近 7 天與之前 28 天，每天標題提到這檔的平均篇數。只有追蹤標的每天都存（沒提到存 0）；
+    其他股票只存有提到的日子，所以用「有收集的日子」（posts 序列）補 0。"""
+    days = load_series(conn, "ptt", "posts")
+    if days.empty:
         return None
+    s = load_series(conn, "ptt", f"mention:{code}").reindex(days.index).fillna(0.0)
     last = s.index[-1]
     recent = s.loc[last - pd.Timedelta(days=6):]
     base = s.loc[last - pd.Timedelta(days=34):last - pd.Timedelta(days=7)]

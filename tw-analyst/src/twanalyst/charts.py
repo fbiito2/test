@@ -431,7 +431,8 @@ def screen_matrix(fp: FactPack, output: dict | None) -> str:
         if v is None:
             return f'<td class="ns" data-tip="{esc(head)}：沒有資料，當作平均（0）">—</td>'
         cls = "ns" if abs(v) < Z_FLAT else ("up" if v > 0 else "down") + str(1 + sum(abs(v) >= b for b in Z_TIERS))
-        unit = "（−1 到 +1）" if k == "industry" else "（全市場內的 z 分數）"
+        unit = {"industry": "（−1 到 +1）",
+                "news": f"（AI 的新聞輿論判斷，±{scr.get('news_scale', screen.NEWS_SCALE):g}）"}.get(k, "（全市場內的 z 分數）")
         return f'<td class="{cls}" data-tip="{esc(head)}：{v:+.2f}{unit}，權重 {used[k]:.0%}">{v:+.2f}</td>'
 
     head = ("<tr><th>候選</th>" + "".join(f"<th>{esc(screen.PART_LABELS[k])}<br>{used[k]:.0%}</th>" for k in parts)

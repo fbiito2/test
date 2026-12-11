@@ -19,6 +19,7 @@ class FakeSession:
 
     def get(self, url, params=None, headers=None, timeout=None):
         self.calls += 1
+        self.timeout = timeout
         r = self.responses.pop(0)
         if isinstance(r, Exception):
             raise r
@@ -68,6 +69,16 @@ def test_custom_retry_statuses_skip_429():
     c = make([FakeResp(429, "quota")], [])
     with pytest.raises(HttpError):
         c.get("https://x.test/a", retry_statuses=(502, 503, 504))
+
+
+def test_per_request_timeout_and_backoff():
+    sleeps = []
+    c = make([requests.Timeout("tls"), FakeResp(429, "slow"), FakeResp(200, "ok")], sleeps)
+    assert c.get("https://x.test/a", timeout=(30, 120), backoff_base=30).text == "ok"
+    assert sleeps == [30.0, 60.0] and c.session.timeout == (30, 120)
+    c = make([FakeResp(200, "ok")], [])
+    c.get("https://x.test/a")
+    assert c.session.timeout == (10, 60)  # 沒給就用建立時的設定
 
 
 def test_min_interval_per_host():

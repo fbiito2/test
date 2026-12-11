@@ -25,6 +25,7 @@ class FakeHttp:
         self.plan = plan
         self.calls: list[tuple[str, str]] = []
         self.max_retries: set = set()
+        self.waits: set = set()
 
     def set_min_interval(self, host, seconds):
         pass
@@ -33,6 +34,7 @@ class FakeHttp:
         key = self.by_query[params["query"]]
         self.calls.append((key, params["mode"]))
         self.max_retries.add(max_retries)
+        self.waits.add((kw.get("timeout"), kw.get("backoff_base")))
         what = self.plan.get(key, "ok")
         if what == "throttle":
             raise HttpError(url, 429, "Please limit requests to one every 5 seconds")
@@ -63,6 +65,8 @@ def test_stops_after_consecutive_throttled_themes(cfg, conn):
     http, logs, err = run(cfg, conn, {keys[1]: "throttle", keys[2]: "throttle"})
     assert [k for k, _ in http.calls] == [keys[0]] * 3 + [keys[1], keys[2]]  # 第 4 個主題之後不再請求
     assert http.max_retries == {2}
+    # TLS 交握要將近 10 秒：連線逾時放寬到 30 秒；被限流時第 1 次重試等 30 秒
+    assert http.waits == {((30.0, 120.0), 30.0)}
     assert "略過" in err.errors[-1] and keys[3] in err.errors[-1]
     assert any("失敗" in line for line in logs)
     n = conn.execute("SELECT COUNT(*) FROM series_obs WHERE series_id=?", (f"{keys[0]}:count",)).fetchone()[0]

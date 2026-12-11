@@ -18,7 +18,7 @@ KINDS = {"stock", "etf"}
 TRANSFORMS = {"diff", "pct", "level"}
 AGGS = {"last", "mean", "sum"}
 # 因子的 source 對應資料庫 series_obs.source（見 store.py）。
-FACTOR_SOURCES = {"fred", "gpr", "finmind", "twse", "tpex", "gdelt", "polymarket", "ptt"}
+FACTOR_SOURCES = {"fred", "gpr", "finmind", "twse", "tpex", "gdelt", "polymarket", "ptt", "ndc", "noaa"}
 
 
 class ConfigError(ValueError):
@@ -110,6 +110,7 @@ class Factor:
     agg: str
     scale: float = 1.0  # 先把原始序列乘上這個數，例如 1e-8 把「元」換成「億元」
     short: str = ""     # 圖表欄位用的短名稱；沒填就用 label
+    ffill: bool = False  # 月資料：沒有新資料的週沿用上一筆（週變化是 0），一直延伸到最近一週
 
 
 @dataclass(frozen=True)
@@ -307,7 +308,7 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
             raise ConfigError(f"exposure 因子 {key}：scale 需為正數")
         factors[str(key)] = Factor(key=str(key), label=str(f["label"]), source=f["source"],
                                    series=str(f["series"]), transform=f["transform"], agg=f["agg"], scale=scale,
-                                   short=str(f.get("short") or ""))
+                                   short=str(f.get("short") or ""), ffill=bool(f.get("ffill", False)))
 
     holdings = parse_holdings(load_yaml(config_dir, "holdings").get("holdings"))
     groups = parse_groups(load_yaml(config_dir, "groups").get("groups"), theme_keys, warnings)

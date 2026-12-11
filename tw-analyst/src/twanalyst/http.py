@@ -53,28 +53,33 @@ class HttpClient:
 
     def get(self, url: str, params: dict | None = None, headers: dict | None = None,
             retry_statuses: Iterable[int] = RETRY_STATUSES,
-            max_retries: int | None = None) -> requests.Response:
+            max_retries: int | None = None,
+            timeout: tuple[float, float] | None = None,
+            backoff_base: float | None = None) -> requests.Response:
         """GET；只對 retry_statuses 與連線錯誤重試，其他 4xx/5xx 直接拋出 HttpError。
-        重試用盡時：最後一次是 HTTP 錯誤就帶該狀態碼，連線錯誤則 status 為 None。"""
+        重試用盡時：最後一次是 HTTP 錯誤就帶該狀態碼，連線錯誤則 status 為 None。
+        timeout（連線, 讀取）與 backoff_base 不給就用建立時的設定；個別來源可以另外放寬
+        （例如 GDELT 的 TLS 交握要將近 10 秒，而 HTTPS 的交握算在連線逾時裡）。"""
         host = urlsplit(url).hostname or ""
         retry_statuses = set(retry_statuses)
         retries = self.max_retries if max_retries is None else max_retries
+        base = self.backoff_base if backoff_base is None else backoff_base
         last_error: Exception | None = None
         for attempt in range(retries + 1):
             self._throttle(host)
             try:
-                resp = self.session.get(url, params=params, headers=headers, timeout=self.timeout)
+                resp = self.session.get(url, params=params, headers=headers, timeout=timeout or self.timeout)
             except (requests.ConnectionError, requests.Timeout) as e:
                 last_error = e
                 if attempt < retries:
-                    self.sleep(self.backoff_base * (2 ** attempt))
+                    self.sleep(base * (2 ** attempt))
                     continue
                 raise HttpError(url, None, f"連線失敗：{type(e).__name__}: {e}") from e
             if resp.status_code < 400:
                 return resp
             body = (resp.text or "")[:300].strip()
             if resp.status_code in retry_statuses and attempt < retries:
-                wait = self.backoff_base * (2 ** attempt)
+                wait = base * (2 ** attempt)
                 ra = resp.headers.get("Retry-After")
                 if ra and ra.strip().isdigit():
                     wait = max(wait, float(ra.strip()))

@@ -11,7 +11,36 @@ from twanalyst.factpack import FactPack, fval, num, pct, pp, sig
 from twanalyst.journal import label_for
 from twanalyst.signals import finite
 from twanalyst.synthesize import SynthesisResult
-from twanalyst.validate import Validation
+from twanalyst.validate import Validation, map_text
+
+# AI 有時會把輸入資料的欄位名稱照抄進句子裡（2026-12-10 的報告寫出了「global_view」）。提示已要求用中文，
+# 這裡再把已知的名稱換成中文。只改報告的顯示，資料庫裡存的 AI 原文不動；validate 會另外列出警示。
+DISPLAY_NAMES = {
+    "global_view": "全球判斷", "candidates": "候選", "holdings": "持股", "picks_wanted": "推薦檔數",
+    "base_rate": "基準率", "base_rate_n": "基準率樣本數", "prob_up_4w": "4 週上漲機率",
+    "factor_outlook": "因子展望", "industry_tilts": "產業傾向", "top_changes": "本週主要變化",
+    "data_gaps": "資料缺口", "sensitivity_notes": "歷史檢驗說明", "portfolio_note": "整體持股",
+    "counter_evidence": "反方證據", "watch_next": "接下來觀察", "related_fact_ids": "相關事實",
+    "last_date": "最後收盤日", "horizon_weeks": "預測期間", "previous_report": "上一份報告",
+    "stocks_in_screen": "篩選名單檔數", "global_link": "全球情勢的影響", "attention_read": "市場關注度",
+    "stock_news": "新聞輿論", "news_stocks": "可以表態的個股",
+}
+
+
+def display_names(fp: FactPack) -> dict[str, str]:
+    """要換成中文的名稱：固定的欄位名、參考價位代號、這份事實包的因子代號。"""
+    names = dict(DISPLAY_NAMES) | dict(hold.LEVELS)
+    names |= {f["key"]: f["label"] for f in fp.sections.get("factors", []) if f.get("key") and f.get("label")}
+    return names
+
+
+def humanize(output: dict, fp: FactPack) -> dict:
+    """把 AI 寫給人看的文字裡的程式名稱換成中文（回傳副本）。代號、列舉值、事實編號等欄位不動。"""
+    names = display_names(fp)
+    pat = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+                     + r")(?![A-Za-z0-9_])")
+    return map_text(output, lambda s: pat.sub(lambda m: names[m.group(1)], s))
+
 
 DISCLAIMER = ("> 本報告由程式彙整公開資料、再由 AI 依編號事實摘要而成，僅供個人研究參考，不構成投資建議。"
               "每個機率判斷都會在期滿後自動以還原報酬驗證。"
@@ -22,6 +51,8 @@ DIRECTION = {"positive": "正面", "negative": "負面", "mixed": "方向不一"
 CONFIDENCE = {"low": "低", "medium": "中", "high": "高"}
 FACTOR_DIRECTION = {"up": "高於過去平均", "down": "低於過去平均", "flat": "看不出方向"}
 STANCE = {"favor": "看好", "avoid": "看壞"}
+GLOBAL_LINK = {"positive": "有利", "negative": "不利", "mixed": "有利有弊", "weak": "關聯弱"}
+BASIS_CHARS = 60   # 表格裡「全球情勢的影響」「市場關注度」最多顯示幾個字，完整內容在逐檔說明
 ROLE_ORDER = {"candidate": 0, "holding": 1, "watch": 2}
 THESIS_CHARS = 80   # 表格裡的「核心看法」最多顯示幾個字，完整內容在逐檔說明
 _ANCHOR_OK = re.compile(r"[0-9A-Za-z]+")
@@ -146,23 +177,73 @@ def prob_cell(p) -> str:
     return num(p, 2) if isinstance(p, (int, float)) and finite(p) else "—"
 
 
+def has_basis(judged: dict, codes) -> bool:
+    """這些標的的 AI 評估有沒有「全球情勢的影響」「市場關注度」兩項（2026-12-11 之前的報告沒有）。"""
+    return any("global_link" in (judged.get(c) or {}) for c in codes)
+
+
+def link_label(j: dict) -> str:
+    d = (j.get("global_link") or {}).get("direction")
+    return GLOBAL_LINK.get(d, md(d)) if d else "—"
+
+
+def link_cell(j: dict, n: int = BASIS_CHARS) -> str:
+    g = j.get("global_link") or {}
+    return f"{link_label(j)}：{short(g.get('point'), n)}" if g.get("point") else "—"
+
+
+def attention_read_cell(j: dict, n: int = BASIS_CHARS) -> str:
+    a = j.get("attention_read") or {}
+    return short(a.get("point"), n) if a.get("point") else "—"
+
+
+def attention_state(t: dict) -> str:
+    """程式算的關注度狀態（不是 AI 的判斷）。"""
+    a = t.get("attention")
+    if not a:
+        return "—"
+    return f"異常活躍（{attention.since_text(a)}）" if a.get("active") else "平常範圍"
+
+
+def basis_lines(j: dict) -> list[str]:
+    """逐檔說明與持股段落裡的兩項依據，附引用的事實。"""
+    out = []
+    g, a = j.get("global_link") or {}, j.get("attention_read") or {}
+    if g.get("point"):
+        out += [f"**全球情勢的影響（{link_label(j)}）：** {md(g['point'])} {cite(g.get('fact_ids'))}".rstrip(), ""]
+    if a.get("point"):
+        out += [f"**市場關注度：** {md(a['point'])} {cite(a.get('fact_ids'))}".rstrip(), ""]
+    return out
+
+
 def picks_section(fp: FactPack, scr: dict, picks: list[str] | None, judged: dict, band: tuple) -> list[str]:
-    """報告最前面的名單。picks 不是 None：AI 推薦的（依推薦順序）；None：沒有經過 AI 評估，列程式篩出的候選。"""
+    """推薦名單（排在全球情勢與市場關注度之後）。picks 不是 None：AI 推薦的（依推薦順序）；None：沒有經過 AI 評估，列程式篩出的候選。"""
     rows_by = {t["code"]: t for t in fp.targets}
     cands = [c for c in scr.get("candidates") or [] if c in rows_by]
     if picks:
         out = [f"## 本週推薦（由高到低，共 {len(picks)} 檔）", ""] + chart("picks")
+        basis = has_basis(judged, picks)
         rows = []
         for i, code in enumerate(picks, 1):
             t, j = rows_by[code], judged.get(code) or {}
             p = j.get("prob_up_4w")
-            rows.append([str(i), stock_link(code, t["name"]), md(t.get("industry") or "—"), prob_cell(p),
-                         prob_cell(t.get("base_rate")), label_for(p, band) if isinstance(p, (int, float)) else "—",
-                         f"第 {t['screen_rank']} 名" if t.get("screen_rank") else "—", num(t.get("last_close")),
-                         pct(t.get("ret_4w")), pct(t.get("ret_12w")), short(j.get("thesis"))])
-        out += [table(["排名", "標的", "產業", "4週上漲機率", "基準率", "標籤", "篩選名次", "收盤", "近4週", "近12週",
-                       "核心看法"], rows), ""]
+            row = [str(i), stock_link(code, t["name"]), md(t.get("industry") or "—"), prob_cell(p),
+                   prob_cell(t.get("base_rate")), label_for(p, band) if isinstance(p, (int, float)) else "—"]
+            if basis:
+                row += [link_cell(j), attention_read_cell(j), f"第 {t['screen_rank']} 名" if t.get("screen_rank") else "—",
+                        pct(t.get("ret_4w")), pct(t.get("ret_12w"))]
+            else:
+                row += [f"第 {t['screen_rank']} 名" if t.get("screen_rank") else "—", num(t.get("last_close")),
+                        pct(t.get("ret_4w")), pct(t.get("ret_12w")), short(j.get("thesis"))]
+            rows.append(row)
+        head = ["排名", "標的", "產業", "4週上漲機率", "基準率", "標籤"]
+        head += (["全球情勢的影響", "市場關注度", "篩選名次", "近4週", "近12週"] if basis
+                 else ["篩選名次", "收盤", "近4週", "近12週", "核心看法"])
+        out += [table(head, rows), ""]
         f = scr.get("funnel") or {}
+        if basis:
+            out += ["- 「全球情勢的影響」「市場關注度」是 AI 逐檔寫的兩項依據，根據的是上面「全球情勢」與「市場關注度」兩節；"
+                    "排名主要依這兩項，再用估值、營收、篩選分數交叉檢查。完整內容與引用的事實在「逐檔說明」。"]
         out += [f"- 排名是 AI 逐檔評估 {len(cands)} 檔候選之後的推薦順序；候選是程式依這次的全球判斷，從成交金額前 "
                 f"{f.get('members', '—')} 檔裡篩出來的（見「篩選過程」）。",
                 f"- 機率是「{fp.horizon_weeks} 週後還原報酬 > 0」的機率；基準率是這檔過去約 3 年、任一週起算 {fp.horizon_weeks} 週後上漲的比例。"
@@ -220,8 +301,10 @@ def holdings_section(cfg: Config, fp: FactPack, output: dict | None, judged: dic
         out += ["沒有填買進成本的持股只列市值與占比：在 `config/holdings.local.yaml` 替它加上 `cost`（每股買進均價），"
                 "下次產生報告就會列出未實現損益，價位表也會多一列「你的成本」。", ""]
     head = ["標的", "股數"] + (["每股成本"] if costs else []) + ["現價", "市值"] + (["未實現損益", "報酬"] if costs else []) + ["占比"]
+    basis = bool(output) and has_basis(judged, [t["code"] for t in rows])
     if output:
-        head += ["AI 評估", f"{fp.horizon_weeks}週上漲機率", "加碼參考價位", "減碼／停損參考價位"]
+        head += ["AI 評估", f"{fp.horizon_weeks}週上漲機率"] + (["全球情勢", "市場關注度"] if basis else []) \
+            + ["加碼參考價位", "減碼／停損參考價位"]
     body = []
     for t in rows:
         pos, c = t.get("position") or {}, calls.get(t["code"]) or {}
@@ -232,12 +315,17 @@ def holdings_section(cfg: Config, fp: FactPack, output: dict | None, judged: dic
         row += [f"{pos['pnl']:+,.0f}" if pos.get("pnl") is not None else "—", pct(pos.get("pnl_pct"))] if costs else []
         row += [pct(pos.get("weight"), 1, False)]
         if output:
-            row += [md(c.get("action") or "—"), prob_cell((judged.get(t["code"]) or {}).get("prob_up_4w")),
-                    level_cell(c.get("add_level"), t.get("levels"), last),
+            j = judged.get(t["code"]) or {}
+            row += [md(c.get("action") or "—"), prob_cell(j.get("prob_up_4w"))]
+            row += [link_label(j), attention_state(t)] if basis else []
+            row += [level_cell(c.get("add_level"), t.get("levels"), last),
                     level_cell(c.get("trim_level"), t.get("levels"), last)]
         body.append(row)
     out += [table(head, body), ""]
     if output:
+        if basis:
+            out += ["- 「全球情勢」是 AI 判斷這次的全球情勢對這檔有利或不利；「市場關注度」是程式依成交金額算的狀態。"
+                    "兩項的說明與引用的事實在下面各檔的段落。"]
         out += ["- 「AI 評估」是加碼、續抱、減碼、出場四選一；兩個參考價位是 AI 從程式算好的價位裡選的"
                 "（由歷史收盤價算出，括號是和現價的距離），AI 不能自己訂價位，也不會建議買賣的股數。這是研究參考，不是買賣建議。", ""]
         if output.get("portfolio_note"):
@@ -246,8 +334,9 @@ def holdings_section(cfg: Config, fp: FactPack, output: dict | None, judged: dic
         c = calls.get(t["code"]) or {}
         title = f"### {md(t['code'])} {md(t['name'])}" + (f"：{md(c['action'])}" if c.get("action") else "")
         out += [title, ""]
+        out += basis_lines(judged.get(t["code"]) or {})
         if c.get("rationale"):
-            out += [md(c["rationale"], True) + " " + cite(c.get("fact_ids")), ""]
+            out += [("**動作的理由：** " if basis else "") + md(c["rationale"], True) + " " + cite(c.get("fact_ids")), ""]
         lv = t.get("levels") or {}
         if lv:
             marks = {}
@@ -398,10 +487,11 @@ def global_sections(output: dict, fp: FactPack) -> list[str]:
     out += [table(["驅動因素", "傳導變數與機制", "影響產業", "方向", "信心", "依據"], rows), ""]
 
     outlook, tilts = output.get("factor_outlook") or [], output.get("industry_tilts") or []
-    if outlook or tilts:
+    stock_news = output.get("stock_news") or []
+    if outlook or tilts or stock_news:
         labels = {f["key"]: f["label"] for f in fp.sections.get("factors", [])}
-        out += ["## 因子展望與產業傾向", "",
-                f"AI 對未來 {fp.horizon_weeks} 週的判斷。程式把它換成數字（方向 × 信心）去篩選全市場，所以這兩張表決定了候選名單。", ""]
+        out += ["## 因子展望、產業傾向與新聞輿論", "",
+                f"AI 對未來 {fp.horizon_weeks} 週的判斷。程式把它換成數字（方向 × 信心）去篩選全市場，所以這幾張表決定了候選名單。", ""]
         if outlook:
             order = {"up": 0, "down": 1, "flat": 2}
             rows = [[md(labels.get(f.get("factor"), f.get("factor"))), FACTOR_DIRECTION.get(f.get("direction"), md(f.get("direction"))),
@@ -423,11 +513,93 @@ def global_sections(output: dict, fp: FactPack) -> list[str]:
                     for t in sorted(tilts, key=lambda t: (t.get("stance") != "favor", -(t.get("confidence") or 0)))]
             out += [table(["產業", "看法", "信心"] + (["市場關注度"] if seen is not None else []) + ["理由", "依據"], rows), ""]
             if seen is not None:
-                out += ["「市場關注度」是程式依成交金額算的（見上面的「市場關注度」一節），不是 AI 的判斷："
+                out += ["「市場關注度」是程式依成交金額算的（見下一節「市場關注度」），不是 AI 的判斷："
                         "看好而且已經高度關注的產業，利多可能已經反映在股價裡；看好但還在平常範圍的，代表市場還沒有明顯反應。", ""]
         else:
             out += ["AI 這次沒有特別看好或看壞的產業。", ""]
+        out += news_table(stock_news, fp)
     return out
+
+
+NEWS_STANCE = {"favor": "有利", "avoid": "不利"}
+
+
+def news_table(stock_news: list[dict], fp: FactPack) -> list[str]:
+    """AI 對個股的新聞輿論判斷（stock_news）。"""
+    if not fp.sections.get("news_stocks") and not stock_news:
+        return []
+    out = ["### 新聞輿論（個股）", ""]
+    if not stock_news:
+        return out + ["AI 這次沒有因為新聞或輿論特別看好或看壞的個股。", ""]
+    names = {s["code"]: s["name"] for s in fp.sections.get("news_stocks") or []}
+    rows = [[md(f"{s.get('code')} {names.get(str(s.get('code')), '')}".strip()),
+             NEWS_STANCE.get(s.get("stance"), md(s.get("stance"))), prob_cell(s.get("confidence")),
+             md(s.get("reason")), cite(s.get("fact_ids"))]
+            for s in sorted(stock_news, key=lambda s: (s.get("stance") != "favor", -(s.get("confidence") or 0)))]
+    return out + ["AI 依中央社標題、上市櫃重大訊息與 PTT 股票板的篇數判斷；"
+                  "程式把「方向 × 信心」放進篩選分數的「新聞輿論」一項（表上沒有的股票是 0）。", "",
+                  table(["標的", "看法", "信心", "理由", "依據"], rows), ""]
+
+
+def cna_line(h: dict) -> str:
+    url = md_url(h.get("url"))
+    title = md(h.get("title"))
+    extra = []
+    if h.get("codes"):
+        extra.append("提到 " + "、".join(md(c) for c in h["codes"]))
+    if h.get("terms"):
+        extra.append("關鍵詞 " + "、".join(md(t) for t in h["terms"]))
+    return (f"- [{h['id']}] {h.get('time', '—')} 中央社｜{md(h.get('category') or '—')}："
+            + (f"[{title}]({url})" if url else title) + (f"（{'；'.join(extra)}）" if extra else ""))
+
+
+def taiwan_news_section(fp: FactPack) -> list[str]:
+    """中央社標題、重大訊息、PTT 股票板的篇數（交給 AI 判斷新聞輿論的資料）。"""
+    from twanalyst.sources.cna import FEED_LABELS
+
+    s = fp.sections
+    cw, aw, pw = s.get("cna") or {}, s.get("announcements") or {}, s.get("ptt")
+    if not (cw.get("n") or aw.get("n_all") or pw):
+        return []
+    out = ["## 台灣新聞與輿論", ""]
+    if cw.get("id"):
+        f = fp.fact(cw["id"])
+        out += [f"- {md(f.text if f else '')} [{cw['id']}](#fact-{cw['id']})", ""]
+        heads = [h for h in cw.get("headlines") or [] if h.get("id")]
+        if heads:
+            out += [f"<details><summary>交給 AI 的中央社標題（{len(heads)} 則）</summary>", ""]
+            out += [cna_line({**h, "category": FEED_LABELS.get(h.get("category"), h.get("category"))}) for h in heads]
+            out += ["", "</details>", ""]
+    if aw.get("id"):
+        f = fp.fact(aw["id"])
+        out += [f"- {md(f.text if f else '')} [{aw['id']}](#fact-{aw['id']})", ""]
+        rows = [[f"{md(x['code'])} {md(x.get('name') or '')}", x["n"],
+                 "；".join(f"{r['ann_date'][5:]} {md(' '.join(str(r['subject']).split())[:60])}"
+                          + (f"（{r['count']} 則）" if r.get("count", 1) > 1 else "") for r in x["items"]),
+                 f"[{x['id']}](#fact-{x['id']})"] for x in aw.get("stocks") or [] if x.get("id")]
+        if rows:
+            out += [table(["公司", "則數", "主旨（同一天同主旨合併，最多列 4 項）", "事實"], rows), ""]
+    if pw and pw.get("id"):
+        f = fp.fact(pw["id"])
+        out += [f"- {md(f.text if f else '')} [{pw['id']}](#fact-{pw['id']})", ""]
+        rows = [[f"{md(x['code'])} {md(x['name'])}", x["n"], x["bull"], x["bear"],
+                 num(x.get("prev_per_day"), 1), f"[{x['id']}](#fact-{x['id']})"] for x in pw.get("stocks") or [] if x.get("id")]
+        if rows:
+            out += [table(["標的", "標題提到的篇數", "[標的]文看多", "[標的]文看空", "之前每天平均", "事實"], rows), ""]
+    out += ["- 中央社的標題只代表媒體報導了什麼；重大訊息是公司自己的公告（已排除法說會、自結損益、資金貸與等例行公告）；"
+            "PTT 只計算標題的篇數，程式不讀內文、也不把標題交給 AI。三者都是 2026-12-11 才開始收集。", ""]
+    return out
+
+
+def domestic_section(fp: FactPack) -> list[str]:
+    dom = fp.sections.get("domestic") or []
+    if not dom:
+        return []
+    rows = [[md(d["label"]), num(d["last"], 2), md(d["period"]), num(d.get("prev"), 2), num(d.get("yago"), 2),
+             f"[{d['id']}](#fact-{d['id']})" if d.get("id") else "—"] for d in dom]
+    return ["## 國內景氣與氣候", "", table(["指標", "最新", "資料期間", "上一期", "去年同期", "事實"], rows), "",
+            "- 國發會景氣指標是月資料；聖嬰指數 ONI 是三個月移動平均。篩選時當成月變化的因子"
+            "（每月公布那一週才有變化，其餘週是 0），和其他因子一起做迴歸。", ""]
 
 
 def detail_sections(fp: FactPack, output: dict, picks: list[str], judged: dict, band: tuple) -> list[str]:
@@ -453,7 +625,7 @@ def detail_sections(fp: FactPack, output: dict, picks: list[str], judged: dict, 
             facts.append(f"篩選第 {t['screen_rank']} 名")
         if (t.get("attention") or {}).get("active"):
             facts.append(f"成交異常活躍（{attention.since_text(t['attention'])}）")
-        out += ["｜".join(facts), "", md(j.get("thesis"), True), "", "**支持的證據**", ""]
+        out += ["｜".join(facts), "", md(j.get("thesis"), True), ""] + basis_lines(j) + ["**支持的證據**", ""]
         out += [f"- {md(e.get('point'))} {cite(e.get('fact_ids'))}" for e in j.get("evidence") or []]
         out += ["", "**反方證據**", ""]
         out += [f"- {md(e.get('point'))} {cite(e.get('fact_ids'))}" for e in j.get("counter_evidence") or []]
@@ -511,6 +683,11 @@ def screen_section(cfg: Config, fp: FactPack, scr: dict, picks: list[str] | None
                                                else "沒有 AI 的因子展望（dry-run 或 AI 第一步沒有成功）。")]
     if scr.get("tilts"):
         out += ["- 產業傾向（AI 看好為正、看壞為負）：" + "、".join(f"{md(k)} {v:+.2f}" for k, v in scr["tilts"].items())]
+    if scr.get("news"):
+        scale = float(scr.get("news_scale") or screen.NEWS_SCALE)
+        names = {x["code"]: x["name"] for x in fp.sections.get("news_stocks") or []}
+        out += [f"- 新聞輿論（AI 判斷有利為正、不利為負；方向 × 信心 × {scale:g}）："
+                + "、".join(f"{md(c)} {md(names.get(c, ''))} {v * scale:+.2f}" for c, v in scr["news"].items())]
     out += [""] + chart("screen")
     rows = [[str(r["rank"]), f"{md(r['code'])} {md(r['name'])}", md(r.get("industry") or "—"), num(r.get("score"), 2, True)]
             + [part_cell(r, k) for k in parts]
@@ -525,7 +702,8 @@ def screen_section(cfg: Config, fp: FactPack, scr: dict, picks: list[str] | None
     out += ["- 總經契合：每檔股票的週報酬對各因子的週變化做多元迴歸（同一週、最近最多 "
             f"{int(cfg.s('lookback_weeks', default=156))} 週），代入上面的情境，得到「情境成真時這檔股票同週報酬平均差多少」，"
             "估計不準的往 0 收縮，再換成全市場內的 z 分數。",
-            "- 12週動能、營收成長（月營收年增率與累計年增率的平均）也是全市場內的 z 分數（限制在 ±3）；產業傾向的範圍是 −1 到 +1。",
+            "- 12週動能、營收成長（月營收年增率與累計年增率的平均）也是全市場內的 z 分數（限制在 ±3）；產業傾向的範圍是 −1 到 +1；"
+            f"新聞輿論的範圍是 ±{float(scr.get('news_scale') or screen.NEWS_SCALE):g}（AI 沒有表態的股票是 0）。",
             "- 限制：這些是過去「同一週一起變動」的關係與常見的選股條件，沒有驗證過能預測未來。"
             "篩選用的歷史股價沒有還原配息（分割與面額變更有還原），候選股在評估前才另外補除權息資料。"
             "有沒有用，要看之後每週的驗證：推薦的、進了候選但沒推薦的、大盤，三者相比。", ""]
@@ -587,6 +765,8 @@ def legacy_ai_sections(output: dict, fp: FactPack, names: dict, band: tuple) -> 
 def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResult | None,
            validation: Validation | None, dry_run: bool, error: str | None = None) -> str:
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
+    if output:
+        output = humanize(output, fp)
     # 名稱以事實包為準：重畫舊報告時，觀察清單可能已經改過
     names = {t.code: t.name for t in cfg.targets} | {t["code"]: t["name"] for t in fp.targets}
     out: list[str] = [f"# 全球情勢 × 台股週報（資料日 {fp.as_of}）", "", DISCLAIMER, ""]
@@ -624,11 +804,12 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
         if output and error:
             out += [f"**AI 彙整只完成一部分：** {md(error)}", "",
                     "全球情勢的判斷已完成；下面的候選沒有經過逐檔評估。排除問題後可重新執行 `twanalyst report`。", ""]
-        out += picks_section(fp, scr, picks, judged, band)
-        out += holdings_section(cfg, fp, output if has_stocks else None, judged)
-        out += attention_section(fp)
+        # 依據在前、結論在後：全球情勢 → 市場關注度 → 推薦 → 持股（2026-12-11 使用者要求）
         if output:
             out += global_sections(output, fp)
+        out += attention_section(fp)
+        out += picks_section(fp, scr, picks, judged, band)
+        out += holdings_section(cfg, fp, output if has_stocks else None, judged)
         if has_stocks:
             out += detail_sections(fp, output, picks or [], judged, band)
         out += screen_section(cfg, fp, scr, picks)
@@ -672,6 +853,8 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
             rows.append([md(r["label"]), num(r["last"], 3), r["period"], f"月 {pct(r['chg_1m'])}", "—", "—",
                          pct(r.get("pct_rank_3y"), 0, False), f"[{r['id']}](#fact-{r['id']})"])
     out += [table(["指標", "最新", "日期", "1週/月", "4週/年", "z", "3年百分位", "事實"], rows), ""]
+    out += domestic_section(fp)
+    out += taiwan_news_section(fp)
 
     out += ["## 全球新聞主題（GDELT）", ""]
     rows = [[md(n["label"]), f"{n['recent_count_avg']:,.0f}", num(n["ratio"], 2), num(n["z"], 1, True),
@@ -765,7 +948,12 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
             "- Caldara, Dario and Matteo Iacoviello (2022), \"Measuring Geopolitical Risk,\" American Economic Review, "
             "April, 112(4), pp.1194-1225；資料取自 matteoiacoviello.com（Creative Commons BY）",
             "- The GDELT Project（DOC 2.0 API）",
-            "- Polymarket（Gamma API）"]
+            "- Polymarket（Gamma API）",
+            "- 中央社（中央通訊社）RSS：只用標題與連結，供個人研究、非商業使用；新聞的著作權屬於中央通訊社",
+            "- 上市櫃公司重大訊息：臺灣證券交易所、證券櫃檯買賣中心 OpenAPI",
+            "- 國家發展委員會「景氣指標及燈號」（政府資料開放平台資料集 6099）",
+            "- NOAA Climate Prediction Center, Oceanic Niño Index (ONI)",
+            "- PTT 批踢踢實業坊 Stock 板：只計算標題的篇數，不保存標題與內文"]
     if any(st["source"] == "finmind" and st["last_ok"] for st in fp.source_status):
         out += ["- FinMind（僅供研究參考；原始資料不得轉散布）"]
     if cfg.s("ptt", "enabled", default=False):

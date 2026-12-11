@@ -17,10 +17,10 @@ services:
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
     volumes:
       - pgdata:/var/lib/postgresql/data
-    # 想從筆電直接連到這個資料庫（例如 db-copy 搬資料）時，把下面兩行的 # 拿掉；
-    # 用 5433 是為了不和 NAS 上其他使用 5432 的服務衝突。
-    # ports:
-    #   - "5433:5432"
+    # 從筆電直接連到這個資料庫（例如 db-copy 搬資料、在筆電上產生報告）用 5433；
+    # 用 5433 是為了不和 NAS 上其他使用 5432 的服務衝突。只讓容器之間連線的話，在下面兩行前面加上 # 。
+    ports:
+      - "5433:5432"
 
   app:
     build: .

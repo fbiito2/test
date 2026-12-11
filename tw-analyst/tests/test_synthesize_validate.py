@@ -49,6 +49,8 @@ def fake_pack(**sections) -> FactPack:
 
 def tgt(code, p, fid):
     return {"code": code, "prob_up_4w": p, "thesis": "測試論點",
+            "global_link": {"direction": "negative", "point": "美債殖利率上升壓抑評價", "fact_ids": ["M1"]},
+            "attention_read": {"point": "這次沒有關注度資料", "fact_ids": []},
             "evidence": [{"point": "殖利率上升 0.08 百分點", "fact_ids": ["M1"]}],
             "counter_evidence": [{"point": "近 4 週表現", "fact_ids": [fid]}],
             "invalidation": "殖利率回落", "watch_next": ["CPI"]}
@@ -267,6 +269,16 @@ def test_prompts_carry_the_rules_each_step_needs():
     assert "篩選分數高不等於會漲" in SYSTEM_STOCKS
 
 
+def test_prompts_do_not_teach_english_field_names_as_words():
+    # 2026-12-10 的報告裡 AI 寫出「與本次global_view迴避半導體的判斷方向相反」：提示裡不再用這個名稱，並要求用中文
+    assert "global_view" not in SYSTEM_STOCKS and "上一步的全球判斷" in SYSTEM_STOCKS
+    for text in (SYSTEM_GLOBAL, SYSTEM_STOCKS):
+        assert "不要寫出事實包或輸出格式的英文欄位名稱" in text
+    prompt = fake_pack().prompt_stocks(global_part())
+    assert "global_view" not in prompt and prompt["上一步的全球判斷"]["headline"] == "h"
+    assert "global_view" not in json.dumps(prompt, ensure_ascii=False)
+
+
 # ---------- 輸出檢查 ----------
 
 def errors_of(output, fp=None) -> str:
@@ -284,6 +296,45 @@ def test_validate_good_output():
     assert v.valid_codes == {"1101", "1102", "2330", "0050"} and v.valid_passed == {"1103"}
 
 
+def test_stocks_schema_and_rules_require_global_link_and_attention_read():
+    item = stocks_schema(CANDIDATES, ["2330"], ["0050"])["properties"]["targets"]["items"]
+    assert {"global_link", "attention_read"} <= set(item["required"])
+    assert item["properties"]["global_link"]["properties"]["direction"]["enum"] == ["positive", "negative", "mixed", "weak"]
+    assert "global_link" in SYSTEM_STOCKS and "attention_read" in SYSTEM_STOCKS
+
+
+def test_validate_requires_global_link_and_attention_read():
+    # 每檔都要寫全球情勢的影響（引用全球或大盤的事實）與市場關注度（事實包有 A 事實時要引用 A 事實）
+    fp = fake_pack()
+    fp.facts.append(Fact("A1", "attention", "[關注度] 量法：近 5 日成交金額占比排到過去 250 個交易日的前 10%"))
+    o = good_output()
+    for t in o["targets"]:
+        t["attention_read"] = {"point": "成交在平常範圍", "fact_ids": ["A1"]}
+    v = validate(o, fp)
+    assert v.ok, v.errors
+    o["targets"][0]["global_link"] = {"direction": "positive", "point": "", "fact_ids": ["S2"]}  # 沒寫、只引用逐檔事實
+    o["targets"][1]["global_link"]["direction"] = "up"                                           # 不是選項
+    o["targets"][2]["attention_read"]["fact_ids"] = ["M1"]                                       # 沒有引用 A 事實
+    o["targets"][3]["attention_read"] = {"point": "", "fact_ids": []}
+    joined = "\n".join(validate(o, fp).errors)
+    assert "標的 1102：沒有寫全球情勢的影響" in joined
+    assert "標的 1102：全球情勢的影響沒有引用任何全球或大盤的事實" in joined
+    assert "標的 1101：全球情勢的影響方向必須是" in joined
+    assert "標的 2330：市場關注度沒有引用任何 A 開頭的事實" in joined
+    assert "標的 0050：沒有寫市場關注度" in joined and "標的 0050 市場關注度：沒有引用任何事實編號" in joined
+    # 事實包沒有任何 A 事實時，市場關注度可以不引用（寫「這次沒有關注度資料」）
+    assert validate(good_output(), fake_pack()).ok
+    # 只有部分標的缺這兩項：錯誤；全部都缺（改版前產生的報告，重畫時會遇到）：只是警示
+    o = good_output()
+    del o["targets"][0]["global_link"], o["targets"][0]["attention_read"]
+    assert "這些標的沒有寫全球情勢的影響與市場關注度：['1102']" in "\n".join(validate(o, fake_pack()).errors)
+    for t in o["targets"]:
+        t.pop("global_link", None)
+        t.pop("attention_read", None)
+    v = validate(o, fake_pack())
+    assert v.ok and any("改版前產生" in w for w in v.warnings)
+
+
 def test_validate_catches_problems():
     o = good_output()
     o["scenarios"][0]["probability"] = 0.7               # 加總 1.2
@@ -297,6 +348,21 @@ def test_validate_catches_problems():
     assert "加總" in joined and "Z9" in joined and "反方證據" in joined and "0–1" in joined and "重複" in joined
     assert "標的 9999：不在這次評估的清單中" in joined
     assert v.valid_codes == {"1102", "2330", "0050"}  # 1102 缺反證仍會記錄（機率是有效的），1101 機率無效不記錄
+
+
+def test_validate_warns_when_ai_text_contains_internal_names():
+    o = good_output()
+    o["portfolio_note"] = "與本次global_view迴避半導體的判斷方向相反"
+    o["holdings"][0]["rationale"] = "選 low_12w 當減碼價位"
+    o["targets"][0]["evidence"][0]["point"] = "殖利率上升 0.08 百分點（prob_up_4w 只略高於 base_rate）"
+    v = validate(o, fake_pack())
+    assert v.ok, v.errors  # 只是警示，不影響判斷的記錄
+    joined = "\n".join(v.warnings)
+    assert "程式內部的英文名稱" in joined
+    for name in ("global_view", "low_12w", "prob_up_4w", "base_rate"):
+        assert name in joined
+    # 代號、列舉值、因子代號所在的欄位不算（例如 factor_outlook 的 factor、持股的 add_level）
+    assert "ma60" not in joined and "nasdaq" not in joined and "us10y" not in joined
 
 
 def test_validate_number_mismatch_is_warning_only():

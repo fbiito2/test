@@ -34,6 +34,13 @@ def by_code(scr: dict) -> dict[str, dict]:
     return {r["code"]: r for r in scr["rows"]}
 
 
+def share(cfg, *parts: str) -> dict[str, float]:
+    """只有這幾項有值時，設定的權重等比例放大後的結果。"""
+    w = {**screen.DEFAULT_WEIGHTS, **(cfg.s("screen", "weights", default={}) or {})}
+    total = sum(w[p] for p in parts)
+    return {p: w[p] / total for p in parts}
+
+
 # ---------- 小工具 ----------
 
 def test_last_friday():
@@ -228,8 +235,8 @@ def test_run_scores_follow_the_outlook(prep, cfg):
     assert scr["funnel"] == {"companies": 26, "members": 26, "with_history": 26, "eligible": 26, "candidates": 20}
     assert scr["scenario"] == [{"factor": "nasdaq", "label": cfg.factors["nasdaq"].label, "move": 0.8}]
     assert scr["tilts"] == {} and scr["dropped_factors"] == []
-    # 沒有產業傾向：那一項的權重分給其他三項
-    assert scr["weights"] == pytest.approx({"macro": 0.5, "momentum": 0.25, "revenue": 0.25})
+    # 沒有產業傾向與新聞輿論：那兩項的權重依比例分給其他三項
+    assert scr["weights"] == pytest.approx(share(cfg, "macro", "momentum", "revenue"))
     assert scr["settings"] == {"candidates": 20, "max_per_industry": 5, "min_weeks": 52}
 
     rows = scr["rows"]
@@ -249,7 +256,8 @@ def test_run_scores_follow_the_outlook(prep, cfg):
     assert beta == pytest.approx(1.3 * sd, rel=0.1) and t > 20  # 合成資料的真實 β 是 1.3
     assert top["macro_ret"] == pytest.approx(0.8 * beta) and top["macro_t"] == pytest.approx(t)
     assert 0.8 < top["r2"] < 1
-    assert [b["factor"] for b in screen.top_betas(top, cfg)] == ["nasdaq"]
+    # 那斯達克最顯著（合成的月資料因子是亂數，偶爾也會有 |t| ≥ 2 的，排在後面）
+    assert screen.top_betas(top, cfg)[0]["factor"] == "nasdaq"
     assert set(scr["detail"]) == set(scr["candidates"])
     json.dumps(scr, allow_nan=False)
 
@@ -265,7 +273,7 @@ def test_run_scores_follow_the_outlook(prep, cfg):
 
 def test_run_industry_tilts(prep, cfg):
     scr = screen.run(prep, cfg, screen.Outlook(industries={"甲產業": 1.0, "乙產業": -0.5, "丙產業": 0.0}))
-    assert scr["weights"] == pytest.approx({"industry": 1 / 3, "momentum": 1 / 3, "revenue": 1 / 3})
+    assert scr["weights"] == pytest.approx(share(cfg, "industry", "momentum", "revenue"))
     assert scr["scenario"] == [] and scr["tilts"] == {"甲產業": 1.0, "乙產業": -0.5}
     want = {"甲產業": 1.0, "乙產業": -0.5}
     for r in scr["rows"]:
@@ -274,8 +282,37 @@ def test_run_industry_tilts(prep, cfg):
         assert r["score"] == pytest.approx(sum(w * (r["parts"][p] or 0.0) for p, w in scr["weights"].items()))
 
 
+def test_run_stock_news(prep, cfg):
+    scr = screen.run(prep, cfg, screen.Outlook(stocks={"3001": 1.0, "3002": -0.5, "9999": 1.0}))
+    assert scr["weights"] == pytest.approx(share(cfg, "news", "momentum", "revenue"))
+    assert scr["news"] == {"3001": 1.0, "3002": -0.5, "9999": 1.0} and scr["news_scale"] == screen.NEWS_SCALE
+    rows = by_code(scr)
+    assert rows["3001"]["parts"]["news"] == pytest.approx(3.0) and rows["3002"]["parts"]["news"] == pytest.approx(-1.5)
+    assert all(r["parts"]["news"] == 0.0 for c, r in rows.items() if c not in ("3001", "3002"))  # 沒表態的是 0
+    for r in scr["rows"]:
+        assert r["score"] == pytest.approx(sum(w * (r["parts"][p] or 0.0) for p, w in scr["weights"].items()))
+    # 3001 的動能與營收最差（合成資料），新聞輿論把它往前推
+    base = by_code(screen.run(prep, cfg, None))
+    assert rows["3001"]["rank"] < base["3001"]["rank"] and rows["3002"]["rank"] >= base["3002"]["rank"]
+    # 表態全部是 0：這一項不計
+    flat = screen.run(prep, cfg, screen.Outlook(stocks={"3001": 0.0}))
+    assert "news" not in flat["weights"] and flat["news"] == {}
+    scaled = screen.run(prep, with_local(cfg, "settings", "screen: {news_scale: 1.5}\n"), screen.Outlook(stocks={"3001": 1.0}))
+    assert by_code(scaled)["3001"]["parts"]["news"] == pytest.approx(1.5)
+
+
+def test_outlook_stock_news_must_cite_its_facts():
+    view = {"stock_news": [{"code": "3001", "stance": "favor", "confidence": 0.6, "fact_ids": ["H3"]},
+                           {"code": "3002", "stance": "avoid", "confidence": 1, "fact_ids": ["M1"]},     # 沒引用相關事實
+                           {"code": "3001", "stance": "avoid", "confidence": 1, "fact_ids": ["H3"]},     # 重複：只算第一筆
+                           {"code": "3003", "stance": "maybe", "confidence": 1, "fact_ids": ["B2"]}]}
+    o = screen.outlook_from(view, {"3001": ["H3", "R1"], "3002": ["B1"], "3003": ["B2"]})
+    assert o.stocks == {"3001": 0.6, "3003": 0.0}
+    assert screen.outlook_from(view).stocks == {"3001": 0.6, "3002": -1.0, "3003": 0.0}   # 沒給對照表：不檢查引用
+
+
 def test_run_weights(prep, cfg):
-    half = {"momentum": 0.5, "revenue": 0.5}
+    half = share(cfg, "momentum", "revenue")
     # 沒有 AI 判斷、或判斷裡沒有任何方向：只剩動能與營收
     none = screen.run(prep, cfg, None)
     assert none["weights"] == pytest.approx(half) and not none["used_outlook"] and none["scenario"] == []
@@ -284,7 +321,7 @@ def test_run_weights(prep, cfg):
     assert [r["code"] for r in flat["rows"]] == [r["code"] for r in none["rows"]]
     assert all(r["betas"] and r["macro_ret"] is None for r in none["detail"].values())  # 因子敏感度照算，只是沒有情境
     # 設定裡把權重設成 0 的項目不算
-    off = screen.run(prep, with_local(cfg, "settings", "screen: {weights: {macro: 0, industry: 0}}\n"), UP)
+    off = screen.run(prep, with_local(cfg, "settings", "screen: {weights: {macro: 0, industry: 0, news: 0}}\n"), UP)
     assert off["weights"] == pytest.approx(half)
     assert [r["code"] for r in off["rows"]] == [r["code"] for r in none["rows"]]
     assert off["rows"][0]["parts"]["macro"] is not None  # 分數照樣列出來，只是不計入總分

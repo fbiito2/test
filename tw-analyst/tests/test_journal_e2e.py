@@ -98,6 +98,33 @@ def populate(conn, cfg) -> None:
                                 "source": "twse_twt48u", "cash_amount": 5.0}])
     for src in ("fred", "gpr", "gdelt"):
         store.record_run(conn, src, "2026-12-08T00:00:00+00:00", "ok", 10)
+
+    # 國發會景氣指標與聖嬰指數（月資料，日期是公布之後的月初）。用另一個亂數產生器：上面的合成資料維持原樣
+    mrng = np.random.default_rng(13)
+    mdays = pd.date_range("2019-01-01", "2026-12-01", freq="MS")
+    for sid, start in (("score", 25.0), ("leading_cyc", 100.0), ("coincident_cyc", 100.0), ("export_orders", 50.0)):
+        put("ndc", sid, start + np.cumsum(mrng.normal(0, 1.5, len(mdays))), mdays)
+    put("noaa", "ONI", np.cumsum(mrng.normal(0, 0.3, len(mdays))), mdays)
+
+    # 台灣新聞輿論：中央社標題、重大訊息、PTT 篇數都只提到固定追蹤的台積電（它不會進候選，候選名單不受影響）
+    store.upsert_articles(conn, [{"theme": "cna", "url": "https://www.cna.com.tw/news/afe/202612080001.aspx",
+                                  "title": "台積電擴充先進製程產能（測試標題）", "seendate": "20261208T010000Z",
+                                  "domain": "cna.com.tw", "language": "Chinese", "sourcecountry": "Taiwan",
+                                  "fetched_at": "2026-12-08T02:00:00+00:00", "category": "finance"},
+                                 {"theme": "cna", "url": "https://www.cna.com.tw/news/aopl/202612080002.aspx",
+                                  "title": "美國宣布新一輪關稅措施（測試標題）", "seendate": "20261207T230000Z",
+                                  "domain": "cna.com.tw", "language": "Chinese", "sourcecountry": "Taiwan",
+                                  "fetched_at": "2026-12-08T02:00:00+00:00", "category": "intworld"}])
+    store.upsert_announcements(conn, [
+        {"code": "2330", "ann_date": "2026-12-08", "ann_time": "173000", "subject": "代子公司公告取得機器設備（測試）",
+         "name": "台積電", "market": "twse", "clause": "20", "fact_date": "2026-12-08", "body": "測試",
+         "fetched_at": "2026-12-08T12:00:00+00:00"},
+        {"code": "2330", "ann_date": "2026-12-08", "ann_time": "180000", "subject": "公告本公司115年11月份自結合併營收",
+         "name": "台積電", "market": "twse", "clause": "51", "fact_date": "2026-12-08", "body": "例行",
+         "fetched_at": "2026-12-08T12:00:00+00:00"}])
+    store.upsert_series(conn, "ptt", "posts", [("2026-12-07", 300.0), ("2026-12-08", 320.0)])
+    store.upsert_series(conn, "ptt", "mention:2330", [("2026-12-07", 12.0), ("2026-12-08", 15.0)])
+    store.upsert_series(conn, "ptt", "bull:2330", [("2026-12-08", 1.0)])
     conn.commit()
 
 
@@ -172,6 +199,10 @@ def global_output_for(prompt: dict) -> dict:
         fid = next(i["fact_id"] for i in prompt["industries"] if i["industry"] == industries[0])
         out["industry_tilts"] = [{"industry": industries[0], "stance": "favor", "confidence": 0.5, "reason": "測試：看好",
                                   "fact_ids": [fid]}]
+    if prompt.get("news_stocks"):
+        s = prompt["news_stocks"][0]
+        out["stock_news"] = [{"code": s["code"], "stance": "favor", "confidence": 0.5, "reason": "測試：新聞有利",
+                              "fact_ids": s["fact_ids"][:1]}]
     return out
 
 
@@ -181,12 +212,16 @@ def stocks_output_for(prompt: dict) -> dict:
     stocks = {s["code"]: s for s in prompt["stocks"]}
     cands, held, watch = prompt["candidates"], prompt["holdings"], prompt["watch"]
     picks = cands[:prompt["picks_wanted"]]
+    glob = next(f["id"] for f in prompt["facts"] if f["id"][:1] in "MNHPTF")   # 全球或大盤的事實
+    att = next((f["id"] for f in prompt["facts"] if f["id"].startswith("A")), None)
 
     def rel(code: str) -> list[str]:
         return (stocks[code].get("related_fact_ids") or [fallback])[:1]
 
     def tgt(code: str, p: float) -> dict:
         return {"code": code, "prob_up_4w": p, "thesis": f"測試論點 {code}",
+                "global_link": {"direction": "positive", "point": f"測試：全球情勢對 {code} 有利", "fact_ids": [glob]},
+                "attention_read": {"point": f"測試：{code} 的關注度", "fact_ids": [att] if att else []},
                 "evidence": [{"point": "依據", "fact_ids": rel(code)}],
                 "counter_evidence": [{"point": "反方", "fact_ids": [fallback]}],
                 "invalidation": "測試失效條件", "watch_next": []}
@@ -298,7 +333,7 @@ def test_two_prompts_split_the_facts(db, cfg):
     prep = screen.prepare(db, cfg, AS_OF)
     fp = factpack.build_global(db, cfg, AS_OF, prep)
     assert fp.targets == [] and {f.stage for f in fp.facts} == {"global"}
-    assert {f.id[0] for f in fp.facts} == set("MNHPTFIDJA")  # A＝市場關注度
+    assert {f.id[0] for f in fp.facts} == set("MNHPTFIDJABR")  # A＝市場關注度、B＝重大訊息、R＝PTT 篇數
 
     # 第一次呼叫：全球事實，加上可以表態的因子與產業（篩選名單裡不到 3 檔的產業不能表態）
     first = fp.prompt_global()
@@ -332,7 +367,7 @@ def test_two_prompts_split_the_facts(db, cfg):
     unused = {f.id for f in fp.facts if f.stage == "global" and f.cat not in always} - cited - related
     assert unused and not unused & sent
     assert second["candidates"] == scr["candidates"] and second["watch"] == cfg.target_codes() and second["holdings"] == []
-    assert second["picks_wanted"] == 10 and second["global_view"]["headline"] == "測試標題"
+    assert second["picks_wanted"] == 10 and second["上一步的全球判斷"]["headline"] == "測試標題"
     assert second["screen"]["eligible"] == 26 and set(second["screen"]["weights"]) == set(screen.PARTS)
     stock = next(s for s in second["stocks"] if s["code"] == scr["candidates"][0])
     assert stock["role"] == "candidate" and stock["industry"] in INDUSTRIES and 0 < stock["base_rate"] < 1
@@ -385,15 +420,22 @@ def test_full_report_with_screen(db, cfg):
     assert v.ok, v.errors
     assert v.valid_codes == set(out["picks"]) | set(cfg.target_codes()) and v.valid_passed == set(scr["candidates"][10:])
     md = render(cfg, fp, out, None, v, dry_run=False)
+    # 依據在前、結論在後（2026-12-11 起）：全球情勢 → 市場關注度 → 推薦 → 持股
     assert headings(md)[:12] == [
-        "一句話總結", "本週推薦（由高到低，共 10 檔）", "我的持股", "市場關注度（產業與題材）", "全球情勢", "本週主要變化", "情境",
-        "全球 → 台股 傳導路徑", "因子展望與產業傾向", "逐檔說明", "沒有推薦的候選", "篩選過程"]
+        "一句話總結", "全球情勢", "本週主要變化", "情境", "全球 → 台股 傳導路徑", "因子展望、產業傾向與新聞輿論",
+        "市場關注度（產業與題材）", "本週推薦（由高到低，共 10 檔）", "我的持股", "逐檔說明", "沒有推薦的候選", "篩選過程"]
     # 推薦表：照 AI 的推薦順序，名稱連到逐檔說明
     table = md.split("## 本週推薦")[1].split("## 我的持股")[0]
     ranked = re.findall(r"^\| (\d+) \| \[(\d{4}) [^\]]*\]\(#t-(\d{4})\) \|", table, re.M)
     assert [(int(r), c) for r, c, _ in ranked] == list(enumerate(out["picks"], 1)) and all(c == a for _, c, a in ranked)
     first = next(line for line in table.splitlines() if line.startswith("| 1 |"))
     assert "| 0.62 |" in first and "| 偏多 |" in first and "第 2 名" in first  # 機率、標籤、篩選名次
+    # 每檔的兩項依據：表格裡是方向加摘要，逐檔說明與持股段落是全文加引用的事實
+    assert "| 全球情勢的影響 | 市場關注度 |" in table and f"| 有利：測試：全球情勢對 {out['picks'][0]} 有利 |" in first
+    assert f"| 測試：{out['picks'][0]} 的關注度 |" in first and "核心看法" not in table
+    detail = md.split("## 逐檔說明")[1].split("## 沒有推薦的候選")[0]
+    assert f"**全球情勢的影響（有利）：** 測試：全球情勢對 {out['picks'][0]} 有利 〔[" in detail
+    assert f"**市場關注度：** 測試：{out['picks'][0]} 的關注度 〔[A" in detail  # 持股段落的兩項依據見 test_attention
     assert "沒有任何一檔的機率達到偏多的門檻" not in table
     anchors = set(re.findall(r'<a id="t-(\w+)"></a>', md))
     assert anchors == set(out["picks"]) | set(cfg.target_codes())
@@ -410,7 +452,9 @@ def test_full_report_with_screen(db, cfg):
     assert "## AI 對篩選與歷史檢驗的說明" in md and "- 全球資料缺口" in md and "- 逐檔資料缺口" in md  # 兩次的缺口接在一起
     # 逐檔資料表多了「身分」
     rows = md.split("## 逐檔資料")[1].split("## 產業月營收")[0]
-    assert f"| {out['picks'][0]} 合成23 | 推薦 |" in rows and "| 3014 合成14 | 候選 |" in rows and "| 2330 台積電 | 固定追蹤 |" in rows
+    nxt = scr["candidates"][10]   # 第 11 名：候選但沒有推薦
+    assert f"| {out['picks'][0]} 合成23 | 推薦 |" in rows and f"| {nxt} 合成{nxt[2:]} | 候選 |" in rows
+    assert "| 2330 台積電 | 固定追蹤 |" in rows
 
     # 沒有任何一檔達到偏多門檻時要講清楚：排名只是相對順序
     low = json.loads(json.dumps(out))
@@ -425,12 +469,13 @@ def test_report_without_ai_lists_screened_candidates(db, cfg):
     fp = factpack.build_global(db, cfg, AS_OF, prep)
     scr = screen.run(prep, cfg, None, exclude=set(cfg.target_codes()))
     assert not scr["used_outlook"] and set(scr["weights"]) == {"momentum", "revenue"}  # 沒有 AI 判斷：只剩動能與營收
-    assert scr["weights"]["momentum"] == pytest.approx(0.5)
+    w = cfg.s("screen", "weights")
+    assert scr["weights"]["momentum"] == pytest.approx(w["momentum"] / (w["momentum"] + w["revenue"]))
     targets, roles, _ = factpack.stock_targets(db, cfg, scr)
     factpack.add_stocks(fp, db, cfg, AS_OF, targets, roles, scr, prep, None)
 
     dry = render(cfg, fp, None, None, None, dry_run=True)
-    assert headings(dry)[:5] == ["AI 摘要", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股", "市場關注度（產業與題材）",
+    assert headings(dry)[:5] == ["AI 摘要", "市場關注度（產業與題材）", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股",
                                  "篩選過程"]
     assert "這是程式算分數排出來的名單，不是推薦" in dry and "## 逐檔說明" not in dry
     assert "這次沒有用到「總經契合」：沒有 AI 的因子展望" in dry
@@ -442,9 +487,9 @@ def test_report_without_ai_lists_screened_candidates(db, cfg):
     assert v.ok, v.errors
     part = render(cfg, fp, view, result(view), v, dry_run=False, error="第二步（逐檔評估）失敗：逾時")
     assert "**AI 彙整只完成一部分：** 第二步（逐檔評估）失敗：逾時" in part
-    assert headings(part)[:6] == ["一句話總結", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股", "市場關注度（產業與題材）",
-                                  "全球情勢", "本週主要變化"]
-    assert "## 因子展望與產業傾向" in part and "## 逐檔說明" not in part and "## 本週推薦" not in part
+    assert headings(part)[:9] == ["一句話總結", "全球情勢", "本週主要變化", "情境", "全球 → 台股 傳導路徑", "因子展望、產業傾向與新聞輿論",
+                                  "市場關注度（產業與題材）", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股"]
+    assert "## 因子展望、產業傾向與新聞輿論" in part and "## 逐檔說明" not in part and "## 本週推薦" not in part
 
 
 def test_old_reports_keep_their_layout(db, cfg):

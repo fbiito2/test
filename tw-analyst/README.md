@@ -2,10 +2,10 @@
 
 把「全球在發生什麼」接到「台股這週該看哪幾檔、我手上的持股怎麼辦」的個人研究工具。每週一份報告，流程是：
 
-1. **收集**：總經與金融行情（FRED）、地緣政治風險（GPR 指數）、全球新聞熱度與語氣（GDELT，涵蓋 65 種語言的媒體）、預測市場機率（Polymarket）、台股全市場每日行情與基本面（證交所／櫃買中心 OpenAPI）、歷史股價（FinMind，不需要 token）。
+1. **收集**：總經與金融行情（FRED）、國內景氣指標（國發會）、聖嬰指數（NOAA）、地緣政治風險（GPR 指數）、全球新聞熱度與語氣（GDELT，涵蓋 65 種語言的媒體）、台灣新聞標題與導言（中央社 RSS）、上市櫃公司重大訊息、PTT 股票板的討論篇數（只存計數）、預測市場機率（Polymarket）、台股全市場每日行情與基本面（證交所／櫃買中心 OpenAPI）、歷史股價（FinMind，不需要 token）。
 2. **整理成事實包**：每個統計量都是一筆有編號的中文事實（例如 `M3`、`N2`、`S5`），附上變化幅度、z 值、歷史百分位。
-3. **AI 判斷全球情勢**（第一次呼叫 Claude）：全球情勢、本週變化、三個情境與機率、「全球 → 台股」傳導路徑，以及兩張給程式用的表：每個傳導變數未來 4 週的方向與信心、看好與看壞的產業。
-4. **程式篩選全市場**：上市櫃公司（2026-12-10 有成交資料的是 1,957 家）依成交金額取前 500 檔，把上一步的判斷代入每檔股票過去對各傳導變數的反應，加上產業傾向、近 12 週動能、月營收成長，算出總分，取前 20 檔當候選。
+3. **AI 判斷全球情勢**（第一次呼叫 Claude）：全球情勢、本週變化、三個情境與機率、「全球 → 台股」傳導路徑，以及三張給程式用的表：每個傳導變數未來 4 週的方向與信心、看好與看壞的產業、新聞與重大訊息對個股是利多還是利空。
+4. **程式篩選全市場**：上市櫃公司（2026-12-10 有成交資料的是 1,957 家）依成交金額取前 500 檔，把上一步的判斷代入每檔股票過去對各傳導變數的反應，加上產業傾向、個股新聞、近 12 週動能、月營收成長，算出總分，取前 20 檔當候選。
 5. **AI 逐檔評估**（第二次呼叫 Claude）：從候選裡**推薦 10 檔，由高到低排序**；另外評估**你的每一檔持股**（加碼／續抱／減碼／出場，以及從程式算好的價位裡選出的參考價位）和固定追蹤的標的。每檔都要給 4 週上漲機率、正反證據與失效條件，每個論點都必須引用事實編號。
 6. **自動檢查**：引用的編號是否存在、機率是否合理、推薦是否剛好來自候選、持股的動作與價位是否是程式給的選項、數字是否出現在引用的事實中。
 7. **驗證**：每個機率判斷都會記錄下來，4 週後用還原報酬自動驗證，計算 Brier 分數並與「基準率」比較。「推薦的」和「進了候選但沒推薦的」分開統計，用一段時間後就知道這套東西到底有沒有用。
@@ -106,7 +106,7 @@ FinMind 文件寫的上限是每小時 300 次請求（沒有 token）或 600 �
 
 ## 全球情勢怎麼接到個股
 
-台股（尤其權值股）跟全球的連動很直接：美股科技股、美債殖利率、美元與新台幣、油價、地緣風險、外資流向，以及 AI 與半導體需求。本工具把這些「傳導變數」（因子）定義在 `config/exposure.yaml` 的 `factors`（預設 10 個），用兩種方式接到個股：
+台股（尤其權值股）跟全球的連動很直接：美股科技股、美債殖利率、美元與新台幣、油價、地緣風險、外資流向，以及 AI 與半導體需求。本工具把這些「傳導變數」（因子）定義在 `config/exposure.yaml` 的 `factors`（預設 14 個；2026-12-11 加了國發會的景氣對策信號綜合分數、領先指標、外銷訂單動向指數與 NOAA 的聖嬰指數 ONI 四個月資料。月資料在每週沿用最近一次公布的值，所以只有公布的那一週有變化），用兩種方式接到個股：
 
 - **全市場篩選**：每檔股票的週報酬對全部因子的週變化做多元迴歸（同一週、最近最多 156 週），得到它過去對每個因子的反應。AI 判斷每個因子未來 4 週的方向與信心之後，程式把這個情境代入，算出「情境成真時這檔股票同週報酬平均差多少」，這是總分裡權重最大的一項（總經契合）。細節見「[全市場篩選](#全市場篩選)」。
 - **曝險假設**：對固定追蹤的標的與持股，可以在 `exposure.yaml` 的 `hypotheses` 寫下你自己的假設（例如「那斯達克上漲 → 0050 上漲」），程式用歷史週資料逐一檢驗，結果放進事實包。與歷史資料相反的假設，AI 不能當主要論點。不在固定追蹤清單、也不是持股的代號，寫了假設也會被略過。
@@ -123,23 +123,27 @@ FinMind 文件寫的上限是每小時 300 次請求（沒有 token）或 600 �
 4. 依總分取前 20 檔當候選（`screen.candidates`）。同一個產業最多 5 檔（`screen.max_per_industry`）；處置股、已經在持股或固定追蹤清單裡的不列候選（後兩種本來就會被評估）。
 5. AI 從候選裡推薦 10 檔（`screen.picks`），其餘的候選各給一句沒有選的理由。
 
-**總分的四個項目**（權重在 `screen.weights`，預設 0.4／0.2／0.2／0.2）
+**總分的五個項目**（權重在 `screen.weights`，預設 0.32／0.16／0.2／0.16／0.16）
+
+2026-12-11 加入「個股新聞」：它佔 0.2，其他四項照原本的比例（0.4：0.2：0.2：0.2）縮成 0.8。所以 AI 沒有對任何個股表態時，排名和加入之前完全一樣。這些權重是起始值，還沒有驗證過。
 
 | 項目 | 怎麼算 |
 |---|---|
 | 總經契合（macro） | 每檔股票的週報酬對全部因子的週變化做多元迴歸（同一週、最近最多 156 週，因子先標準化）。AI 對每個因子給方向（未來 4 週的平均水準高於過去平均、低於過去平均、看不出方向）與信心（0 到 1），程式把「方向 × 信心」當成情境（單位是一個標準差）代入，得到「情境成真時這檔股票同週報酬平均差多少」。估計不準的往 0 收縮：預估值 × t²／(1＋t²) |
 | 產業傾向（industry） | AI 看好（＋）或看壞（−）的產業 × 信心，範圍 −1 到 +1。篩選名單裡至少有 3 檔的產業，AI 才能表態；提示詞要求最多列 6 個 |
+| 個股新聞（news） | AI 看過最近 7 天提到這檔股票的事實（中央社標題、非例行的重大訊息、PTT 股票板標題提到的篇數）之後，判斷利多（＋1）或利空（−1）× 信心，再乘 3（`screen.news_scale`，和 z 分數的上限相同），範圍 −3 到 +3。AI 只能對事實包列出的股票表態，而且必須引用那檔股票自己的事實，否則不算；AI 沒提到的股票是 0 |
 | 12 週動能（momentum） | 近 12 週還原報酬 |
 | 營收成長（revenue） | 月營收年增率與累計年增率的平均（各自截到 −50%～+100%）；月營收太舊（約 110 天以上沒更新）的不用 |
 
-總經契合、動能、營收三項在通過門檻的股票之間標準化成 z 分數（先把極端值截到第 1～99 百分位，再限制在 ±3）。某一檔缺某一項資料時，那一項當 0（也就是平均）。某一項對所有股票都算不出來時，那一項整個不計，其餘權重等比例放大。
+總經契合、動能、營收三項在通過門檻的股票之間標準化成 z 分數（先把極端值截到第 1～99 百分位，再限制在 ±3）。某一檔缺某一項資料時，那一項當 0（也就是平均）。某一項對所有股票都算不出來時（產業傾向與個股新聞：AI 都沒有表態時），那一項整個不計，其餘權重等比例放大。
 
-**沒有 AI 判斷時**（`report --dry-run`，或第一次呼叫失敗）：沒有總經契合與產業傾向，只剩動能與營收兩項。報告把名單標成「本週候選（程式篩選，未經 AI 評估）」，它不是推薦。
+**沒有 AI 判斷時**（`report --dry-run`，或第一次呼叫失敗）：沒有總經契合、產業傾向與個股新聞，只剩動能與營收兩項。報告把名單標成「本週候選（程式篩選，未經 AI 評估）」，它不是推薦。
 
 **要知道的限制**
 
 - 迴歸量的是過去「同一週一起變動」的程度，沒有驗證過能預測未來；動能與營收成長也只是常見的選股條件。有沒有用，要看每週累積的驗證結果：推薦的、進了候選但沒推薦的、固定追蹤的（預設是代表大盤的 0050），三者相比。
 - 只有成交金額前 500 檔參與，成交清淡的股票不會被選到。
+- 個股新聞的來源（中央社 RSS、重大訊息、PTT）都只能從開始收集的那天往後累積：資料庫從 2026-12-11 開始收。重大訊息的開放資料只給最近一個發言日；中央社每個分類只列最新 20 則（所以每 2 小時收一次）。中央社與 PTT 的標題只比對公司簡稱與代號（簡稱是一般用語的，例如「統一」「世界」，要寫出 `news.ambiguous_names` 列的名稱才算），標題沒寫到公司的新聞不會算到個股。
 - 篩選用的歷史股價是未還原的收盤價：分割與面額變更有還原（FinMind 各一個請求就是全市場），配息、配股與減資沒有（FinMind 免費版要逐檔查）。開始每天收集之後的除權息，證交所與櫃買的表是全市場的，會跟著還原；但證交所的配股、現增只有預告、沒有參考價，還原不了。候選股在交給 AI 評估前才另外向 FinMind 補齊除權息與減資資料。
 - 沒還原到的配股、減資，會在恢復買賣那天留下一筆不是行情的大跌或大漲。上市櫃公司每個交易日的漲跌幅限制是 ±10%，所以非除權息日的漲跌超過這個幅度時，程式把那天的報酬當成缺值（當天不計漲跌），不讓它變成假的動能。這條規則從上市／上櫃後第 6 個交易日起才套用：之前的興櫃期間與掛牌前 5 個交易日沒有漲跌幅限制，大漲大跌是真的，照算。掛牌日期來自證交所與櫃買的公司基本資料表。在 2026-12-10 的資料上實測（500 檔、約 3 年日線）：被當成缺值的有 70 天、分布在 58 檔；另有 241 天超過 ±10% 但落在興櫃期間或掛牌前 5 日，保留。
 - 這條規則抓不到的：現金除息（跌幅在漲跌停以內）；緊接在休市日之後的配股、減資（兩筆之間有全市場都沒有行情的平日時，程式分不出是休市還是那天漏收，所以按天數放寬容許幅度，寧可留下也不誤刪真實漲跌）；上櫃轉上市的股票在轉上市之前那一段（官方表只有目前市場的掛牌日期）。
@@ -232,19 +236,28 @@ groups:
 |---|---|---|---|
 | [FRED](https://fred.stlouisfed.org/) | 美債 10 年／2 年殖利率與利差、聯邦基金利率、VIX、那斯達克、布蘭特油價、美元指數、新台幣匯率、美國經濟政策不確定性、CPI、失業率、非農就業、工業生產 | 不需金鑰 | 註明出處；部分序列有著作權，分享前請看各序列的說明 |
 | [GPR 指數](https://www.matteoiacoviello.com/gpr.htm) | 全球地緣政治風險日指數、月指數，台灣／中國／美國國別指數 | 不需金鑰 | Creative Commons BY，需引用論文（見文末） |
-| [GDELT DOC 2.0](https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/) | 各新聞主題的每日篇數、占比、語氣與代表性標題 | 不需金鑰 | 每 5 秒最多 1 次請求（本工具用 6 秒） |
+| [國發會景氣指標及燈號](https://data.gov.tw/dataset/6099) | 景氣對策信號綜合分數、領先與同時指標（不含趨勢）、外銷訂單動向指數等（月資料，1982 年起；每次先向政府資料開放平台查最新的下載網址） | 不需金鑰 | 政府資料開放平台的資料集，授權依資料集頁面標示；報告註明出處 |
+| [NOAA ONI](https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt) | 聖嬰指數（Niño 3.4 海域海溫距平的三個月移動平均，1950 年起） | 不需金鑰 | 註明出處（NOAA 氣候預測中心） |
+| [GDELT DOC 2.0](https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/) | 各新聞主題的每日篇數、占比、語氣與代表性標題 | 不需金鑰 | 每 5 秒最多 1 次請求（本工具用 6 秒；被限流時等 30、60 秒再試） |
+| [中央社 RSS](https://www.cna.com.tw/about/rss.aspx) | 產經、科技、國際、兩岸、政治五個分類的即時新聞標題、導言與連結 | 不需金鑰 | 個人、非營利、非商業用途；註明「中央通訊社」；RSS 只提供標題、導言與連結，全文要另外授權（本工具不抓內文） |
+| 重大訊息（[證交所](https://openapi.twse.com.tw/)／[櫃買中心](https://www.tpex.org.tw/openapi/) OpenAPI） | 上市櫃公司的每日重大訊息（只給最近一個發言日，沒有歷史） | 不需金鑰 | 政府資料開放授權條款，需註明出處 |
 | [Polymarket](https://docs.polymarket.com/) | 與台灣、利率、關稅、衰退、半導體相關的預測市場機率 | 不需金鑰 | 只讀取公開市場資料 |
 | [證交所 OpenAPI](https://openapi.twse.com.tw/) | 全部上市股票當日的收盤價與成交金額（當日快照）、加權指數與成交金額、本益比／殖利率／淨值比、月營收、除權息預告、處置股票、公司基本資料（只取上市日期） | 不需金鑰 | 政府資料開放授權條款，需註明出處 |
 | [櫃買中心 OpenAPI](https://www.tpex.org.tw/openapi/) | 全部上櫃股票當日的收盤價（含次日參考價）與成交金額、櫃買指數、上櫃三大法人、月營收、本益比、除權息參考價、處置股票、公司基本資料（只取上櫃日期） | 不需金鑰 | 政府資料開放授權條款，需註明出處 |
 | [FinMind](https://finmindtrade.com/) | 歷史日價（固定追蹤與持股從 2019 年起；全市場篩選名單約 3 年）、除權息／分割／面額變更／減資參考價、含息報酬指數、上市三大法人、融資餘額 | 不需 token（帶 token 每小時上限較高） | 僅供研究參考，**不得轉散布原始資料** |
-| PTT（選用，預設關閉） | Stock 板每日發文數、各標的標題被提及次數 | 無 | 見下方說明 |
+| PTT 股票板（2026-12-11 起開啟） | Stock 板每日發文數、各股票被標題提到的篇數、「[標的]」文看多與看空的篇數 | 無 | 見下方說明 |
 
 幾個刻意的設計：
 
 - **證交所、櫃買中心只用 OpenAPI。** 兩個網站的使用條款都禁止以爬蟲等自動化方式下載網站資料，政府資料開放平台上的資料除外。請不要加上抓取一般網頁的程式。
 - **歷史股價來自 FinMind，全市場篩選少不了它。** 證交所與櫃買中心的 OpenAPI 只提供「當日快照」，沒有歷史資料。全市場篩選需要每檔至少 52 週的股價，所以篩選名單的歷史一定要向 FinMind 補（不需要 token）；FinMind「一次抓全市場某一天」與還原股價是付費等級才有，所以只能逐檔補，也因此只補成交金額前 500 檔。另外，證交所 OpenAPI 沒有附日期的三大法人總表，所以本工具的上市三大法人買賣超與融資餘額只來自 FinMind。完全不用 FinMind 時的做法與限制見「[不用 FinMind](#不用-finmind每天收集慢慢累積)」。
-- **PTT 預設關閉。** PTT 的 [robots.txt](https://www.ptt.cc/robots.txt) 有內容使用聲明（Content-Signal，例如 `ai-train=no`），並封鎖多個 AI 爬蟲。若你閱讀後決定啟用（`settings.local.yaml` 設 `ptt: {enabled: true}`），本工具只讀看板索引頁、只儲存每日計數，不保存也不把標題或內文交給 AI。
-- **全球社群媒體（X、Reddit 等）目前沒有納入**（需要另外申請各平台的 API 並遵守其條款）。全球「風向」目前由 GDELT 的新聞報導量與語氣，以及 Polymarket 的市場機率代表。
+- **PTT 只存計數。** PTT 的 [robots.txt](https://www.ptt.cc/robots.txt) 有內容使用聲明（2026-12-11 讀過：`search=yes, ai-train=no, use=reference`），並封鎖多個 AI 爬蟲。2026-12-11 使用者讀過後決定開啟（`settings.yaml` 的 `ptt.enabled`）。本工具只讀看板索引頁（不讀文章內文，每頁至少隔 3 秒）、只儲存計數，不保存也不把標題或內文交給 AI：AI 只看得到「某檔股票被標題提到幾篇」。要關掉就在 `settings.local.yaml` 設 `ptt: {enabled: false}`。
+- **中央社只用 RSS。** 只存 RSS 本來就提供的標題、導言、連結與時間，不抓文章內文；報告列出標題時註明「中央通訊社」。中央社的 robots.txt 寫 `ai-input=yes, ai-train=no`（可以交給 AI 分析，不可以拿來訓練模型）。
+- **全球社群媒體（X、Reddit 等）目前沒有納入**。兩個網站的 robots.txt 都不允許程式讀取網頁（自動化瀏覽器也一樣），只能走官方 API（2026-12-11 查的條件）：
+  - X：按量計費、沒有月費也沒有最低消費，先儲值；讀一則貼文 0.005 美元（[價目頁](https://docs.x.com/x-api/getting-started/pricing)，每月最多讀 300 萬則）。[開發者協議](https://docs.x.com/developer-terms/agreement)（2026-04-27 版）規定分析 X 的內容要經 X 明確核准；[開發者政策](https://docs.x.com/developer-terms/policy)規定用途改了要先取得核准，貼文在 X 上被刪除或修改時，存下來的內容也要盡快、最遲 24 小時內刪除或修改。
+  - Reddit：2025-11 起依 Responsible Builder Policy，用 API 讀任何資料前都要先申請、取得明確核准。Reddit 的說明頁不讓程式讀取，這幾點是從搜尋引擎收錄的頁面摘要得知，全文沒有讀到。
+
+  全球「風向」目前由 GDELT 的新聞報導量與語氣，以及 Polymarket 的市場機率代表；台灣的散戶討論由 PTT 股票板的篇數代表。
 
 ## 安裝
 
@@ -330,7 +343,7 @@ export FINMIND_TOKEN="<你的 token>"     # 選填；到 FinMind 官網註冊並
 ```bash
 twanalyst collect                    # 收集全部來源（GDELT 每 6 秒才能請求一次；FinMind 到每小時上限就停，下次接著補）
 twanalyst collect --wait             # 同上，但 FinMind 額度用完時等到可以繼續（第一次補全市場歷史股價用）
-twanalyst collect --only fred,gpr    # 只收集部分來源：fred,gpr,polymarket,twse,tpex,finmind,universe,ptt,gdelt
+twanalyst collect --only fred,gpr    # 只收集部分來源：fred,gpr,ndc,noaa,polymarket,twse,tpex,mops,finmind,universe,cna,ptt,gdelt
 twanalyst collect --only universe    # 只更新全市場篩選名單並補它的歷史股價（要先收過 twse、tpex）
 twanalyst status                     # 各來源狀態、持股檔數、全市場歷史補了幾檔、資料累積進度與漏收的交易日、判斷驗證進度
 twanalyst factpack --out fp.json     # 輸出事實包：全球事實＋固定追蹤標的與持股的逐檔事實（不做全市場篩選，所以沒有候選）
@@ -354,6 +367,8 @@ twanalyst schedule                   # 常駐執行：依 settings 的 schedule 
 
 週報建議每週跑一次，例如週六早上（台股與美股都已收盤）。另外每個交易日收集兩次證交所與櫃買中心的資料：全市場當天的收盤價與成交金額（篩選名單的股價靠它每天接續，成交金額用來排名）、本益比等估值、處置股名單、上櫃三大法人，都只有當日快照，要每天收集才會連續（為什麼一天兩次，見「[為什麼要每天收集](#為什麼要每天收集)」）。重複收集同一天只會覆蓋，不會重複。
 
+新聞輿論的來源要收得更勤：中央社 RSS 每個分類只列最新 20 則（2026-12-11 實測，國際新聞 20 則只涵蓋約 4.7 小時），重大訊息的開放資料只給最近一個發言日（櫃買常落後一兩天才換日），所以這兩個每 2 小時收一次；PTT 每天 08:30、20:30 各收一次（每次往回讀 36 小時）；GDELT 跟著每個交易日的兩次收集。
+
 **Windows**（PowerShell；`$dir` 改成你的 `tw-analyst` 路徑）：
 
 ```powershell
@@ -361,14 +376,24 @@ $dir = "C:\path\to\test\tw-analyst"
 $exe = "$dir\.venv\Scripts\twanalyst.exe"
 $set = New-ScheduledTaskSettingsSet -StartWhenAvailable   # 排定時間過了（例如當時沒開機）仍可啟動
 
-# 每個交易日 08:00、20:00 收集證交所與櫃買中心
+# 每個交易日 08:00、20:00 收集證交所、櫃買中心與 GDELT
 $days = "Monday","Tuesday","Wednesday","Thursday","Friday"
-$collect = New-ScheduledTaskAction -Execute $exe -Argument "collect --only twse,tpex" -WorkingDirectory $dir
+$collect = New-ScheduledTaskAction -Execute $exe -Argument "collect --only twse,tpex,gdelt" -WorkingDirectory $dir
 $twice = @(
   $(New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek $days -At 8am),
   $(New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek $days -At 8pm)
 )
 Register-ScheduledTask -TaskName "twanalyst-collect" -Action $collect -Trigger $twice -Settings $set
+
+# 每天 00:00 起每 2 小時收集中央社 RSS 與重大訊息
+$news = New-ScheduledTaskAction -Execute $exe -Argument "collect --only cna,mops" -WorkingDirectory $dir
+$every2h = 0..11 | ForEach-Object { New-ScheduledTaskTrigger -Daily -At ([datetime]::Today.AddHours(2 * $_)) }
+Register-ScheduledTask -TaskName "twanalyst-news" -Action $news -Trigger $every2h -Settings $set
+
+# 每天 08:30、20:30 收集 PTT 的計數
+$ptt = New-ScheduledTaskAction -Execute $exe -Argument "collect --only ptt" -WorkingDirectory $dir
+$pttAt = @($(New-ScheduledTaskTrigger -Daily -At 8:30am), $(New-ScheduledTaskTrigger -Daily -At 8:30pm))
+Register-ScheduledTask -TaskName "twanalyst-ptt" -Action $ptt -Trigger $pttAt -Settings $set
 
 # 每週六 09:00 收集全部來源並產生週報
 $report = New-ScheduledTaskAction -Execute $exe -Argument "report --collect" -WorkingDirectory $dir
@@ -381,7 +406,9 @@ Register-ScheduledTask -TaskName "twanalyst-report" -Action $report -Trigger $we
 **macOS／Linux**（`crontab -e`；`mkdir -p reports` 是因為 `reports/` 不存在時，`>>` 寫不進記錄檔，整行指令都不會執行）：
 
 ```cron
-0 8,20 * * 1-5  cd /path/to/tw-analyst && mkdir -p reports && .venv/bin/twanalyst collect --only twse,tpex >> reports/collect.log 2>&1
+0 8,20 * * 1-5  cd /path/to/tw-analyst && mkdir -p reports && .venv/bin/twanalyst collect --only twse,tpex,gdelt >> reports/collect.log 2>&1
+0 */2 * * *     cd /path/to/tw-analyst && mkdir -p reports && .venv/bin/twanalyst collect --only cna,mops >> reports/news.log 2>&1
+30 8,20 * * *   cd /path/to/tw-analyst && mkdir -p reports && .venv/bin/twanalyst collect --only ptt >> reports/ptt.log 2>&1
 0 9 * * 6       cd /path/to/tw-analyst && mkdir -p reports && .venv/bin/twanalyst report --collect >> reports/cron.log 2>&1
 ```
 
@@ -424,7 +451,7 @@ twanalyst backup                              # 備份成 data/backups/twanalyst
 用本 repo 的 `Dockerfile` 與 `docker-compose.yml`，在 NAS 上跑兩個容器：
 
 - `db`：PostgreSQL 16，資料存在 Docker volume `pgdata`。
-- `app`：`twanalyst schedule`，依 `config/settings.yaml` 的 `schedule` 定時執行（台北時間，不受 NAS 時區影響）：週一到週五 08:00、20:00 收集證交所與櫃買中心（容器啟動時也先收一次）、週六 09:00 `report --collect`、週日 06:00 `backup`。每個工作是獨立的子程序，某次失敗只會記在記錄裡，排程照常繼續；錯過的時間在 1 小時內會補跑。
+- `app`：`twanalyst schedule`，依 `config/settings.yaml` 的 `schedule` 定時執行（台北時間，不受 NAS 時區影響）：週一到週五 08:00、20:00 收集證交所、櫃買中心與 GDELT，每天每 2 小時收集中央社 RSS 與重大訊息（這兩項容器啟動時也先收一次），每天 08:30、20:30 收集 PTT 的計數，週六 09:00 `report --collect`，週日 06:00 `backup`。同一時間到的工作依設定的順序一個接一個跑。每個工作是獨立的子程序，某次失敗只會記在記錄裡，排程照常繼續；錯過的時間在 1 小時內會補跑。
 
 需要 DSM 7.2 以上與 Container Manager（不是每個機型都支援，請查 Synology 的適用機型清單）。2026-12-09 在 x86-64 的 Docker（Engine 29、Compose v5）實測過：建置、資料庫初始化、排程、等待資料庫啟動、匯入、備份、停止容器。**沒有測過的部分**：Container Manager 的操作畫面（以下步驟的介面用語以你的 DSM 為準），以及 ARM 處理器的機型（所需的 Python 套件都有 ARM64 版本）。
 
@@ -449,12 +476,16 @@ sudo docker compose up -d --build     # 如果系統說沒有 compose 這個指�
 
 ```
 [排程] 資料庫：PostgreSQL twanalyst@db:5432/twanalyst
-[排程] collect：mon、tue、wed、thu、fri 08:00、20:00 → twanalyst collect --only twse,tpex
+[排程] collect：mon、tue、wed、thu、fri 08:00、20:00 → twanalyst collect --only twse,tpex,gdelt
+[排程] news：mon、tue、wed、thu、fri、sat、sun 00:00、02:00、04:00、06:00、08:00、10:00、12:00、14:00、16:00、18:00、20:00、22:00 → twanalyst collect --only cna,mops
+[排程] ptt：mon、tue、wed、thu、fri、sat、sun 08:30、20:30 → twanalyst collect --only ptt
 [排程] report：sat 09:00 → twanalyst report --collect
 [排程] backup：sun 06:00 → twanalyst backup
-（接著是第一次收集的輸出）
-[排程] 下一次：2026-12-10 08:00（台北時間）collect
+（接著是啟動時的兩次收集：collect，然後 news）
+[排程] 下一次：2026-12-11 14:00（台北時間）news
 ```
+
+（2026-12-11 在 Synology NAS 上的實際記錄。GDELT 被限流時 collect 會以代碼 1 結束、記錄寫「有錯誤，見上方輸出」，排程照常繼續。）
 
 要手動執行指令時，SSH 登入後在專案資料夾執行，例如 `sudo docker compose exec app twanalyst status`、`sudo docker compose exec app twanalyst report --dry-run`。週報寫在 NAS 的 `reports/` 資料夾，從筆電用網路芳鄰打開來讀。
 
@@ -596,15 +627,15 @@ sudo docker compose exec app twanalyst collect --wait
 
 | 前綴 | 內容 | 前綴 | 內容 |
 |---|---|---|---|
-| M | 總經與地緣風險指標（FRED、GPR） | S | 個別標的：還原報酬、估值、月營收 |
-| N | 全球新聞主題熱度與語氣（GDELT） | K | 個別標的：篩選名次與各項分數、因子敏感度、是否為處置股 |
-| H | 新聞標題（只代表媒體報導了什麼） | Q | 持股：股數、成本、市值、損益、占比，以及持股合計 |
+| M | 總經與地緣風險指標（FRED、GPR）、國內景氣指標（國發會）、聖嬰指數（NOAA） | S | 個別標的：還原報酬、估值、月營收 |
+| N | 全球新聞主題熱度與語氣（GDELT）、中央社標題的總覽 | K | 個別標的：篩選名次與各項分數、因子敏感度、是否為處置股 |
+| H | 新聞標題：GDELT 與中央社（只代表媒體報導了什麼） | Q | 持股：股數、成本、市值、損益、占比，以及持股合計 |
 | P | 預測市場機率（Polymarket） | L | 持股的參考價位（AI 只能從這裡選） |
 | T | 台股大盤、法人、融資 | X | 曝險假設與歷史檢驗 |
 | F | 因子：過去平均與標準差、最近一週與近 4 週的數值 | E | 即將除權息 |
 | I | 產業概況：篩選名單內的檔數、近 4 週與 12 週平均報酬、營收年增 | J | 過往判斷的驗證紀錄 |
-| D | 產業月營收 | R | PTT 討論熱度（預設關閉） |
-| A | 市場關注度：各產業與題材有幾檔成交異常活躍、從哪一天開始；個別標的的成交占比百分位 | | |
+| D | 產業月營收 | R | PTT 股票板：每天的篇數、標題提到各股票的篇數（只有計數，不含標題） |
+| A | 市場關注度：各產業與題材有幾檔成交異常活躍、從哪一天開始；個別標的的成交占比百分位 | B | 重大訊息：篩選名單、追蹤標的與持股的非例行公告主旨（同一天同主旨合併；法說會、自結損益與營收等例行公告只計數） |
 
 報告中的〔M3〕會連到報告最後附錄中的事實原文。
 
@@ -652,16 +683,16 @@ sudo docker compose exec app twanalyst collect --wait
 
 ## 費用
 
-每份報告呼叫兩次 Claude（全球情勢、逐檔評估）。兩次合計的輸入、輸出 token 數會印在終端機並寫在報告開頭；設定了 `pricing_usd_per_mtok` 才會顯示估計費用。第一次呼叫的大小跟新聞主題與指標的數量走；第二次跟要評估的檔數走：候選（`screen.candidates`，預設 20）＋持股＋固定追蹤，其中推薦的、持股與固定追蹤的要寫完整評估。市場關注度會多送一些事實：2026-12-10 的資料上是 26 筆、約 3,100 字（全部事實約 33,000 字），其中 6 筆產業與題材的事實兩次呼叫都會送；不想送可以把 `attention.enabled` 設成 `false`（報告就沒有這一段）。想省費用可以調小 `screen.candidates` 與 `screen.picks`、縮短固定追蹤清單，或調低 `effort`。`report --dry-run` 不呼叫 AI，不花 API 費用。要限制每月花費，見「[Claude API 憑證](#claude-api-憑證)」。
+每份報告呼叫兩次 Claude（全球情勢、逐檔評估）。兩次合計的輸入、輸出 token 數會印在終端機並寫在報告開頭；設定了 `pricing_usd_per_mtok` 才會顯示估計費用。第一次呼叫的大小跟新聞主題與指標的數量走；第二次跟要評估的檔數走：候選（`screen.candidates`，預設 20）＋持股＋固定追蹤，其中推薦的、持股與固定追蹤的要寫完整評估。市場關注度會多送一些事實：2026-12-10 的資料上是 26 筆、約 3,100 字（全部事實約 33,000 字），其中 6 筆產業與題材的事實兩次呼叫都會送；不想送可以把 `attention.enabled` 設成 `false`（報告就沒有這一段）。2026-12-11 加入的新聞輿論、國內景氣與氣候事實（中央社標題、重大訊息、PTT 篇數、國發會、NOAA），在 2026-12-11 下午的資料上是 86 筆、約 6,200 字；第一次呼叫送出的文字（含新聞提到的股票清單）從第 16 份報告的約 20,700 字變成約 33,900 字（新聞多寡每次不同），以第 16 份報告的「每個輸入 token 約 1.14 字」估算，多約 11,500 個輸入 token；AI 對個股表態（最多 15 檔）也會多一些輸出。實際數字以之後報告開頭印的 token 數為準。想省費用可以調小 `screen.candidates` 與 `screen.picks`、縮短固定追蹤清單，或調低 `effort`。`report --dry-run` 不呼叫 AI，不花 API 費用。要限制每月花費，見「[Claude API 憑證](#claude-api-憑證)」。
 
 ## 限制
 
 - 全市場篩選的分數來自過去同一週一起變動的關係，加上動能與營收成長這類常見的選股條件，沒有驗證過能預測未來；推薦的 10 檔是候選之間的相對排序，整體看法偏空時也會選滿（機率會照實偏低，報告會註明沒有一檔達到偏多門檻）。細節與其他限制見「[全市場篩選](#全市場篩選)」。
 - 持股的參考價位只由歷史收盤價算出（均線、區間高低點、過去 4 週報酬的常見範圍、你的成本），不含任何對未來的判斷；損益沒有算手續費、證交稅與股利。
 - 市場關注度量的是已經發生的成交集中，不是預測，也沒有驗證過它和之後的報酬有沒有關係；題材要你自己列名單，程式不會從新聞裡找出新的題材。其他限制見「[市場關注度](#市場關注度產業與題材)」。
-- AI 只看得到事實包：個別公司的財報細節、法說會、產業新聞，除非出現在 GDELT 標題裡，否則它不會知道。對候選股它看得到的是報酬、估值、月營收、篩選分數、因子敏感度、即將除權息與是否為處置股。
+- AI 只看得到事實包：個別公司的財報細節、法說會、產業新聞，除非出現在 GDELT 或中央社的標題、或重大訊息的主旨裡，否則它不會知道（新聞內文一律不抓）。對候選股它看得到的是報酬、估值、月營收、篩選分數、因子敏感度、即將除權息、是否為處置股，以及提到它的新聞標題、重大訊息主旨與 PTT 篇數。
 - GDELT 每次只取最近 3 個月的時間序列（資料庫會逐週累積），而且偶爾整天缺資料（視為缺值，不當作 0）。
-- GDELT 對過於頻繁的請求會回 HTTP 429。連續 2 個主題被限流時，本次收集會略過其餘主題並列出名單（`gdelt.stop_after_throttled_themes`）；因為每次都取最近 3 個月，下次收集會補上。2026-12-10 在 Claude Code 雲端環境實測：距離上一個請求超過 60 秒的單一請求也被回 429，所以被限流不一定是本工具請求太快。
+- GDELT 對過於頻繁的請求會回 HTTP 429。連續 2 個主題被限流時，本次收集會略過其餘主題並列出名單（`gdelt.stop_after_throttled_themes`）；因為每次都取最近 3 個月，下次收集會補上。2026-12-10 在 Claude Code 雲端環境實測：距離上一個請求超過 60 秒的單一請求也被回 429，所以被限流不一定是本工具請求太快。2026-12-11 在家裡的網路（NAS 與筆電）實測：TCP 連線 0.2 秒，但 TLS 交握每次要 9.5～9.7 秒，原本所有來源共用的 10 秒連線逾時幾乎每次都逾時，所以 GDELT 改用自己的逾時（`gdelt.connect_timeout` 30 秒、`read_timeout` 120 秒）；被限流時第 1 次重試等 30 秒、第 2 次 60 秒（`gdelt.retry_wait_seconds`）。改了之後不再逾時，但當天兩個請求隔約 19 秒、或等 30 秒與 60 秒再試，仍常收到 429，多數主題收不到。
 - GDELT DOC API 是全文搜尋（含機器翻譯），沒有只比對標題的語法：只在內文提到主題的文章也會算進熱度。`themes.yaml` 的 `title_terms` 可以讓報告列出的代表性標題只留標題有提到主題的文章（不影響熱度計數）；要排除只是順帶提到的文章，可在查詢裡用 `repeat3:"word"`（單字至少出現 3 次）。
 - 只有 OpenAPI 快照時，配股或現金增資等「權」的事件無法精確還原（會在報告中註明）；有 FinMind 就沒有這個問題。
 - 預設的固定追蹤清單（只有 0050）、新聞主題、因子與曝險假設只是範例，請依自己的需要調整 `*.local.yaml`。
@@ -683,18 +714,19 @@ pytest -q
 TWANALYST_TEST_DATABASE_URL=postgresql://帳號@127.0.0.1:5432/twanalyst_test PGPASSWORD=<密碼> pytest -q
 ```
 
-測試全部離線執行：使用 `tests/fixtures/` 的真實開放資料片段（證交所、櫃買中心、FRED、GPR、GDELT 數值）與合成資料，FinMind 與 PTT 只用合成資料。來源與授權見 [`tests/fixtures/README.md`](tests/fixtures/README.md)。
+測試全部離線執行：使用 `tests/fixtures/` 的真實開放資料片段（證交所、櫃買中心、FRED、GPR、GDELT 數值）與合成資料，FinMind、PTT、中央社、重大訊息、國發會與 NOAA 只用合成資料（照實際格式寫的）。來源與授權見 [`tests/fixtures/README.md`](tests/fixtures/README.md)。
 
 ```
 src/twanalyst/
-  sources/      各資料來源（fred, gpr, gdelt, polymarket, twse, tpex, finmind, ptt）
+  sources/      各資料來源（fred, gpr, ndc, noaa, gdelt, cna, mops, polymarket, twse, tpex, finmind, ptt）
+  news.py       新聞輿論：股票名稱比對、例行公告過濾、交給 AI 的中央社／重大訊息／PTT 事實
   store.py      資料表；SQLite（預設，data/twanalyst.db，不進 git）或 PostgreSQL
   pg.py         PostgreSQL 連線（和 sqlite3 相同的用法）
   prices.py     還原報酬、週資料、基準率
   signals.py    各種統計量
   sensitivity.py 曝險假設的歷史檢驗
   universe.py   全市場篩選名單（成交金額排名）與它的歷史股價
-  screen.py     全市場篩選：四項分數、名次、候選
+  screen.py     全市場篩選：五項分數、名次、候選
   holdings.py   持股：市值、損益、參考價位
   factpack.py   事實包（第一階段：全球與大盤；第二階段：逐檔）
   synthesize.py 呼叫 Claude 兩次（結構化 JSON 輸出）
@@ -713,6 +745,11 @@ Dockerfile、docker-compose.yml、.env.example   NAS／Docker 部署
 - 臺灣證券交易所 OpenAPI、證券櫃檯買賣中心 OpenAPI：依政府資料開放授權條款使用；資料來源：臺灣證券交易所、證券櫃檯買賣中心。
 - FRED, Federal Reserve Bank of St. Louis。
 - Caldara, Dario and Matteo Iacoviello (2022), "Measuring Geopolitical Risk," American Economic Review, April, 112(4), pp.1194-1225。資料取自 matteoiacoviello.com（Creative Commons BY）。
+- 國家發展委員會「景氣指標及燈號」（政府資料開放平台資料集 6099）。
+- NOAA Climate Prediction Center, Oceanic Niño Index (ONI)。
 - The GDELT Project（DOC 2.0 API）。
+- 中央通訊社（RSS 的標題、導言與連結；個人、非營利、非商業用途）。
+- 公開資訊觀測站重大訊息（經臺灣證券交易所、證券櫃檯買賣中心 OpenAPI 取得）。
+- PTT 股票板（只計算篇數，不保存標題與內文）。
 - Polymarket（Gamma API）。
 - FinMind（選用；僅供研究參考，原始資料不得轉散布）。

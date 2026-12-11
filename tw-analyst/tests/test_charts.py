@@ -14,7 +14,8 @@ from twanalyst.prices import price_series
 from twanalyst.report import md, render
 
 # 圖在頁面裡出現的順序（有全市場篩選、有持股、有產業或題材的成交明顯偏高、AI 彙整成功時十一張都有）
-FIGURES = ["chart-picks", "chart-holdings", "chart-attention", "chart-attrend", "chart-scenarios", "chart-calls",
+# 依據在前、結論在後（2026-12-11 起）：情境（全球情勢）→ 市場關注度 → 推薦 → 持股
+FIGURES = ["chart-scenarios", "chart-attention", "chart-attrend", "chart-picks", "chart-holdings", "chart-calls",
            "chart-screen", "chart-exposure", "chart-macro", "chart-market", "chart-targets"]
 DATA_FIGURES = FIGURES[7:]  # 只要有收集到的資料就畫得出來的四張
 LEGACY_FIGURES = ["chart-scenarios", "chart-calls", *DATA_FIGURES]  # 改成全市場篩選之前的報告
@@ -350,7 +351,7 @@ def test_figures_from_a_full_report(db, cfg):
     dry = charts.build_all(cfg, fp, None)
     assert dry["scenarios"] == dry["calls"] == dry["picks"] == "" and "<th>推薦</th>" not in dry["screen"]
     dry_html = webpage.build(render(cfg, fp, None, None, None, dry_run=True), dry)
-    assert Page(dry_html).figures == ["chart-holdings", "chart-attention", "chart-attrend", "chart-screen",
+    assert Page(dry_html).figures == ["chart-attention", "chart-attrend", "chart-holdings", "chart-screen",
                                       *DATA_FIGURES] == nav_links(dry_html)  # 沒畫的圖不放捷徑
     assert '<nav class="figs"' not in webpage.build("# 標題\n\n## 段落\n\n內文\n")  # 沒有圖就沒有這一排
 

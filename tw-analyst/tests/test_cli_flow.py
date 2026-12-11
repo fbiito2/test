@@ -175,7 +175,7 @@ def test_second_step_failure_keeps_the_first_step(cfg, monkeypatch, capsys):
     md = path.read_text(encoding="utf-8")
     assert "**AI 彙整只完成一部分：** 第二步（逐檔評估）失敗：逾時" in md
     # 第一步的判斷照樣用上：全球情勢列出來，篩選也代入了因子展望；候選標明沒有經過逐檔評估
-    assert "## 全球情勢" in md and "## 因子展望與產業傾向" in md
+    assert "## 全球情勢" in md and "## 因子展望、產業傾向與新聞輿論" in md
     assert "## 本週候選（程式篩選，共 20 檔，未經 AI 評估）" in md and "## 本週推薦" not in md and "## 逐檔說明" not in md
     fp, output = stored(cfg, 1)
     assert fp["sections"]["screen"]["used_outlook"] and "macro" in fp["sections"]["screen"]["weights"]
@@ -305,6 +305,6 @@ def test_global_output_helper_matches_what_the_cli_sends(cfg, monkeypatch):
     assert cli.main(_argv(cfg, "report")) == 0
     assert [f["factor"] for f in seen["global"]["factors"]] == list(cfg.factors)
     assert len(seen["global"]["industries"]) == 4 and "stocks" not in seen["global"]
-    assert seen["stocks"]["global_view"]["headline"] == "測試標題" and seen["stocks"]["picks_wanted"] == 10
+    assert seen["stocks"]["上一步的全球判斷"]["headline"] == "測試標題" and seen["stocks"]["picks_wanted"] == 10
     assert len(seen["stocks"]["candidates"]) == 20 and seen["stocks"]["watch"] == cfg.target_codes()
     json.dumps(seen, allow_nan=False)

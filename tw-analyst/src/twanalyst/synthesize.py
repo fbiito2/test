@@ -1,7 +1,8 @@
 """呼叫 Claude 把事實包整理成結構化週報（JSON），並處理拒答、截斷與伺服器端備援。
 
 一份週報呼叫兩次：
-  1. synthesize_global：只看全球與大盤的事實，判斷情勢，並輸出程式篩選要用的「因子展望」與「產業傾向」。
+  1. synthesize_global：只看全球、大盤與新聞輿論的事實，判斷情勢，並輸出程式篩選要用的「因子展望」「產業傾向」
+     與「新聞輿論」（個股）。
   2. synthesize_stocks：程式依第一步的判斷從全市場篩出候選後，逐檔評估候選、持股與固定追蹤的標的。
 combine() 把兩次的輸出併成一份（存進資料庫、交給報告）。"""
 
@@ -25,10 +26,12 @@ COMMON_RULES = """你是一位審慎的總體經濟與台股研究助理，替�
 3. 新聞標題（H）只代表媒體報導了什麼，不等於事件已確定發生；預測市場（P）是市場參與者的隱含機率。
 4. J 開頭的事實是過往判斷的驗證紀錄；若顯示系統性偏差（例如平均機率高於實際上漲比例），這次要修正。
 5. 全部使用繁體中文，語氣中性，不使用「保證」「一定」等字眼。
+   文字裡不要寫出事實包或輸出格式的英文欄位名稱（例如 candidates、base_rate、prob_up_4w、factor_outlook、low_12w），
+   一律換成中文說法（候選、基準率、4 週上漲機率、因子展望、近 12 週最低收盤）：讀報告的人看不到這些欄位。
 6. 各欄位寫純文字，不要用 Markdown 語法（粗體、標題、清單符號、連結）：報告會把這些符號照原樣顯示出來。"""
 
 GLOBAL_RULES = """
-這一步的工作：判斷全球情勢，並把判斷寫成程式可以拿去篩選股票的兩張表（factor_outlook、industry_tilts）。
+這一步的工作：判斷全球情勢，並把判斷寫成程式可以拿去篩選股票的三張表（factor_outlook、industry_tilts、stock_news）。
 
 7. scenarios 剛好三個：base、bull、bear，機率加總為 1，並列出可觀察的觸發指標。
 8. transmission：全球變化經由哪些傳導變數（利率、匯率、美股科技股、油價、地緣風險、外資流向、產業需求等）
@@ -46,10 +49,16 @@ GLOBAL_RULES = """
     成交放大可能是買盤也可能是賣壓，要和同一筆事實裡的漲跌一起看。
     industry_tilts 的理由若涉及有 A 事實的產業，要說明市場是否已經反應
     （已經高度關注的產業，利多可能已反映在股價裡；看好但還在平常範圍的產業，代表成交上還看不到資金明顯集中）。
-    事實包沒有辦法預測市場什麼時候會開始注意某個產業或題材：不要寫出預測的日期或時間點。"""
+    事實包沒有辦法預測市場什麼時候會開始注意某個產業或題材：不要寫出預測的日期或時間點。
+12. stock_news：依中央社標題（H 開頭、標示「中央社」）、上市櫃重大訊息（B 開頭）與 PTT 股票板的篇數（R 開頭），
+    列出新聞或輿論對未來幾週有明確利多（favor）或利空（avoid）的個股，最多 15 檔；沒有明確依據的不要列，可以留空陣列。
+    code 只能用 news_stocks 清單裡的代號；fact_ids 至少要有一筆 news_stocks 裡這檔的事實編號。
+    標題只代表媒體報導了什麼；重大訊息是公司自己的公告（例如澄清媒體報導、處分資產、受主管機關裁罰）；
+    PTT 篇數多只代表散戶討論熱度高，本身不是利多或利空，只能當作輔助。
+    程式會把「方向 × 信心」放進篩選分數（新聞輿論這一項）：信心給得越高，這檔的名次變動越大。"""
 
 STOCK_RULES = """
-這一步的工作：global_view 是你上一步對全球情勢的判斷，程式已經依它從全市場篩出候選（candidates）。
+這一步的工作：「上一步的全球判斷」是你上一步對全球情勢的判斷，程式已經依它從全市場篩出候選（candidates）。
 請逐檔評估候選、持股（holdings）與固定追蹤的標的（watch）。
 
 7. prob_up_4w 是「從該標的最後收盤日起 4 週後，還原報酬 > 0」的機率。stocks 提供每檔的基準率 base_rate
@@ -57,17 +66,28 @@ STOCK_RULES = """
    基準率為 null（歷史資料還不夠）時，以 0.5 為錨點（判斷驗證時也是和 0.5 比較），並在 data_gaps 註明。
    除非證據極強，避免低於 0.2 或高於 0.8。
 8. 推薦：從 candidates 選出剛好 picks_wanted 檔放進 picks，最推薦的排第一；其餘候選全部放進 passed，各給一句沒有選它的理由。
+   選哪幾檔、怎麼排，主要依據是每檔的 global_link（上一步的全球判斷對它的影響）與 attention_read（市場關注度代表什麼），
+   再用估值、營收、篩選分數與即將發生的事件交叉檢查。
    passed 的每一檔也要給 prob_up_4w。被推薦的機率不應低於沒被推薦的；若因為風險、估值或分散等理由沒選機率較高的，
    在 reason 寫清楚。即使整體看法偏空也要選滿：排名代表候選之間的相對順序，機率照實給，不要為了推薦而調高。
    candidates 是空的時，picks 與 passed 都留空陣列。
 9. targets：每一檔推薦（picks）、每一檔持股、每一檔固定追蹤標的各寫一筆完整評估；沒被推薦的候選不用寫。
    每筆都必須有反方證據（counter_evidence）與可觀察的失效條件（invalidation）。寫得精簡：證據最多 3 點、反證最多 2 點。
+   每筆也都必須寫下面兩項，各一到兩句，這是讀報告的人判斷推薦與持股的主要依據：
+   global_link：上一步的全球判斷（情境、傳導路徑、因子展望、產業傾向）經由什麼途徑影響這檔。
+     direction 從 positive（有利）、negative（不利）、mixed（有利有弊）、weak（關聯很弱）選一個；
+     關聯很弱就選 weak 並說明為什麼，不要勉強找關聯。fact_ids 至少要有一筆全球或大盤的事實（M、N、H、P、T、F 開頭）。
+   attention_read：這檔與它所屬產業或題材的市場關注度狀態，以及它對這個判斷代表什麼
+     （例如利多可能已反映、追高風險、還沒被市場注意、成交放大但股價下跌）。fact_ids 至少要有一筆 A 開頭的事實；
+     沒有逐檔 A 事實的標的，引用「[關注度] 量法」那一筆（所屬產業或題材有 A 事實的話也引用）。
+     事實包沒有任何 A 事實時，寫「這次沒有關注度資料」，fact_ids 留空。
 10. K 開頭的事實是篩選名次與「因子敏感度」（過去同一週一起變動的程度，不代表能預測下一週）；
     X 開頭是設定檔裡的曝險假設與檢驗結果：「與假設相反」的假設不可當作主要論點，「資料不足」只能當作未經驗證的假設。
-    篩選分數高不等於會漲：請用估值、營收、即將發生的事件與 global_view 交叉檢查，
+    篩選分數高不等於會漲：請用估值、營收、即將發生的事件與上一步的全球判斷交叉檢查，
     並在 sensitivity_notes 說明不一致之處與你的處理方式。
-11. holdings：每一檔持股各寫一筆。action 從「加碼、續抱、減碼、出場」選一個，依據是這檔的 4 週展望、
-    占整體持股的比重與損益（Q 開頭的事實）；不要只因為帳面虧損或獲利就建議賣出，要說明理由。
+11. holdings：每一檔持股各寫一筆。action 從「加碼、續抱、減碼、出場」選一個，依據是這檔的 4 週展望
+    （以 targets 裡同一檔的 global_link 與 attention_read 為主）、占整體持股的比重與損益（Q 開頭的事實）；
+    rationale 要說明全球情勢與市場關注度怎麼導出這個動作。不要只因為帳面虧損或獲利就建議賣出，要說明理由。
     Q 事實寫明「沒有提供買進成本」的持股沒有損益數字：不要推測它的成本或損益，只依 4 週展望與比重判斷。
     add_level 是「若要加碼，可以參考的價位」，trim_level 是「若要減碼或停損，可以參考的價位」：
     只能填該檔 L 開頭事實列出的價位代號（例如 ma60、low_12w），沒有合適的填 none。
@@ -76,9 +96,17 @@ STOCK_RULES = """
 13. A 開頭的事實是「市場關注度」：這檔股票的成交是否異常活躍（定義與門檻寫在「[關注度] 量法」那一筆事實裡）、
     從哪一天開始，以及所屬產業或題材的情形。異常活躍代表市場已經注意到這檔股票，本身不是會上漲的證據；
     已經漲一段又異常活躍的股票，要在反方證據裡評估追高的風險。
-    候選沒有逐檔的 A 事實，代表它的成交不算異常活躍，或成交金額的歷史太短、無法判斷。"""
+    候選沒有逐檔的 A 事實，代表它的成交不算異常活躍，或成交金額的歷史太短、無法判斷。
+14. 「上一步的全球判斷」裡的 stock_news 是你上一步對個股新聞與輿論的判斷，已經放進篩選分數（新聞輿論）。
+    逐檔評估時，這檔有中央社標題（H）、重大訊息（B）或 PTT 篇數（R）的事實就一併考慮；
+    標題只代表媒體報導了什麼，PTT 篇數只代表討論熱度。"""
 
 SYSTEM_GLOBAL = COMMON_RULES + "\n" + GLOBAL_RULES
+
+# 逐檔的「全球情勢的影響」方向（global_link.direction）
+GLOBAL_LINKS = ("positive", "negative", "mixed", "weak")
+# global_link 必須引用的事實前綴：總經與風險、新聞主題、新聞標題、預測市場、大盤、因子
+GLOBAL_PREFIXES = ("M", "N", "H", "P", "T", "F")
 SYSTEM_STOCKS = COMMON_RULES + "\n" + STOCK_RULES
 
 
@@ -103,7 +131,10 @@ def _conf() -> dict:
     return {"type": "number", "description": "信心，0 到 1"}
 
 
-def global_schema(factor_keys: list[str], industries: list[str]) -> dict:
+MAX_STOCK_NEWS = 15
+
+
+def global_schema(factor_keys: list[str], industries: list[str], news_codes: list[str] | None = None) -> dict:
     props = {
         "headline": {"type": "string", "description": "一句話總結本週最重要的變化與對台股的意義"},
         "global_summary": {"type": "string",
@@ -141,6 +172,13 @@ def global_schema(factor_keys: list[str], industries: list[str]) -> dict:
             "items": _obj({"industry": _enum(industries), "stance": {"type": "string", "enum": ["favor", "avoid"]},
                            "confidence": _conf(), "reason": {"type": "string", "description": "一到兩句，說明傳導路徑"},
                            "fact_ids": _ids()})}
+    if news_codes:
+        props["stock_news"] = {
+            "type": "array", "description": f"新聞或輿論有明確利多或利空的個股，最多 {MAX_STOCK_NEWS} 檔；沒有就留空陣列",
+            "items": _obj({"code": _enum(news_codes), "stance": {"type": "string", "enum": ["favor", "avoid"]},
+                           "confidence": _conf(),
+                           "reason": {"type": "string", "description": "一到兩句：哪則新聞或公告、為什麼有利或不利"},
+                           "fact_ids": _ids()})}
     props["data_gaps"] = {"type": "array", "items": {"type": "string"}}
     return _obj(props)
 
@@ -161,6 +199,15 @@ def stocks_schema(candidates: list[str], held: list[str], watch: list[str]) -> d
         "type": "array", "description": "每一檔推薦、每一檔持股、每一檔固定追蹤標的各一筆",
         "items": _obj({"code": _enum(candidates + held + watch), "prob_up_4w": prob,
                        "thesis": {"type": "string", "description": "核心看法（2 到 3 句）"},
+                       "global_link": _obj({"direction": {"type": "string", "enum": list(GLOBAL_LINKS)},
+                                            "point": {"type": "string",
+                                                      "description": "一到兩句：上一步的全球判斷經由什麼途徑影響這檔"},
+                                            "fact_ids": _ids()},
+                                           "全球情勢對這檔的影響；fact_ids 至少一筆 M、N、H、P、T、F 開頭的事實"),
+                       "attention_read": _obj({"point": {"type": "string",
+                                                         "description": "一到兩句：關注度狀態，以及它對這個判斷代表什麼"},
+                                               "fact_ids": _ids()},
+                                              "市場關注度對這檔代表什麼；fact_ids 至少一筆 A 開頭的事實"),
                        "evidence": {"type": "array", "items": point, "description": "最多 3 點"},
                        "counter_evidence": {"type": "array", "items": point, "description": "最多 2 點"},
                        "invalidation": {"type": "string", "description": "什麼可觀察的情況代表這個判斷錯了"},
@@ -291,7 +338,9 @@ def synthesize_global(prompt: dict, cfg: Config, client=None) -> SynthesisResult
     """第一次呼叫：prompt 是 FactPack.prompt_global()。"""
     factors = [f["factor"] for f in prompt.get("factors") or []]
     industries = [i["industry"] for i in prompt.get("industries") or []]
-    return request(SYSTEM_GLOBAL, user_message(prompt, "global"), global_schema(factors, industries), cfg, client)
+    news_codes = [s["code"] for s in prompt.get("news_stocks") or []]
+    return request(SYSTEM_GLOBAL, user_message(prompt, "global"), global_schema(factors, industries, news_codes),
+                   cfg, client)
 
 
 def synthesize_stocks(prompt: dict, cfg: Config, client=None) -> SynthesisResult:

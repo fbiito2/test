@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 
 from twanalyst.config import Config, Factor, Hypothesis
+
+TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")  # 和 context.TAIPEI 相同（context 會引入 http，這裡不引入）
 from twanalyst.prices import PriceSeries
 from twanalyst.signals import load_series
 from twanalyst.store import Connection
@@ -39,27 +42,36 @@ class SensitivityResult:
     latest_obs: str | None = None
 
 
-def factor_weekly(conn: Connection, f: Factor) -> pd.Series:
-    return factor_data(conn, f)[0]
+def factor_weekly(conn: Connection, f: Factor, end: date | None = None) -> pd.Series:
+    return factor_data(conn, f, end)[0]
 
 
-def factor_data(conn: Connection, f: Factor) -> tuple[pd.Series, str | None]:
-    """回傳（因子週序列, 最後一週裡最後一筆原始資料的日期）。"""
+def factor_data(conn: Connection, f: Factor, end: date | None = None) -> tuple[pd.Series, str | None]:
+    """回傳（因子週序列, 最後一週裡最後一筆原始資料的日期）。
+    end：月資料（ffill）沿用上一筆一直延伸到 end 當天或之前的最後一個週五；沒給就用今天（台北時間）。"""
     s = load_series(conn, f.source, f.series)
-    x = _weekly(s, f)
+    x = _weekly(s, f, end)
     if x.empty:
         return x, None
     # W-FRI 的標籤是該週週五、區間包含週五，所以「≤ 最後一週的標籤」的最後一筆就是那週最後一筆
     return x, s.index[s.index <= x.index[-1]].max().date().isoformat()
 
 
-def _weekly(s: pd.Series, f: Factor) -> pd.Series:
+def _weekly(s: pd.Series, f: Factor, end: date | None = None) -> pd.Series:
     if s.empty:
         return s
     if f.scale != 1:
         s = s * f.scale
     r = s.resample("W-FRI")
     w = r.last() if f.agg == "last" else r.mean() if f.agg == "mean" else r.sum(min_count=1)
+    if f.ffill:
+        # 月資料：沒有新資料的週沿用上一筆（週變化是 0），延伸到最近一週；不延伸的話，和其他因子對齊（dropna）時
+        # 會把所有因子的最近幾週一起丟掉
+        stop = pd.Timestamp(end or datetime.now(TAIPEI).date())
+        stop = stop - pd.Timedelta(days=(stop.weekday() - 4) % 7)
+        if stop > w.index[-1]:
+            w = w.reindex(pd.date_range(w.index[0], stop, freq="W-FRI"))
+        w = w.ffill()
     if f.transform == "diff":
         x = w.diff()
     elif f.transform == "pct":

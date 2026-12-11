@@ -6,11 +6,12 @@
 build() 一次做完兩個階段（不篩選，只有固定追蹤標的與持股），給 factpack 指令與測試用。
 
 編號前綴：
-  M 總經與風險指標（FRED、GPR）   N 全球新聞主題（GDELT）   H 新聞標題（GDELT）
+  M 總經與風險指標（FRED、GPR、國發會景氣指標、NOAA 聖嬰指數）
+  N 新聞主題（GDELT）與中央社標題總覽   H 新聞標題（GDELT、中央社）   B 上市櫃重大訊息
   P 預測市場（Polymarket）         T 台股大盤                F 因子（篩選用的總經變數）
   I 產業概況（篩選名單內）         D 產業營收                J 過往判斷紀錄
   S 個別標的（價格、估值、營收）   K 篩選名次與因子敏感度    Q 持股部位    L 參考價位
-  X 曝險假設與歷史檢驗             E 即將發生的除權息        R PTT 討論熱度（預設關閉）
+  X 曝險假設與歷史檢驗             E 即將發生的除權息        R PTT 股票板的篇數（只有計數）
   A 市場關注度（產業、題材、個股的成交是否異常活躍）"""
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import pandas as pd
 
 from twanalyst import holdings as hold
 from twanalyst import attention, journal, progress, screen, signals, store, universe
+from twanalyst.news import global_facts as news_facts
 from twanalyst.config import Config, Target
 from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
 from twanalyst.sensitivity import SensitivityResult, run as run_sensitivity
@@ -97,6 +99,9 @@ class Fact:
     stage: str = "global"   # global：第一次呼叫 AI 就給；stock：篩選之後才有的逐檔事實
 
 
+GLOBAL_VIEW_KEY = "上一步的全球判斷"   # 第二次呼叫 AI 時，第一次的結論放在這個鍵底下
+
+
 @dataclass
 class FactPack:
     as_of: str
@@ -135,6 +140,8 @@ class FactPack:
                         for f in self.sections.get("factors", [])],
             "industries": [{"industry": i["industry"], "stocks_in_screen": i["n"], "fact_id": i.get("id")}
                            for i in self.sections.get("industries", []) if i.get("tiltable")],
+            "news_stocks": [{"code": s["code"], "name": s["name"], "fact_ids": s["fact_ids"]}
+                            for s in self.sections.get("news_stocks") or []],
             "facts": [{"id": f.id, "cat": f.cat, "text": f.text} for f in self.facts if f.stage == "global"],
             "source_status": self.source_status, "data_warnings": self.warnings,
             "previous_report": self.previous,
@@ -152,15 +159,17 @@ class FactPack:
         scr = self.sections.get("screen") or {}
         return {
             "as_of": self.as_of, "horizon_weeks": self.horizon_weeks, "benchmark": self.benchmark,
-            "global_view": {k: (view or {}).get(k) for k in ("headline", "global_summary", "top_changes", "scenarios",
-                                                              "transmission", "factor_outlook", "industry_tilts")},
+            # 用中文的鍵名：用英文（global_view）時，AI 會把它照抄進寫給人看的句子裡（2026-12-10 的報告出現過）
+            GLOBAL_VIEW_KEY: {k: (view or {}).get(k) for k in ("headline", "global_summary", "top_changes", "scenarios",
+                                                              "transmission", "factor_outlook", "industry_tilts",
+                                                              "stock_news")},
             "picks_wanted": self.sections.get("picks_wanted", 0),
             "candidates": [t["code"] for t in self.targets if t.get("role") == "candidate"],
             "holdings": [t["code"] for t in self.targets if t.get("role") == "holding"],
             "watch": [t["code"] for t in self.targets if t.get("role") == "watch"],
             "stocks": [{k: t.get(k) for k in slim if t.get(k) is not None} for t in self.targets],
             "screen": {"weights": scr.get("weights"), "eligible": (scr.get("funnel") or {}).get("eligible"),
-                       "note": "候選是程式依上面的 global_view 從全市場篩出來的；分數是過去同週關係與常見選股條件，未經驗證能預測"},
+                       "note": f"候選是程式依上面的「{GLOBAL_VIEW_KEY}」從全市場篩出來的；分數是過去同週關係與常見選股條件，未經驗證能預測"},
             "facts": [{"id": f.id, "cat": f.cat, "text": f.text} for f in facts],
             "data_warnings": self.warnings,
         }
@@ -450,6 +459,12 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
 
     sections["themes"] = theme_fact
 
+    # --- 國內景氣（國發會）與氣候（NOAA 聖嬰指數）：月資料 ---
+    sections["domestic"] = domestic_facts(conn, add)
+
+    # --- 新聞與輿論：中央社標題、重大訊息、PTT 股票板的篇數（AI 依這些判斷個股的新聞輿論影響） ---
+    sections.update(news_facts(conn, cfg, as_of, add))
+
     # --- 因子與產業概況（全市場篩選用） ---
     if prep is not None and prep.ready:
         for f in prep.factor_stats:
@@ -458,6 +473,8 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
                     f"（比平均高 {f['z_last']:+.1f} 個標準差），近 4 週平均 {fval(f['avg_4w'], tr)}；"
                     f"過去 {f['weeks']} 週平均 {fval(f['mean'], tr)}、標準差 {fval(f['sd'], tr, False)}。"
                     f"方向的定義：up＝未來 {horizon} 週平均高於過去平均，down＝低於過去平均")
+            if f["key"] in cfg.factors and cfg.factors[f["key"]].ffill:
+                text += "。這是月資料：每月公布時那一週才有變化，其餘週的變化是 0"
             fid = add("F", "factor", text)
             sections["factors"].append({"id": fid, **f})
         table = screen.industry_table(prep)
@@ -541,6 +558,59 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
                     source_status=source_status(conn), warnings=sorted(set(warnings)), previous=prev, track=track)
 
 
+def _latest_points(conn: Connection, source: str, sid: str, n: int = 13) -> list[tuple[str, float]]:
+    """最新的 n 筆（新的在前）。"""
+    rows = conn.execute("SELECT date, value FROM series_obs WHERE source=? AND series_id=? AND value IS NOT NULL "
+                        "ORDER BY date DESC LIMIT ?", (source, sid, n)).fetchall()
+    return [(r["date"], float(r["value"])) for r in rows]
+
+
+def domestic_facts(conn: Connection, add) -> list[dict]:
+    """國發會景氣指標與 NOAA 聖嬰指數（月資料）各一筆 M 事實。"""
+    from twanalyst.sources import ndc, noaa
+
+    out: list[dict] = []
+    parts: list[str] = []
+    months: list[str] = []
+    for sid in ("score", "leading_cyc", "coincident_cyc", "export_orders"):
+        pts = _latest_points(conn, "ndc", sid)
+        if not pts:
+            continue
+        d, v = pts[0]
+        month = ndc.data_month(d)
+        prev = pts[1][1] if len(pts) > 1 else None
+        y_ago = date.fromisoformat(d).replace(year=date.fromisoformat(d).year - 1).isoformat()
+        yago = next((x for dd, x in pts if dd == y_ago), None)
+        extra = [f"上月 {prev:g}"] if prev is not None else []
+        if yago is not None:
+            extra.append(f"去年同月 {yago:g}")
+        months.append(month)
+        parts.append(f"{ndc.LABELS[sid]}{'' if not months or month == months[0] else f'（{month}）'} {v:g}"
+                     + (f"（{'、'.join(extra)}）" if extra else ""))
+        out.append({"source": "ndc", "series": sid, "label": ndc.LABELS[sid], "period": month, "last": v,
+                    "prev": prev, "yago": yago})
+    if parts:
+        fid = add("M", "macro", f"[國發會] 景氣指標 {months[0]}：" + "；".join(parts))
+        for o in out:
+            o["id"] = fid
+    pts = _latest_points(conn, "noaa", "ONI")
+    if pts:
+        d, v = pts[0]
+        text = f"[NOAA] 聖嬰指數 ONI（Niño 3.4 海域海溫距平的三個月移動平均）{noaa.season_text(d)}：{v:+.2f}°C"
+        extra = []
+        if len(pts) > 1:
+            extra.append(f"前一期 {noaa.season_label(pts[1][0])} {pts[1][1]:+.2f}")
+        if len(pts) > 12:
+            extra.append(f"一年前 {noaa.season_label(pts[12][0])} {pts[12][1]:+.2f}")
+        if extra:
+            text += f"（{'、'.join(extra)}）"
+        text += "。NOAA 以 +0.5 以上為聖嬰（El Niño）狀態、−0.5 以下為反聖嬰（La Niña）狀態"
+        fid = add("M", "macro", text)
+        out.append({"id": fid, "source": "noaa", "series": "ONI", "label": "聖嬰指數 ONI", "period": noaa.season_label(d),
+                    "last": v, "prev": pts[1][1] if len(pts) > 1 else None})
+    return out
+
+
 def industry_revenue_text(it: dict, ym: str) -> str:
     text = f"[營收] {it['industry']} {ym} 營收年增 {pct(it['yoy'])}（{it['n']} 家加總）"
     if finite(it["prev_yoy"]):
@@ -621,6 +691,7 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
     att_groups = attention.groups_of(att)
     att_industry = {g["label"]: g["id"] for g in att.get("industries") or [] if g.get("id")}
     att_group_ids = {g["label"]: g["id"] for g in att.get("groups") or [] if g.get("id")}
+    news_ids: dict[str, list[str]] = sections.get("news_by_code") or {}   # 第一階段提到這檔的中央社標題、重大訊息、PTT
 
     def add(prefix: str, cat: str, text: str, code: str | None = None) -> str:
         fid = ids.next(prefix)
@@ -751,9 +822,10 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
             fid = add("E", "event", f"[事件] {tid} 預計 {ev['date']} {what}{extra}（來源：{ev['source']}）", t.code)
             related.append(fid)
             sections["events"].append({"id": fid, "code": t.code, "name": t.name, **ev})
-        if cfg.s("ptt", "enabled", default=False):
+        related.extend(news_ids.get(t.code, []))
+        if cfg.s("ptt", "enabled", default=False) and not any(f.startswith("R") for f in news_ids.get(t.code, [])):
             pst = signals.ptt_stats(conn, t.code)
-            if pst:
+            if pst and pst["recent_avg"] > 0:
                 fid = add("R", "retail", f"[PTT] {tid} 標題提及：近 {pst['recent_days']} 天平均每日 {pst['recent_avg']:.1f} 次"
                                          + (f"，前 {pst['base_days']} 天平均 {pst['base_avg']:.1f} 次" if finite(pst['base_avg']) else ""),
                           t.code)
