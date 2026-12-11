@@ -95,6 +95,35 @@ def parse_total_return_index(rows: list[dict], index_id: str) -> list[tuple[str,
     return [(r["date"], float(r["price"])) for r in rows if r.get("price") is not None]
 
 
+# 期貨三大法人的名稱（FinMind 回中文）→ 序列代號用的英文
+FUT_INVESTORS = {"外資": "Foreign", "投信": "Trust", "自營商": "Dealer"}
+
+
+def parse_futures_institutional(rows: list[dict]) -> dict[str, list[tuple[str, float]]]:
+    """期貨三大法人（TaiwanFuturesInstitutionalInvestors）：fut:<契約>:<法人>:long_oi／short_oi（未平倉口數）。"""
+    out: dict[str, list[tuple[str, float]]] = {}
+    for r in rows:
+        fid, who = r.get("futures_id"), r.get("institutional_investors")
+        lo, sh = r.get("long_open_interest_balance_volume"), r.get("short_open_interest_balance_volume")
+        if not fid or not who or lo is None or sh is None:
+            continue
+        name = FUT_INVESTORS.get(who, who)
+        out.setdefault(f"fut:{fid}:{name}:long_oi", []).append((r["date"], float(lo)))
+        out.setdefault(f"fut:{fid}:{name}:short_oi", []).append((r["date"], float(sh)))
+    return out
+
+
+def parse_futures_total_oi(rows: list[dict]) -> list[tuple[str, float]]:
+    """期貨每日行情（TaiwanFuturesDaily）：一般交易時段（position）各月份與週契約的未平倉合計。
+    價差契約（contract_date 有「/」）不算；盤後時段（after_market）的未平倉欄是 0，也不算。"""
+    total: dict[str, float] = {}
+    for r in rows:
+        if r.get("trading_session") != "position" or "/" in str(r.get("contract_date", "")) or r.get("open_interest") is None:
+            continue
+        total[r["date"]] = total.get(r["date"], 0.0) + float(r["open_interest"])
+    return sorted(total.items())
+
+
 def _next_start(last: str | None, default: str) -> str:
     if not last:
         return default
@@ -263,6 +292,27 @@ def collect(ctx: Context) -> int:
         if start <= today:
             step("大盤融資券", lambda: sum(store.upsert_series(ctx.conn, "finmind", k, v) for k, v in parse_total_margin(
                 get("TaiwanStockTotalMarginPurchaseShortSale", start_date=start, end_date=today)).items()))
+
+        # 期貨部位（2026-12-11 加入）：散戶多空比（小台）與外資期貨淨部位，只當週報的背景資料，不進篩選分數
+        for fid in ("TX", "MTX"):
+            last = store.max_date(ctx.conn, "series_obs", "source='finmind' AND series_id LIKE ?", (f"fut:{fid}:%:long_oi",))
+            start = _next_start(last, backfill)
+            if start <= today:
+                step(f"期貨法人 {fid}", lambda: sum(store.upsert_series(ctx.conn, "finmind", k, v) for k, v in
+                                                   parse_futures_institutional(get("TaiwanFuturesInstitutionalInvestors",
+                                                                                   data_id=fid, start_date=start,
+                                                                                   end_date=today)).items()))
+        # 小台每日行情一天十幾列：一年一個請求；有一年沒抓成就停，下次從那一年接著抓
+        last = store.max_date(ctx.conn, "series_obs", "source='finmind' AND series_id='fut:MTX:total_oi'")
+        start = _next_start(last, backfill)
+        while start <= today:
+            end = min(today, f"{start[:4]}-12-31")
+            before = len(errors)
+            step(f"小台未平倉 {start[:4]}", lambda: store.upsert_series(ctx.conn, "finmind", "fut:MTX:total_oi", parse_futures_total_oi(
+                get("TaiwanFuturesDaily", data_id="MTX", start_date=start, end_date=end))))
+            if len(errors) > before:
+                break
+            start = (date.fromisoformat(end) + timedelta(days=1)).isoformat()
     except QuotaExceeded as e:
         errors.append(str(e))
     finally:

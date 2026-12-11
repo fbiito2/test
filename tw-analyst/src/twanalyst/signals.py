@@ -208,6 +208,55 @@ def market_stats(conn: Connection) -> dict:
     return out
 
 
+FUT_INVESTORS = ("Foreign", "Trust", "Dealer")
+
+
+def _position_stats(s: pd.Series) -> dict | None:
+    """最新值、5 個交易日前的值、在過去一年（365 天）裡的百分位（0＝最低）。"""
+    s = s.dropna()
+    if s.empty:
+        return None
+    year = s[s.index > s.index[-1] - pd.Timedelta(days=365)]
+    prev = s.iloc[-6] if len(s) >= 6 else None
+    return {"last": float(s.iloc[-1]), "last_date": s.index[-1].date().isoformat(),
+            "prev": None if prev is None else float(prev),
+            "prev_date": None if prev is None else s.index[-6].date().isoformat(),
+            "pct_1y": float((year <= s.iloc[-1]).mean()), "n_1y": int(len(year))}
+
+
+def futures_positioning(conn: Connection) -> dict:
+    """期貨上的散戶與外資部位（FinMind，2026-12-11 加入；週報的背景資料，不進篩選分數）。
+
+    散戶多空比（小台）＝（散戶多單 − 散戶空單）÷ 小台總未平倉。散戶＝總未平倉扣掉三大法人，
+    所以等於（三大法人空單 − 三大法人多單）÷ 總未平倉；正的代表散戶淨偏多。
+    外資期貨淨部位＝外資台指期淨未平倉＋小台淨未平倉 ÷ 4（小台一口是大台的四分之一）。
+    2026-12-11 用 2020～2026 每週資料檢驗：兩者和之後 4 週大盤報酬都沒有可靠的關係。"""
+    out: dict = {}
+    total = load_series(conn, "finmind", "fut:MTX:total_oi")
+    longs = [load_series(conn, "finmind", f"fut:MTX:{w}:long_oi") for w in FUT_INVESTORS]
+    shorts = [load_series(conn, "finmind", f"fut:MTX:{w}:short_oi") for w in FUT_INVESTORS]
+    if not total.empty and all(not s.empty for s in longs + shorts):
+        df = pd.concat([total.rename("total"), pd.concat(longs, axis=1).sum(axis=1, min_count=3).rename("long"),
+                        pd.concat(shorts, axis=1).sum(axis=1, min_count=3).rename("short")], axis=1).dropna()
+        df = df[df["total"] > 0]
+        st = _position_stats((df["short"] - df["long"]) / df["total"])
+        if st:
+            out["retail"] = st
+
+    def foreign_net(fid: str) -> pd.Series:
+        lo = load_series(conn, "finmind", f"fut:{fid}:Foreign:long_oi")
+        sh = load_series(conn, "finmind", f"fut:{fid}:Foreign:short_oi")
+        return (lo - sh).dropna()
+
+    tx, mtx = foreign_net("TX"), foreign_net("MTX")
+    if not tx.empty:
+        both = pd.concat([tx.rename("tx"), mtx.rename("mtx")], axis=1)
+        st = _position_stats(both["tx"] + both["mtx"].fillna(0) / 4)
+        if st:
+            out["foreign"] = st
+    return out
+
+
 def latest_valuation(conn: Connection, code: str) -> dict | None:
     r = conn.execute("SELECT * FROM valuation WHERE code=? ORDER BY date DESC LIMIT 1", (code,)).fetchone()
     return dict(r) if r else None

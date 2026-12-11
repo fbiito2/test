@@ -131,7 +131,8 @@ def test_collect_works_without_a_token(conn, cfg):
     assert "  FinMind：沒有設定 token，以未註冊的額度執行（每小時上限 280 次）" in logs
     tracked = sorted(set(cfg.target_codes()) | {"1101"})  # 觀察清單＋持股
     assert http.asked("TaiwanStockPrice") == tracked and http.asked(DIVIDEND) == tracked and http.asked(REDUCTION) == tracked
-    assert len(http.calls) == 2 + 3 * len(tracked) + 2 + 2 and all(h is None for h in http.headers)
+    # 分割、面額＋每檔 3 個＋報酬指數 2 個＋大盤法人、融資＋期貨法人 2 個＋小台行情 2019～2026 每年一個
+    assert len(http.calls) == 2 + 3 * len(tracked) + 2 + 2 + 2 + 8 and all(h is None for h in http.headers)
     assert n == 5 and conn.execute("SELECT close FROM prices WHERE code='1101'").fetchone()["close"] == 24.4
     assert {(r["code"], r["kind"]) for r in conn.execute("SELECT code, kind FROM price_events").fetchall()} == {
         ("2330", "dividend"), ("3001", "split")}

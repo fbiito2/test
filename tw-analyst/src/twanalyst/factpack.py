@@ -456,6 +456,21 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
         fid = add("T", "market", f"[台股] 上市櫃融資餘額（金額，FinMind，{st['last_date']}）：1週 {pct(st['chg_1w'])}、"
                                  f"4週 {pct(st['chg_4w'])}")
         sections["market"].append({"id": fid, "key": "margin", "label": "融資餘額", **st})
+    # 期貨上的散戶與外資部位（2026-12-11 加入，只當背景）：檢驗結果寫進事實，AI 才不會把它當成訊號
+    fs = signals.futures_positioning(conn)
+    tested = "2020～2026 的每週資料檢驗過：和之後 4 週大盤報酬沒有可靠的關係，只當背景，不是訊號"
+    if "retail" in fs:
+        st = fs["retail"]
+        prev = f"，5 個交易日前 {st['prev']:+.1%}" if st["prev"] is not None else ""
+        fid = add("T", "market", f"[期貨] 散戶多空比（小台，FinMind，{st['last_date']}）{st['last']:+.1%}（正的代表散戶淨偏多）"
+                                 f"{prev}；在過去一年裡的百分位 {st['pct_1y']:.0%}（0% 是一年來最偏空）。{tested}")
+        sections["market"].append({"id": fid, "key": "retail_futures", "label": "散戶多空比（小台）", **st})
+    if "foreign" in fs:
+        st = fs["foreign"]
+        prev = f"，5 個交易日前 {st['prev']:+,.0f} 口" if st["prev"] is not None else ""
+        fid = add("T", "market", f"[期貨] 外資台指期淨未平倉（大台口數，小台折成四分之一，FinMind，{st['last_date']}）"
+                                 f"{st['last']:+,.0f} 口{prev}；在過去一年裡的百分位 {st['pct_1y']:.0%}（0% 是一年來最偏空）。{tested}")
+        sections["market"].append({"id": fid, "key": "foreign_futures", "label": "外資期貨淨部位", **st})
 
     sections["themes"] = theme_fact
 
