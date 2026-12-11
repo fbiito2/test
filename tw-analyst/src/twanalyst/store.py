@@ -18,6 +18,9 @@ series_obs 是通用時間序列表，source / series_id 命名規則：
   articles       GDELT 主題標題（theme＝主題代號）與中央社 RSS（theme＝cna，category＝RSS 分類，summary＝導言）
   announcements  上市櫃公司重大訊息（證交所／櫃買 OpenAPI，每天只給最近一天，要每天收）
 
+權重檢討：
+  screen_scores  每份正式週報的整份篩選（每檔五項分數與總分），期滿後補上之後的還原報酬（見 weights.py）
+
 全市場篩選用的表：
   universe_prices  上市櫃公司的每日收盤價與成交金額（未還原；只給篩選用，資料量大所以欄位精簡）
   universe         篩選名單：依近期平均成交金額排名，member=1 的才補歷史、才參與篩選
@@ -122,6 +125,14 @@ CREATE TABLE IF NOT EXISTS announcements (
   code TEXT NOT NULL, ann_date TEXT NOT NULL, ann_time TEXT NOT NULL, subject TEXT NOT NULL,
   name TEXT, market TEXT, clause TEXT, fact_date TEXT, body TEXT, fetched_at TEXT,
   PRIMARY KEY (code, ann_date, ann_time, subject));
+
+CREATE TABLE IF NOT EXISTS screen_scores (
+  report_id INTEGER NOT NULL, code TEXT NOT NULL,
+  start_date TEXT NOT NULL,   -- 篩選時最後一個收盤日（報酬從這天起算）
+  horizon_days INTEGER NOT NULL,
+  rank INTEGER, score REAL, macro REAL, industry REAL, news REAL, momentum REAL, revenue REAL,
+  outcome_return REAL, scored_at TEXT,
+  PRIMARY KEY (report_id, code));
 """
 
 # 表已經存在時 CREATE TABLE IF NOT EXISTS 不會補新欄位：舊資料庫缺的欄位在連線時補上（表, 欄位, SQLite 型別）
@@ -130,7 +141,7 @@ ADDED_COLUMNS = [("predictions", "role", "TEXT"), ("articles", "category", "TEXT
 
 TABLES = ["series_obs", "prices", "price_events", "revenue", "valuation", "articles", "pm_markets",
           "runs", "reports", "predictions", "universe_prices", "universe", "disposals", "securities", "listings",
-          "announcements"]
+          "announcements", "screen_scores"]
 IDENTITY_TABLES = ["runs", "reports"]  # id 自動編號的表
 
 

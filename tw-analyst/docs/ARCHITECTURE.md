@@ -126,6 +126,7 @@ flowchart LR
 | 輸出 | `report.py` | 把事實包與 AI 輸出組成 Markdown 週報 |
 | | `charts.py`、`webpage.py` | 圖表與單一檔案的 HTML 網頁版（不連外） |
 | 驗證 | `journal.py` | 記錄每次的機率判斷，期滿後算 Brier 分數並與基準率比較 |
+| | `weights.py` | 權重檢討：存每份正式週報的整份篩選分數，期滿後算每一項分數高的股票是不是真的比較好；期滿週數每累積 13 週，週報多一節「權重檢討」（只提示、不改權重） |
 | 設定 | `config.py`、`context.py` | 讀 `config/*.yaml`（可用 `*.local.yaml` 覆蓋）；執行時的共用物件 |
 
 ## 5. 資料表
@@ -148,6 +149,7 @@ flowchart LR
 | `runs` | 每次收集的來源、狀態、筆數、訊息 | `collect.py` |
 | `reports` | 每份報告的事實包、AI 輸出、token 數、是否為試跑 | `cli.py` |
 | `predictions` | 每個機率判斷與期滿後的結果（Brier 分數） | `journal.py` |
+| `screen_scores` | 每份正式週報的整份篩選：每檔的名次、五項分數、總分，期滿後補上之後的還原報酬 | `weights.py` |
 
 ## 6. 設定檔
 

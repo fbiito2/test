@@ -139,6 +139,15 @@ FinMind 文件寫的上限是每小時 300 次請求（沒有 token）或 600 �
 
 **沒有 AI 判斷時**（`report --dry-run`，或第一次呼叫失敗）：沒有總經契合、產業傾向與個股新聞，只剩動能與營收兩項。報告把名單標成「本週候選（程式篩選，未經 AI 評估）」，它不是推薦。
 
+**權重檢討**（2026-12-11 加入）：權重不會自己調整，但會自己提醒要不要檢討。
+
+- 每份正式週報把整份篩選（每檔的五項分數與總分）存進資料庫的 `screen_scores` 表；報告本身只列前 30 名。`--dry-run` 不存。
+- 期滿（`horizon_weeks`，預設 4 週）後，每份週報、`twanalyst score` 與 `twanalyst weights` 會先算出每檔從篩選當時到期滿日的還原報酬。名單以外的公司只留最近 60 天的每日行情，所以週報停太久（超過約 8 週）時，掉出名單的股票會算不到。
+- 每一項的成績：分數最高的五分之一，之後的報酬比最低的五分之一平均高多少（產業傾向與個股新聞是 AI 看好的減看壞的），以及分數和報酬的排名相關。每週的期間互相重疊，可信度（t 值）照「週數 × 7 ÷ 期間天數」段不重疊的期間打折。
+- 結論：t ≥ 2「有效」；t ≤ −2「反向，建議檢討」；累積 52 週以上而 |t| < 1「一年看不出效果，建議檢討」；其他「還看不出來」；週數不到門檻是「樣本還不夠」。
+- 期滿的週數滿 `weight_review.min_weeks`（預設 13）之後，每累積 `weight_review.every_weeks`（預設 13）週，週報在「過往判斷驗證」後面多一節「權重檢討」；平常只在「過往判斷驗證」裡用一行說累積到哪裡。隨時可以用 `twanalyst weights` 看目前的結果。要改權重，改 `screen.weights`。
+- 和回測不同：每一週的分數都是當週用當週的資料算的，沒有「用到當時還不知道的資料」的問題，AI 判斷的三項也包含在內；代價是要往後累積，沒存到的週事後補不回來。2026-12-12 的週報是第一份。
+
 **要知道的限制**
 
 - 迴歸量的是過去「同一週一起變動」的程度，沒有驗證過能預測未來；動能與營收成長也只是常見的選股條件。有沒有用，要看每週累積的驗證結果：推薦的、進了候選但沒推薦的、固定追蹤的（預設是代表大盤的 0050），三者相比。
@@ -352,7 +361,8 @@ twanalyst report                     # 呼叫 Claude 兩次產生週報：report
 twanalyst report --collect           # 先收集再產生報告
 twanalyst render                     # 不呼叫 AI：用資料庫裡存的最近一份週報重新產生網頁版（--id N 指定哪一份）
 twanalyst attention                  # 不呼叫 AI：印出成交異常活躍的產業與題材、各自從哪一天開始
-twanalyst score                      # 只做到期判斷的驗證
+twanalyst score                      # 只做到期判斷的驗證（也會算到期的篩選分數報酬）
+twanalyst weights                    # 不呼叫 AI：權重檢討，篩選的每一項分數期滿後有沒有用（不管有沒有到出報告的門檻）
 twanalyst db-copy --from 舊.db       # 把另一個資料庫（SQLite 檔或 postgresql:// 網址）匯入目前的資料庫
 twanalyst backup                     # 備份成 data/backups/ 裡的 SQLite 檔
 twanalyst schedule                   # 常駐執行：依 settings 的 schedule 定時收集、產生週報、備份
@@ -735,6 +745,7 @@ src/twanalyst/
   charts.py     網頁版的九張圖表（HTML＋SVG，不用外部圖表函式庫）
   webpage.py    Markdown → 單一 HTML 檔（樣式、提示框的少量 JavaScript 都內嵌）
   journal.py    判斷紀錄與驗證（依推薦／候選但沒推薦／持股／固定追蹤分開統計）
+  weights.py    權重檢討：存每週整份篩選的分數、期滿算報酬、看每一項有沒有用
   cli.py        命令列
   schedule.py   常駐排程（twanalyst schedule）
 Dockerfile、docker-compose.yml、.env.example   NAS／Docker 部署

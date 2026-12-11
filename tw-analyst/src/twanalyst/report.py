@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from twanalyst import holdings as hold
-from twanalyst import attention, journal, progress, screen
+from twanalyst import attention, journal, progress, screen, weights
 from twanalyst.config import Config
 from twanalyst.factpack import FactPack, fval, num, pct, pp, sig
 from twanalyst.journal import label_for
@@ -762,6 +762,36 @@ def legacy_ai_sections(output: dict, fp: FactPack, names: dict, band: tuple) -> 
     return out
 
 
+def weight_review_status(rv: dict | None) -> list[str]:
+    """「過往判斷驗證」裡的一行：權重檢討累積到哪裡了。2026-12-11 以前的報告沒有這一項。"""
+    if not rv:
+        return []
+    if rv.get("due") and rv.get("parts"):
+        return [f"- 權重檢討：這一期到了，見下一節（{rv['scored']} 週的整份篩選分數）。"]
+    h = rv["horizon_days"] // 7
+    return [f"- 權重檢討：已存 {rv['saved']} 週的整份篩選分數，其中 {rv['matured']} 週已滿 {h} 週、可以算成績；"
+            f"滿 {rv['min_weeks']} 週會在週報出第一次「權重檢討」，之後每 {rv['every']} 週一次。權重不會自動改。"]
+
+
+def weight_review_section(rv: dict | None) -> list[str]:
+    """到期時的「權重檢討」：每一項分數高的那一群，之後的報酬是不是真的比較好（weights.py）。"""
+    if not rv or not rv.get("due") or not rv.get("parts"):
+        return []
+    h = rv["horizon_days"] // 7
+    n = rv["scored"]
+    rows = [[md(p["label"]), num(p["weight"], 2) if p["weight"] is not None else "—", p["weeks"], pct(p["spread"], 2),
+             pct(p["hit"], 0, False), num(p["ic"], 2, True), num(p["t"], 1, True), md(p["verdict"])] for p in rv["parts"]]
+    return ["## 權重檢討", "",
+            f"用 {n} 週的整份篩選分數（{rv['first']} 起，最近算好的是 {rv['last_scored']} 那一週）檢查每一項：分數最高的五分之一，"
+            f"之後 {h} 週的還原報酬比最低的五分之一平均高多少（產業傾向與個股新聞是 AI 看好的減看壞的）。"
+            "正的代表分數高的之後真的比較好。", "",
+            table(["項目", "目前權重", "週數", "高分組 − 低分組", "高分組較好的週數", "排名相關", "可信度（t 值）", "結論"], rows), "",
+            f"- 每週的 {h} 週期間互相重疊，{n} 週大約只相當於 {n * 7 / rv['horizon_days']:.0f} 段不重疊的期間，t 值已經照這個打折。",
+            f"- 結論：t ≥ {weights.T_STRONG:g}「有效」；t ≤ −{weights.T_STRONG:g}「反向，建議檢討」；累積 {weights.LONG_WEEKS} 週以上而 "
+            f"|t| < {weights.T_WEAK:g}「一年看不出效果，建議檢討」；其他是「還看不出來」。週數不到 {rv['min_weeks']} 的是「樣本還不夠」。",
+            "- 權重不會自動改。要改的話，改設定檔 settings 的 screen.weights。", ""]
+
+
 def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResult | None,
            validation: Validation | None, dry_run: bool, error: str | None = None) -> str:
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
@@ -925,7 +955,9 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
         out += ["", table(["身分", "筆數", "平均機率", "實際上漲比例", f"平均{fp.horizon_weeks}週報酬", "Brier", "基準 Brier"], rows), "",
                 "- 「推薦」和「候選但沒推薦」相比，才看得出 AI 的挑選有沒有用；和同期大盤相比，才看得出整套篩選有沒有用。"
                 "「候選但沒推薦」不計入上面的整體分數。"]
+    out += weight_review_status(s.get("weight_review"))
     out += [""]
+    out += weight_review_section(s.get("weight_review"))
 
     out += ["## 資料狀態與警示", ""]
     rows = [[st["source"], st["last_status"], st["last_run"] or "—", st["last_ok"] or "—", md(st["message"])]

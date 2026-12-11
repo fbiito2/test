@@ -364,6 +364,8 @@ def run(prep: Prepared, cfg: Config, outlook: Outlook | None = None, exclude: se
         "news": {c: v for c, v in news.items() if v != 0}, "news_scale": news_scale,
         "rows": [{kk: v for kk, v in r.items() if kk != "betas"} for r in rows[:TOP_ROWS]],
         "detail": {c: by_code[c] for c in rows_order(rows, keep)},
+        # 整份篩選的分數：週報存進 screen_scores 給權重檢討用（weights.py），存好就從事實包拿掉，不放進報告
+        "all": [{"code": r["code"], "rank": r["rank"], "score": r["score"], **r["parts"]} for r in rows],
     })
     result["funnel"]["candidates"] = len(candidates)
     return result

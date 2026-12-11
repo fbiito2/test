@@ -78,6 +78,14 @@ screen:
   weights: {macro: 0.32, industry: 0.16, news: 0.2, momentum: 0.16, revenue: 0.16}
   news_scale: 3               # AI 表態「有利、信心 1」的股票，新聞輿論這一項是 +3（和 z 分數的上限相同）
 
+# 權重檢討（2026-12-11 加入，使用者要的）：每份正式週報把整份篩選的五項分數存進資料庫，期滿後算每一項
+# 「分數高的那一群之後是不是真的比較好」。期滿的週數滿 min_weeks 之後，每累積 every_weeks 週，週報多一節「權重檢討」。
+# 只提示，不會自動改上面的 weights。隨時可以用 twanalyst weights 看目前的結果。
+weight_review:
+  enabled: true
+  min_weeks: 13
+  every_weeks: 13
+
 # 市場關注度：資金是不是開始往某個產業或題材集中、從哪一天開始（報告的「市場關注度」一節）。
 # 只用篩選名單成員每天的成交金額，不另外收集資料。想追蹤的題材股名單寫在 groups.yaml。
 attention:

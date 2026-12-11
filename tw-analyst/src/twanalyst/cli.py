@@ -1,4 +1,4 @@
-"""命令列介面：twanalyst collect | factpack | report | render | attention | score | status | db-copy | backup | schedule"""
+"""命令列介面：twanalyst collect | factpack | report | render | attention | score | weights | status | db-copy | backup | schedule"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
-from twanalyst import factpack, journal, pg, progress, store
+from twanalyst import factpack, journal, pg, progress, store, weights
 from twanalyst.collect import SOURCES, run_collect
 from twanalyst.config import ConfigError, load_config
 from twanalyst.context import TAIPEI, Context, taipei_today
@@ -142,6 +142,14 @@ def cmd_report(args) -> int:
     scored = journal.score_pending(conn)
     if scored:
         print(f"驗證了 {len(scored)} 筆到期判斷")
+    review_warns: list[str] = []   # 權重檢討只是輔助：出錯時記成警示，週報照做
+    try:
+        k = weights.score_pending(conn)
+        if k:
+            print(f"算好 {k} 筆到期的篩選分數報酬（權重檢討用）")
+    except Exception as e:
+        conn.rollback()
+        review_warns.append(f"權重檢討：到期的篩選分數報酬沒有算成（{type(e).__name__}: {e}），下次週報會再試")
     today = taipei_today()
 
     # 1. 全球與大盤的事實 → AI 判斷情勢、各因子的方向、看好看壞的產業
@@ -176,7 +184,9 @@ def cmd_report(args) -> int:
               f"候選 {f['candidates']} 檔")
     elif scr is not None:
         print(f"沒有做全市場篩選：{scr.get('reason', '')}")
-    fp.warnings = sorted(set(fp.warnings) | set(warns) | set(event_warns))
+    fp.warnings = sorted(set(fp.warnings) | set(warns) | set(event_warns) | set(review_warns))
+    # 整份篩選的分數不放進事實包（報告只列前 30 名），報告存好之後另外存進 screen_scores
+    all_scores = scr.pop("all", None) if scr is not None else None
     factpack.add_stocks(fp, conn, cfg, today, targets, roles, scr, prep, outlook)
 
     # 3. AI 逐檔評估候選、持股與固定追蹤的標的
@@ -189,6 +199,13 @@ def cmd_report(args) -> int:
     synth = combine(first, second) if first is not None else None
     output = synth.output if synth else None
     validation = validate(output, fp) if output else None
+    save_scores = bool(all_scores) and not args.dry_run   # dry-run 是試跑，不列入權重檢討
+    if cfg.s("weight_review", "enabled", default=True):
+        try:
+            fp.sections["weight_review"] = weights.review(conn, cfg, today, extra_saved=int(save_scores))
+        except Exception as e:
+            conn.rollback()
+            fp.warnings.append(f"權重檢討：這次沒有算成（{type(e).__name__}: {e}），報告其他部分不受影響")
     md = render(cfg, fp, output, synth, validation, dry_run=args.dry_run, error=error)
 
     cfg.reports_dir.mkdir(parents=True, exist_ok=True)
@@ -209,6 +226,14 @@ def cmd_report(args) -> int:
          synth.output_tokens if synth else None, synth.cost_usd if synth else None, fp.to_json(),
          json.dumps(output, ensure_ascii=False) if output else None, str(path), int(args.dry_run)))
     conn.commit()
+    if save_scores:
+        try:
+            k = weights.save(conn, report_id, {"market_last": scr.get("market_last"), "all": all_scores},
+                             fp.horizon_weeks * 7)
+            print(f"存下整份篩選的分數：{k} 檔（權重檢討用，{fp.horizon_weeks} 週後算報酬）")
+        except Exception as e:  # 報告與判斷已經存好；這一週不列入權重檢討
+            conn.rollback()
+            print(f"整份篩選的分數沒有存成（{type(e).__name__}: {e}）：這一週不列入權重檢討", file=sys.stderr)
 
     if output and validation and second is not None:
         k = journal.record_predictions(conn, report_id, _predictions(output, fp, validation), fp.horizon_weeks)
@@ -317,6 +342,33 @@ def cmd_score(args) -> int:
         print(f"累計 {o['n']} 筆：Brier {o['brier']:.3f} vs 基準 {o['base_brier']:.3f}；非中性命中 {o['hits']}/{o['calls']}")
     else:
         print("尚無已驗證的判斷")
+    k = weights.score_pending(conn)
+    if k:
+        print(f"算好 {k} 筆到期的篩選分數報酬（權重檢討用；結果見 twanalyst weights）")
+    return 0
+
+
+def cmd_weights(args) -> int:
+    """權重檢討：每一項分數高的股票，期滿後是不是真的比較好。不管有沒有到出報告的門檻都列出來。"""
+    cfg, conn = _setup(args)
+    k = weights.score_pending(conn)
+    if k:
+        print(f"算好 {k} 筆到期的篩選分數報酬")
+    rv = weights.review(conn, cfg, taipei_today(), full=True)
+    h = rv["horizon_days"] // 7
+    print(f"已存 {rv['saved']} 週的整份篩選分數（正式週報），{rv['scored']} 週已經算好 {h} 週後的報酬；"
+          f"滿 {rv['min_weeks']} 週後，週報每 {rv['every']} 週出一次「權重檢討」")
+    if not rv["parts"]:
+        print("還沒有可以算成績的週")
+        return 0
+    for p in rv["parts"]:
+        spread = "—" if p["spread"] is None else f"{p['spread'] * 100:+.2f}%"
+        hit = "—" if p["hit"] is None else f"{p['hit'] * 100:.0f}%"
+        ic = "—" if p["ic"] is None else f"{p['ic']:+.2f}"
+        t = "—" if p["t"] is None else f"{p['t']:+.1f}"
+        weight = "" if p["weight"] is None else f"（目前權重 {p['weight']:.2f}）"
+        print(f"  {p['label']}{weight}：{p['weeks']} 週，高分組 − 低分組 {spread}，高分組較好的週 {hit}，"
+              f"排名相關 {ic}，t {t} → {p['verdict']}")
     return 0
 
 
@@ -497,6 +549,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("score", help="驗證到期的判斷")
     s.set_defaults(func=cmd_score)
+
+    wt = sub.add_parser("weights", help="權重檢討：篩選的每一項分數，期滿後有沒有用（不呼叫 AI）")
+    wt.set_defaults(func=cmd_weights)
 
     st = sub.add_parser("status", help="顯示資料與判斷狀態")
     st.set_defaults(func=cmd_status)
