@@ -557,11 +557,101 @@ def attention_trend(fp: FactPack) -> str:
                   body, "只畫明顯高於全部成員（或 4 週前明顯偏高）的產業與你追蹤的題材。")
 
 
+# ---------- 10. AI 的方向判斷：因子展望、產業傾向、個股新聞輿論（方向 × 信心） ----------
+
+SIGN = {"favor": 1, "avoid": -1, "up": 1, "down": -1, "flat": 0}
+SB_LIMITS = (0.25, 0.5, 1.0)   # 橫軸的範圍：取放得下最大信心的最小一個，信心低的時候長條才看得出差別
+
+
+def _stance_chart(name: str, title: str, sub: str, items: list[tuple], pos: str, neg: str, note: str = "",
+                  wide: bool = False) -> str:
+    """items：[(名稱 HTML, 方向 +1／−1／0, 信心 0–1, 右欄 HTML, 提示文字)]，照要顯示的順序。
+    長條從中線往右是 pos（紅）、往左是 neg（藍），長度＝信心；方向 0 只畫中線上的灰點。"""
+    items = [it for it in items if isinstance(it[2], (int, float)) and not isinstance(it[2], bool) and finite(it[2])]
+    if not items:
+        return ""
+    top = max(abs(c) for _, _, c, _, _ in items)
+    lim = next((v for v in SB_LIMITS if top <= v + 1e-9), SB_LIMITS[-1])
+    rows = []
+    for label, s, c, val, tip in items:
+        if s and c:
+            cls = "up" if s > 0 else "down"
+            side = "left" if s > 0 else "right"
+            mark = f'<i class="sb-bar {cls}" style="{side}:50%;width:{min(abs(c), lim) / lim * 50:.2f}%"></i>'
+        else:
+            mark = '<i class="db-dot flat" style="left:50%"></i>'
+        rows.append(f'<div class="db-row" data-tip="{esc(tip)}"><div class="db-name">{label}</div>'
+                    f'<div class="db-track sb"><i class="db-grid" style="left:50%"></i>{mark}</div>'
+                    f'<div class="db-val">{val}</div></div>')
+    axis = ('<div class="db-row db-axis" aria-hidden="true"><div></div><div class="db-track">'
+            f'<span class="first">← {esc(neg)} {lim:g}</span><span style="left:50%">0</span>'
+            f'<span class="last">{esc(pos)} {lim:g} →</span></div><div></div></div>')
+    body = (f'<div class="db sbs{" wide" if wide else ""}">' + "".join(rows) + axis + "</div>"
+            + legend([("sw up", pos), ("sw down", neg)] + ([("db-dot flat", "看不出方向")] if any(not s for _, s, *_ in items) else [])))
+    return figure(name, title, sub, body, note)
+
+
+def outlook_chart(fp: FactPack, output: dict | None) -> str:
+    labels = {f["key"]: f["label"] for f in fp.sections.get("factors", [])}
+    word = {"up": "偏高", "down": "偏低", "flat": "看不出方向"}
+    order = {"up": 0, "down": 1, "flat": 2}
+    rows = sorted((output or {}).get("factor_outlook") or [],
+                  key=lambda f: (order.get(f.get("direction"), 9), -(f.get("confidence") or 0)))
+    items = [(esc(labels.get(f.get("factor"), f.get("factor"))), SIGN.get(f.get("direction"), 0), f.get("confidence"),
+              f"<b>{num(f.get('confidence'), 2)}</b> {word.get(f.get('direction'), esc(f.get('direction')))}",
+              f"{labels.get(f.get('factor'), f.get('factor'))}：未來 {fp.horizon_weeks} 週的平均水準"
+              f"{word.get(f.get('direction'), f.get('direction'))}，信心 {num(f.get('confidence'), 2)}")
+             for f in rows if f.get("direction") in SIGN]
+    return _stance_chart("outlook", f"因子展望：未來 {fp.horizon_weeks} 週會高於還是低於過去平均",
+                         "長條往右＝高於過去平均、往左＝低於；長度是 AI 給的信心（0 到 1）", items, "高於平均", "低於平均",
+                         "顏色只表示方向（高或低），不是利多或利空；理由與依據在下面的表格。", wide=True)
+
+
+def tilts_chart(fp: FactPack, output: dict | None) -> str:
+    att = fp.sections.get("attention") or {}
+    seen = {g["label"]: g for g in att.get("industries") or []} if att.get("ready") else {}
+    rows = sorted((output or {}).get("industry_tilts") or [],
+                  key=lambda t: (t.get("stance") != "favor", -(t.get("confidence") or 0)))
+    items = []
+    for t in rows:
+        if t.get("stance") not in ("favor", "avoid"):
+            continue
+        g, word = seen.get(t.get("industry")), "看好" if t.get("stance") == "favor" else "看壞"
+        stage = att_mod.STAGES.get(g.get("stage"), "") if g and g.get("stage") else ""
+        hot = f'<span class="sb-tag">{esc(stage)}</span>' if stage and g.get("stage") != "normal" else ""
+        tip = f"{t.get('industry')}：{word}，信心 {num(t.get('confidence'), 2)}"
+        if g:
+            tip += f"\n市場關注度：{stage or '檔數太少'}（{g.get('n')} 檔裡 {g.get('n_active')} 檔異常活躍）"
+        items.append((esc(t.get("industry")), SIGN[t["stance"]], t.get("confidence"),
+                      f"<b>{num(t.get('confidence'), 2)}</b> {word}{hot}", tip))
+    return _stance_chart("tilts", f"產業傾向：AI 看好與看壞的產業（未來 {fp.horizon_weeks} 週）",
+                         "長條往右＝看好（紅）、往左＝看壞（藍）；長度是信心（0 到 1）。右邊的標籤是市場已經明顯注意的產業",
+                         items, "看好", "看壞",
+                         "看好而且已經高度關注的產業，利多可能已經反映在股價裡；理由與依據在下面的表格。")
+
+
+def news_chart(fp: FactPack, output: dict | None) -> str:
+    names = {s["code"]: s["name"] for s in fp.sections.get("news_stocks") or []}
+    rows = sorted((output or {}).get("stock_news") or [],
+                  key=lambda s: (s.get("stance") != "favor", -(s.get("confidence") or 0)))
+    items = []
+    for s in rows:
+        if s.get("stance") not in ("favor", "avoid"):
+            continue
+        code, word = str(s.get("code")), "有利" if s.get("stance") == "favor" else "不利"
+        items.append((f"<b>{esc(code)}</b> {esc(names.get(code, ''))}", SIGN[s["stance"]], s.get("confidence"),
+                      f"<b>{num(s.get('confidence'), 2)}</b> {word}",
+                      f"{code} {names.get(code, '')}：新聞輿論{word}，信心 {num(s.get('confidence'), 2)}"))
+    return _stance_chart("news", "新聞輿論：AI 判斷對個股有利或不利", "長條往右＝有利（紅）、往左＝不利（藍）；長度是信心（0 到 1）",
+                         items, "有利", "不利", "依中央社標題、上市櫃重大訊息與 PTT 股票板的篇數判斷；理由與依據在下面的表格。")
+
+
 def build_all(cfg: Config, fp: FactPack, output: dict | None) -> dict[str, str]:
     band = tuple(cfg.s("neutral_band", default=[0.45, 0.55]))
     out = {"scenarios": scenarios(output), "exposure": exposure(fp, cfg), "macro": macro(fp), "market": market(fp),
            "holdings": holdings(fp, output), "screen": screen_matrix(fp, output), "picks": "",
-           "attention": attention(fp), "attrend": attention_trend(fp)}
+           "attention": attention(fp), "attrend": attention_trend(fp), "outlook": outlook_chart(fp, output),
+           "tilts": tilts_chart(fp, output), "news": news_chart(fp, output)}
     picks = [c for c in (output or {}).get("picks") or []]
     if picks:
         judged = [t.get("code") for t in output.get("targets") or []]

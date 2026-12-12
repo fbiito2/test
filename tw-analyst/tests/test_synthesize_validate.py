@@ -2,6 +2,7 @@
 
 import copy
 import json
+import threading
 from dataclasses import replace
 from types import SimpleNamespace as NS
 
@@ -9,8 +10,9 @@ import pytest
 
 from twanalyst import holdings as hold
 from twanalyst.factpack import Fact, FactPack
-from twanalyst.synthesize import (SYSTEM_GLOBAL, SYSTEM_STOCKS, SynthesisError, SynthesisRefused, SynthesisResult, combine,
-                                  global_schema, parse_message, stocks_schema, synthesize_global, synthesize_stocks)
+from twanalyst.synthesize import (SYSTEM_GLOBAL, SYSTEM_STOCKS, Spent, SynthesisError, SynthesisRefused, SynthesisResult,
+                                  add_spent, combine, global_schema, parse_message, spent_note, stocks_schema,
+                                  synthesize_global, synthesize_stocks)
 from twanalyst.validate import validate
 
 CANDIDATES = ["1101", "1102", "1103"]
@@ -109,6 +111,15 @@ def test_parse_takes_text_after_last_fallback_block():
     assert (r.input_tokens, r.output_tokens) == (22, 45) and r.cost_usd is None
 
 
+def test_parse_joins_the_text_when_the_fallback_continues_mid_output():
+    # 串流途中被拒：備援模型「接著」被拒之前的文字往下寫，兩段接起來才是完整的 JSON
+    content = [text_block('{"a": 1, "b"'), NS(type="fallback", from_=NS(model="m-primary"), to=NS(model="m-fallback")),
+               text_block(': 2}')]
+    its = [NS(type="message", input_tokens=10, output_tokens=5), NS(type="fallback_message", input_tokens=12, output_tokens=4)]
+    r = parse_message(msg(content, model="m-fallback", iterations=its), "m-primary")
+    assert r.output == {"a": 1, "b": 2} and r.fallback_ran
+
+
 def test_parse_refusal_and_truncation():
     with pytest.raises(SynthesisRefused) as e:
         parse_message(msg([], stop="refusal", stop_details=NS(category="general_harms", explanation="x")), "m")
@@ -117,6 +128,30 @@ def test_parse_refusal_and_truncation():
         parse_message(msg([text_block('{"a":')], stop="max_tokens"), "m")
     with pytest.raises(SynthesisError, match="JSON"):
         parse_message(msg([text_block("not json")]), "m")
+
+
+def test_failed_calls_carry_what_they_cost():
+    # 截斷、拒答、不是 JSON 都照樣計費：錯誤裡帶著用量，報告與資料庫才記得到（2026-12-12 之前不記帳）
+    price = {"input": 8.0, "output": 40.0}
+    with pytest.raises(SynthesisError, match="effort 調低") as e:
+        parse_message(msg([text_block('{"a":')], stop="max_tokens", usage=(60000, 128000), model="m-fable"), "m", price)
+    s = e.value.spent
+    assert (s.input_tokens, s.output_tokens, s.served_model) == (60000, 128000, "m-fable")
+    assert s.cost_usd == pytest.approx((60000 * 8 + 128000 * 40) / 1e6)
+    assert spent_note(e.value) == f"（這一步已用掉輸入 60,000、輸出 128,000 tokens，估計 US${s.cost_usd:.2f}，照樣計費）"
+    with pytest.raises(SynthesisRefused) as e:
+        parse_message(msg([], stop="refusal", usage=(500, 0), stop_details=NS(category="cyber", explanation="x")), "m", price)
+    assert e.value.spent.input_tokens == 500
+    with pytest.raises(SynthesisError) as e:
+        parse_message(msg([text_block("not json")], usage=(7, 3)), "m")
+    assert (e.value.spent.input_tokens, e.value.spent.output_tokens, e.value.spent.cost_usd) == (7, 3, None)
+    assert spent_note(SynthesisError("連線失敗")) == ""   # 不知道用了多少（連線錯誤、逾時）時不寫
+    # 加進成功那部分的總數；有一筆算不出費用就不給總費用
+    ok = SynthesisResult(output={}, model="m", served_model="m", fallback_ran=False, input_tokens=10, output_tokens=5,
+                         cost_usd=0.01, stop_reason="end_turn")
+    total = add_spent(ok, [Spent(100, 50, 0.2, "m")])
+    assert (total.input_tokens, total.output_tokens) == (110, 55) and total.cost_usd == pytest.approx(0.21)
+    assert add_spent(ok, [Spent(1, 1, None, "m")]).cost_usd is None and add_spent(ok, []) is ok
 
 
 # ---------- 呼叫參數 ----------
@@ -210,6 +245,35 @@ class RaisingClient(FakeClient):
         raise self.exc
 
 
+class HangingStream(FakeStream):
+    """一直不結束的串流（伺服器一直送保持連線的資料、內容卻不來）：close() 之後才停下來。"""
+
+    def __init__(self):
+        super().__init__(None)
+        self.closed = threading.Event()
+
+    def close(self):
+        self.closed.set()
+
+    def get_final_message(self):
+        assert self.closed.wait(10), "總時限沒有關掉串流"
+        raise RuntimeError("stream closed")  # SDK 在連線被關掉時丟什麼例外沒有文件，任何例外都要當成逾時
+
+
+def test_each_call_has_a_total_time_limit(cfg, monkeypatch):
+    monkeypatch.setenv("TWANALYST_MODEL", "test-model-id")
+    cfg.settings["ai_call_timeout_minutes"] = 0.002   # 0.12 秒
+    stream = HangingStream()
+    client = FakeClient(None)
+    client.beta = NS(messages=NS(stream=lambda **k: stream))
+    with pytest.raises(SynthesisError, match="分鐘還沒有完成，已中斷") as e:
+        synthesize_global({}, cfg, client=client)
+    assert stream.closed.is_set() and e.value.spent is None
+    # 正常結束的呼叫不受影響（時限的計時器會取消）
+    r = synthesize_global({}, cfg, client=FakeClient(msg([text_block(json.dumps({"headline": "h"}))])))
+    assert r.output == {"headline": "h"}
+
+
 def test_wraps_sdk_errors_but_not_bugs(cfg, monkeypatch):
     import anthropic
     httpx = pytest.importorskip("httpx2")  # anthropic SDK 2.x 使用的 HTTP 函式庫
@@ -267,6 +331,8 @@ def test_prompts_carry_the_rules_each_step_needs():
     assert "剛好 picks_wanted 檔" in SYSTEM_STOCKS and "即使整體看法偏空也要選滿" in SYSTEM_STOCKS
     assert "不可以自己寫出任何價位數字" in SYSTEM_STOCKS and "加碼、續抱、減碼、出場" in SYSTEM_STOCKS
     assert "篩選分數高不等於會漲" in SYSTEM_STOCKS
+    # 2026-12-12：寫到這檔自己的敏感度檢驗時，要引用這檔的 K 或 X 事實（不是只引用全球事實）
+    assert "fact_ids 也要列出那筆 K 或 X 事實" in SYSTEM_STOCKS
 
 
 def test_prompts_do_not_teach_english_field_names_as_words():
@@ -373,6 +439,29 @@ def test_validate_number_mismatch_is_warning_only():
     assert v.ok and any("0.35" in w for w in v.warnings) and any("持股 2330" in w and "25.0" in w for w in v.warnings)
     o["targets"][2]["prob_up_4w"] = 0.85
     assert any("偏極端" in w for w in validate(o, fake_pack()).warnings)
+
+
+def test_number_check_ignores_sign_and_format_and_points_to_the_right_fact():
+    # 2026-12-12：12-12 的週報 23 條數字警示有 18 條是「-5.0%」寫成「跌 5.0%」這類誤報，真正放錯編號的被淹沒
+    o = good_output()
+    o["targets"][1]["counter_evidence"][0]["point"] = "近 4 週跌 5%"             # S1 是 -5.0%：不分正負號、尾端的 0
+    o["passed"][0]["reason"] = "近期漲多"
+    o["holdings"][0]["rationale"] = "4 週上漲機率 0.50、未實現損益 +11.1%，續抱"  # 0.50 是 AI 自己給的機率
+    assert warnings_of(o) == ""
+    # 數字對、編號錯：指出其實在哪一筆事實
+    o["targets"][0]["counter_evidence"][0] = {"point": "近 4 週 +9.0%", "fact_ids": ["S2"]}  # 9.0% 在 S3
+    joined = warnings_of(o)
+    assert "標的 1102 反證 #1：數字 ['+9.0%'] 在引用的事實中找不到（+9.0% 在 S3 找得到，可能是引用的事實編號放錯）" in joined
+
+
+def test_sensitivity_claims_must_cite_the_stocks_own_k_or_x_fact():
+    o = good_output()
+    o["targets"][2]["global_link"] = {"direction": "positive", "point": "外資與那斯達克的影響經檢驗顯著", "fact_ids": ["M1"]}
+    joined = warnings_of(o)
+    assert "標的 2330 全球情勢的影響：寫到這檔的因子敏感度或曝險檢驗，但沒有引用這檔的 K 或 X 事實" in joined
+    assert validate(o, fake_pack()).ok   # 只是警示
+    o["targets"][2]["global_link"]["fact_ids"] = ["M1", "X1"]   # X1 是 2330 自己的曝險檢驗
+    assert "K 或 X 事實" not in warnings_of(o)
 
 
 def test_validate_picks_must_be_the_wanted_number_of_candidates():

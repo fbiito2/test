@@ -191,6 +191,38 @@ def test_second_step_failure_keeps_the_first_step(cfg, monkeypatch, capsys):
     assert "這份報告只完成第一步（全球情勢判斷），逐檔評估當時沒有成功" in again and "## 本週候選" in again
 
 
+def test_failed_calls_are_still_counted(cfg, monkeypatch, capsys):
+    # 2026-12-12 起：截斷、拒答、不是 JSON 的呼叫照樣計費，用量要記進報告、資料庫與終端機輸出
+    from twanalyst.synthesize import Spent
+    seed(cfg)
+    use_fake_finmind(monkeypatch)
+
+    def stocks_cut(prompt, cfg_, client=None):
+        raise SynthesisError("輸出達到 max_tokens 上限而被截斷", Spent(1000, 128000, 5.13, "m-fable"))
+
+    fake_ai(monkeypatch, stocks=stocks_cut)
+    assert cli.main(_argv(cfg, "report")) == 2
+    captured = capsys.readouterr()
+    assert "這一步已用掉輸入 1,000、輸出 128,000 tokens，估計 US$5.13，照樣計費" in captured.err
+    assert "tokens：輸入 1,010、輸出 128,005，估計 US$5.14（含失敗的呼叫，照樣計費）" in captured.out
+    usage = query(cfg, "SELECT input_tokens, output_tokens, cost_usd FROM reports WHERE id=1")[0]
+    assert (usage["input_tokens"], usage["output_tokens"]) == (1010, 128005) and usage["cost_usd"] == pytest.approx(5.14)
+    assert "照樣計費" in (cfg.reports_dir / "2026-12-09-ai-failed.md").read_text(encoding="utf-8")
+
+    # 第一步就失敗：沒有任何結果，用掉的一樣記下來
+    import twanalyst.synthesize as synth_mod
+
+    def global_refused(prompt, cfg_, client=None):
+        raise SynthesisError("模型拒答", Spent(800, 300, 0.02, "m-fable"))
+
+    monkeypatch.setattr(synth_mod, "synthesize_global", global_refused)
+    assert cli.main(_argv(cfg, "report")) == 2
+    assert "tokens：輸入 800、輸出 300，估計 US$0.02（失敗的呼叫，照樣計費）" in capsys.readouterr().out
+    row = query(cfg, "SELECT served_model, input_tokens, output_tokens, cost_usd, output_json FROM reports WHERE id=2")[0]
+    assert (row["served_model"], row["input_tokens"], row["output_tokens"], row["output_json"]) == ("m-fable", 800, 300, None)
+    assert row["cost_usd"] == pytest.approx(0.02)
+
+
 def test_first_step_failure_falls_back_to_the_program_screen(cfg, monkeypatch, capsys):
     seed(cfg)
     use_fake_finmind(monkeypatch)

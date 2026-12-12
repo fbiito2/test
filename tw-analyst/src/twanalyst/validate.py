@@ -12,6 +12,9 @@ from twanalyst.factpack import FactPack
 from twanalyst.synthesize import GLOBAL_LINKS, GLOBAL_PREFIXES, MAX_STOCK_NEWS
 
 _NUM = re.compile(r"[-+−]?\d[\d,]*\.\d+%?|[-+−]?\d[\d,]*%")
+# 「全球情勢的影響」寫到這檔自己的因子敏感度或曝險檢驗的字樣：這時要引用這檔的 K 或 X 事實
+_SENSITIVITY = re.compile(r"敏感度|經檢驗|曝險假設|t\s*=\s*[-+−]?\d|R²|1σ|一個標準差")
+MAX_HINTS = 3      # 數字在引用的事實裡找不到時，最多列出幾筆「其實在這裡找得到」的事實
 DIRECTIONS = ("up", "down", "flat")
 STANCES = ("favor", "avoid")
 MAX_TILTS = 6
@@ -61,11 +64,21 @@ class Validation:
 
 
 def _norm_num(s: str) -> str:
-    return s.replace(",", "").replace("−", "-").lstrip("+").rstrip("%")
+    """比對用的數字：去掉千分位、正負號與百分號，小數去掉尾端的 0（「跌 3.0%」和「-3%」算同一個數字）。
+    2026-12-12 起不分正負號：AI 常把事實裡的「-5.0%」寫成「跌 5.0%」「年減 5%」，12-12 的週報 23 條數字警示有 18 條是這種誤報，
+    真正放錯事實編號的 5 條被淹沒。代價是正負號寫反不再被抓到。"""
+    n = s.replace(",", "").replace("−", "-").rstrip("%").lstrip("+-")
+    if "." in n:
+        n = n.rstrip("0").rstrip(".") or "0"
+    return n
 
 
-def _numbers(text: str) -> set[str]:
-    return {_norm_num(m) for m in _NUM.findall(text or "")}
+def _numbers(text: str) -> dict[str, str]:
+    """文字裡的數字：比對用的形式 → 原文（警示裡顯示原文）。"""
+    out: dict[str, str] = {}
+    for m in _NUM.findall(text or ""):
+        out.setdefault(_norm_num(m), m)
+    return out
 
 
 def _prob(p) -> bool:
@@ -90,11 +103,35 @@ def validate(output: dict, fp: FactPack, codes: list[str] | None = None) -> Vali
         if bad:
             v.errors.append(f"{where}：引用了不存在的事實編號 {bad}")
 
+    # 每個數字出現在哪幾筆事實：引用的事實裡找不到時，指出其實在哪一筆（多半是事實編號放錯）
+    num_index: dict[str, list[str]] = {}
+    for f in fp.facts:
+        for n in _numbers(f.text):
+            num_index.setdefault(n, []).append(f.id)
+    # AI 自己給的機率（例如持股理由裡寫「機率 0.44」）不是事實裡的數字
+    own: set[str] = set()
+    for t in list(output.get("targets") or []) + list(output.get("passed") or []):
+        if _prob(t.get("prob_up_4w")):
+            own.add(_norm_num(str(t["prob_up_4w"])))
+    for s in output.get("scenarios") or []:
+        if _prob(s.get("probability")):
+            own.add(_norm_num(str(s["probability"])))
+
     def check_numbers(where: str, text: str, fids) -> None:
-        cited = " ".join(f.text for fid in fids or [] if (f := fp.fact(fid)))
-        missing = _numbers(text) - _numbers(cited)
-        if missing and cited:
-            v.warnings.append(f"{where}：數字 {sorted(missing)} 在引用的事實中找不到，請人工確認")
+        fids = [str(f) for f in fids or []]
+        cited = " ".join(f.text for fid in fids if (f := fp.fact(fid)))
+        if not cited:
+            return
+        have = _numbers(cited)
+        missing = {n: orig for n, orig in _numbers(text).items() if n not in have and n not in own}
+        if not missing:
+            return
+        hints = [f"{missing[n]} 在 {'、'.join(hits)}" for n in sorted(missing)
+                 if (hits := [h for h in num_index.get(n, []) if h not in fids]) and len(hits) <= MAX_HINTS]
+        msg = f"{where}：數字 {[missing[n] for n in sorted(missing)]} 在引用的事實中找不到"
+        if hints:
+            msg += f"（{'；'.join(hints)} 找得到，可能是引用的事實編號放錯）"
+        v.warnings.append(msg + "，請人工確認")
 
     # ---- 全球情勢 ----
     sc = output.get("scenarios") or []
@@ -236,6 +273,12 @@ def validate(output: dict, fp: FactPack, codes: list[str] | None = None) -> Vali
         check_ids(f"{where} 全球情勢的影響", g.get("fact_ids"))
         if g.get("fact_ids") and not any(str(f)[:1] in GLOBAL_PREFIXES and f in ids for f in g["fact_ids"]):
             v.errors.append(f"{where}：全球情勢的影響沒有引用任何全球或大盤的事實（{'、'.join(GLOBAL_PREFIXES)} 開頭）")
+        # 2026-12-12：12-12 的週報有 15 檔寫的是這檔自己的敏感度檢驗，卻只引用全球事實（提示詞第 9 條已補上要求）
+        code = str(t.get("code"))
+        if _SENSITIVITY.search(str(g.get("point") or "")) and not any(
+                str(f)[:1] in ("K", "X") and (fx := fp.fact(str(f))) is not None and fx.code in (code, None)
+                for f in g.get("fact_ids") or []):
+            v.warnings.append(f"{where} 全球情勢的影響：寫到這檔的因子敏感度或曝險檢驗，但沒有引用這檔的 K 或 X 事實，請人工確認")
         check_numbers(f"{where} 全球情勢的影響", g.get("point", ""), g.get("fact_ids"))
         a = t.get("attention_read") or {}
         if not str(a.get("point") or "").strip():

@@ -9,7 +9,8 @@ combine() 把兩次的輸出併成一份（存進資料庫、交給報告）。"
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 
 from twanalyst import holdings as hold
 from twanalyst.config import Config
@@ -43,7 +44,7 @@ GLOBAL_RULES = """
 10. industry_tilts：只列有依據看好（favor）或看壞（avoid）的產業，最多 6 個，其餘不要列。
     industry 只能用 industries 清單裡的名稱；I 開頭的事實是各產業在篩選名單裡的概況。
     近期漲多或跌深本身不是看好或看壞的理由，要說明全球情勢如何傳導到這個產業。
-11. A 開頭的事實是「市場關注度」：某個產業或使用者追蹤的題材裡，有幾檔股票的成交異常活躍
+11. A 開頭的事實是「市場關注度」：某個產業或追蹤的題材名單裡，有幾檔股票的成交異常活躍
     （定義與門檻寫在「[關注度] 量法」那一筆事實裡）、從哪一天開始。它描述資金已經集中在哪裡，是已經發生的事，
     本身不是看好或看壞的理由；
     成交放大可能是買盤也可能是賣壓，要和同一筆事實裡的漲跌一起看。
@@ -77,6 +78,8 @@ STOCK_RULES = """
    global_link：上一步的全球判斷（情境、傳導路徑、因子展望、產業傾向）經由什麼途徑影響這檔。
      direction 從 positive（有利）、negative（不利）、mixed（有利有弊）、weak（關聯很弱）選一個；
      關聯很弱就選 weak 並說明為什麼，不要勉強找關聯。fact_ids 至少要有一筆全球或大盤的事實（M、N、H、P、T、F 開頭）。
+     寫到這檔自己的因子敏感度或曝險檢驗（例如經檢驗顯著、t 值、R²、同週報酬平均差）時，那些數字在這檔的 K 或 X 事實裡：
+     fact_ids 也要列出那筆 K 或 X 事實，不要只引用全球事實。
    attention_read：這檔與它所屬產業或題材的市場關注度狀態，以及它對這個判斷代表什麼
      （例如利多可能已反映、追高風險、還沒被市場注意、成交放大但股價下跌）。fact_ids 至少要有一筆 A 開頭的事實；
      沒有逐檔 A 事實的標的，引用「[關注度] 量法」那一筆（所屬產業或題材有 A 事實的話也引用）。
@@ -203,7 +206,8 @@ def stocks_schema(candidates: list[str], held: list[str], watch: list[str]) -> d
                                             "point": {"type": "string",
                                                       "description": "一到兩句：上一步的全球判斷經由什麼途徑影響這檔"},
                                             "fact_ids": _ids()},
-                                           "全球情勢對這檔的影響；fact_ids 至少一筆 M、N、H、P、T、F 開頭的事實"),
+                                           "全球情勢對這檔的影響；fact_ids 至少一筆 M、N、H、P、T、F 開頭的事實，"
+                                           "寫到這檔的敏感度或曝險檢驗時也要列出那筆 K 或 X 事實"),
                        "attention_read": _obj({"point": {"type": "string",
                                                          "description": "一到兩句：關注度狀態，以及它對這個判斷代表什麼"},
                                                "fact_ids": _ids()},
@@ -225,15 +229,37 @@ def stocks_schema(candidates: list[str], held: list[str], watch: list[str]) -> d
     return _obj(props)
 
 
+@dataclass
+class Spent:
+    """一次失敗的呼叫用掉多少（截斷、拒答、輸出不是 JSON 時一樣要付費）。"""
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float | None
+    served_model: str
+
+
 class SynthesisError(RuntimeError):
-    pass
+    """spent：這次呼叫已經用掉的 tokens 與費用；不知道時（連線錯誤、逾時）是 None。"""
+
+    def __init__(self, message: str = "", spent: Spent | None = None):
+        super().__init__(message)
+        self.spent = spent
 
 
 class SynthesisRefused(SynthesisError):
-    def __init__(self, category, explanation):
-        super().__init__(f"模型拒答（category={category}）：{explanation}")
+    def __init__(self, category, explanation, spent: Spent | None = None):
+        super().__init__(f"模型拒答（category={category}）：{explanation}", spent)
         self.category = category
         self.explanation = explanation
+
+
+def spent_note(e: SynthesisError) -> str:
+    """錯誤訊息後面接的一句：失敗的這一步用掉多少（2026-12-12 起；之前失敗的呼叫不記帳）。"""
+    s = getattr(e, "spent", None)
+    if s is None or not (s.input_tokens or s.output_tokens):
+        return ""
+    cost = f"，估計 US${s.cost_usd:.2f}" if s.cost_usd is not None else ""
+    return f"（這一步已用掉輸入 {s.input_tokens:,}、輸出 {s.output_tokens:,} tokens{cost}，照樣計費）"
 
 
 @dataclass
@@ -256,33 +282,59 @@ def user_message(prompt: dict, step: str = "") -> str:
             + json.dumps(prompt, ensure_ascii=False, separators=(",", ":")) + "\n</factpack>")
 
 
-def parse_message(msg, requested_model: str, pricing: dict | None = None) -> SynthesisResult:
-    """處理最終訊息：先看 stop_reason，再取最後一個 fallback 區塊之後的文字。"""
-    if msg.stop_reason == "refusal":
-        sd = getattr(msg, "stop_details", None)
-        raise SynthesisRefused(getattr(sd, "category", None), getattr(sd, "explanation", None))
-    if msg.stop_reason == "max_tokens":
-        raise SynthesisError("輸出達到 max_tokens 上限而被截斷；請調高 settings 的 max_tokens 或減少觀察標的")
-    blocks = list(msg.content or [])
-    last_fb = max((i for i, b in enumerate(blocks) if getattr(b, "type", None) == "fallback"), default=-1)
-    text = "".join(b.text for b in blocks[last_fb + 1:] if getattr(b, "type", None) == "text")
-    if not text.strip():
-        raise SynthesisError(f"回應沒有文字內容（stop_reason={msg.stop_reason}）")
-    try:
-        output = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise SynthesisError(f"回應不是合法 JSON：{e}") from e
-    usage = msg.usage
+def _usage(msg, pricing: dict | None) -> tuple[int, int, float | None, bool]:
+    """（輸入 tokens, 輸出 tokens, 估計費用, 有沒有用到備援模型）。有 usage.iterations 時加總每一次嘗試
+    （被拒的那次與備援模型那次都算；費用一律用設定的單價估，備援模型的實際單價可能不同）。"""
+    usage = getattr(msg, "usage", None)
     iterations = getattr(usage, "iterations", None) or []
     fallback_ran = any(getattr(it, "type", None) == "fallback_message" for it in iterations)
     if iterations:
         in_tok = sum(int(getattr(it, "input_tokens", 0) or 0) for it in iterations)
         out_tok = sum(int(getattr(it, "output_tokens", 0) or 0) for it in iterations)
     else:
-        in_tok, out_tok = int(usage.input_tokens or 0), int(usage.output_tokens or 0)
+        in_tok = int(getattr(usage, "input_tokens", 0) or 0)
+        out_tok = int(getattr(usage, "output_tokens", 0) or 0)
     cost = None
     if pricing and pricing.get("input") is not None and pricing.get("output") is not None:
         cost = (in_tok * float(pricing["input"]) + out_tok * float(pricing["output"])) / 1e6
+    return in_tok, out_tok, cost, fallback_ran
+
+
+def _json_text(blocks: list) -> tuple[dict | None, json.JSONDecodeError | None, str]:
+    """從回應的區塊取出 JSON。串流途中被拒、改由備援模型接手時，備援模型是「接著」被拒之前的文字往下寫
+    （文件：a mid-stream block keeps the partial ... and continues），所以先把 fallback 區塊前後的文字接起來；
+    接起來不是合法 JSON 時，再試最後一個 fallback 區塊之後的文字（備援從頭重寫的情形）。"""
+    def text_of(bs) -> str:
+        return "".join(b.text for b in bs if getattr(b, "type", None) == "text")
+
+    last_fb = max((i for i, b in enumerate(blocks) if getattr(b, "type", None) == "fallback"), default=-1)
+    tries = [text_of(blocks)] + ([text_of(blocks[last_fb + 1:])] if last_fb >= 0 else [])
+    first_error = None
+    for text in tries:
+        if not text.strip():
+            continue
+        try:
+            return json.loads(text), None, text
+        except json.JSONDecodeError as e:
+            first_error = first_error or e
+    return None, first_error, tries[0]
+
+
+def parse_message(msg, requested_model: str, pricing: dict | None = None) -> SynthesisResult:
+    """處理最終訊息：先算用量（失敗的呼叫一樣要付費，錯誤裡帶著它），再看 stop_reason，最後解析 JSON。"""
+    in_tok, out_tok, cost, fallback_ran = _usage(msg, pricing)
+    spent = Spent(in_tok, out_tok, cost, str(getattr(msg, "model", requested_model)))
+    if msg.stop_reason == "refusal":
+        sd = getattr(msg, "stop_details", None)
+        raise SynthesisRefused(getattr(sd, "category", None), getattr(sd, "explanation", None), spent)
+    if msg.stop_reason == "max_tokens":
+        raise SynthesisError("輸出達到 max_tokens 上限而被截斷（思考的 tokens 也算在內）：max_tokens 已經是模型的上限時，"
+                             "請把 settings 的 effort 調低一級；還沒到上限的話，可以調高 max_tokens", spent)
+    output, err, text = _json_text(list(msg.content or []))
+    if output is None and err is None:
+        raise SynthesisError(f"回應沒有文字內容（stop_reason={msg.stop_reason}）", spent)
+    if output is None:
+        raise SynthesisError(f"回應不是合法 JSON：{err}", spent) from err
     return SynthesisResult(output=output, model=requested_model, served_model=getattr(msg, "model", requested_model),
                            fallback_ran=fallback_ran, input_tokens=in_tok, output_tokens=out_tok, cost_usd=cost,
                            stop_reason=str(msg.stop_reason))
@@ -320,17 +372,42 @@ def request(system: str, user: str, schema: dict, cfg: Config, client=None) -> S
     if cfg.s("use_server_fallback", default=True):
         kwargs["betas"] = ["server-side-fallback-2026-07-01"]
         kwargs["fallbacks"] = "default"
+    # 每次呼叫的總時限（2026-12-12 起）。SDK 的串流只有「5 分鐘收不到任何資料」的閒置逾時，伺服器一直送保持連線的
+    # 資料時永遠不會觸發；排程又是一個工作接一個跑，卡住就會擋住後面的收集與備份。時間到就關掉串流，這一步算失敗。
+    limit = float(cfg.s("ai_call_timeout_minutes", default=60) or 0)
+    timed_out = threading.Event()
+    timeout_text = (f"這一步超過 {limit:g} 分鐘還沒有完成，已中斷（settings 的 ai_call_timeout_minutes）。"
+                    "已經產生的部分可能照樣計費，實際金額請看 Claude Console 的 Usage 頁")
     try:
         if client is None:
             import anthropic
             client = anthropic.Anthropic()  # 讀取 `ant auth login` 的登入資訊或 ANTHROPIC_API_KEY
         with client.beta.messages.stream(**kwargs) as stream:
-            msg = stream.get_final_message()
+            timer = None
+            if limit > 0:
+                def stop() -> None:
+                    timed_out.set()
+                    try:
+                        stream.close()
+                    except Exception:  # 關閉時的錯誤不重要：讀取那一邊會停下來，下面照逾時處理
+                        pass
+                timer = threading.Timer(limit * 60, stop)
+                timer.daemon = True
+                timer.start()
+            try:
+                msg = stream.get_final_message()
+            finally:
+                if timer is not None:
+                    timer.cancel()
     except Exception as e:
+        if timed_out.is_set():
+            raise SynthesisError(timeout_text) from e
         wrapped = api_error(e)
         if wrapped is None:
             raise
         raise wrapped from e
+    if timed_out.is_set():  # 關掉之後串流可能「正常」結束，但內容不完整
+        raise SynthesisError(timeout_text)
     return parse_message(msg, model, cfg.s("pricing_usd_per_mtok"))
 
 
@@ -348,6 +425,16 @@ def synthesize_stocks(prompt: dict, cfg: Config, client=None) -> SynthesisResult
     schema = stocks_schema(list(prompt.get("candidates") or []), list(prompt.get("holdings") or []),
                            list(prompt.get("watch") or []))
     return request(SYSTEM_STOCKS, user_message(prompt, "stocks"), schema, cfg, client)
+
+
+def add_spent(r: SynthesisResult, spent: list[Spent]) -> SynthesisResult:
+    """失敗的呼叫也要付費：把它們的 tokens 與費用加進總數（報告開頭、資料庫、通知看到的是同一個數字）。"""
+    if not spent:
+        return r
+    costs = [r.cost_usd] + [s.cost_usd for s in spent]
+    return replace(r, input_tokens=r.input_tokens + sum(s.input_tokens for s in spent),
+                   output_tokens=r.output_tokens + sum(s.output_tokens for s in spent),
+                   cost_usd=None if any(c is None for c in costs) else sum(costs))
 
 
 def combine(first: SynthesisResult, second: SynthesisResult | None) -> SynthesisResult:

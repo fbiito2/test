@@ -429,7 +429,8 @@ def attention_section(fp: FactPack) -> list[str]:
                   "近4週", "近12週", "備註"]
     for g in groups:
         out += [f"### 題材：{md(g['label'])}", ""]
-        lines = [f"你設定的 {g['n_listed']} 檔名單" + (f"（{md(g['note'])}）" if g.get("note") else "") + "。"]
+        # 名單寫在 config/groups.local.yaml；不一定是使用者自己列的（2026-12-12 使用者：「我設定的？？？」），只寫出處
+        lines = [f"題材名單共 {g['n_listed']} 檔" + (f"（出處：{md(g['note'])}）" if g.get("note") else "") + "。"]
         if g.get("stage"):
             lines.append(f"目前 {g['n']} 檔裡 {g['n_active']} 檔異常活躍，狀態：{stage_cell(g)}"
                          + (f"，整組從 {attention.since_text(g)}明顯偏高" if g.get("since") else "") + "。")
@@ -497,7 +498,7 @@ def global_sections(output: dict, fp: FactPack) -> list[str]:
             rows = [[md(labels.get(f.get("factor"), f.get("factor"))), FACTOR_DIRECTION.get(f.get("direction"), md(f.get("direction"))),
                      prob_cell(f.get("confidence")), md(f.get("reason")), cite(f.get("fact_ids"))]
                     for f in sorted(outlook, key=lambda f: (order.get(f.get("direction"), 9), -(f.get("confidence") or 0)))]
-            out += [table(["因子", f"未來 {fp.horizon_weeks} 週的平均水準", "信心", "理由", "依據"], rows), ""]
+            out += chart("outlook") + [table(["因子", f"未來 {fp.horizon_weeks} 週的平均水準", "信心", "理由", "依據"], rows), ""]
         if tilts:
             att = fp.sections.get("attention") or {}
             seen = {g["label"]: g for g in att.get("industries") or []} if att.get("ready") else None
@@ -511,7 +512,7 @@ def global_sections(output: dict, fp: FactPack) -> list[str]:
             rows = [[md(t.get("industry")), STANCE.get(t.get("stance"), md(t.get("stance"))), prob_cell(t.get("confidence"))]
                     + noticed(t.get("industry")) + [md(t.get("reason")), cite(t.get("fact_ids"))]
                     for t in sorted(tilts, key=lambda t: (t.get("stance") != "favor", -(t.get("confidence") or 0)))]
-            out += [table(["產業", "看法", "信心"] + (["市場關注度"] if seen is not None else []) + ["理由", "依據"], rows), ""]
+            out += chart("tilts") + [table(["產業", "看法", "信心"] + (["市場關注度"] if seen is not None else []) + ["理由", "依據"], rows), ""]
             if seen is not None:
                 out += ["「市場關注度」是程式依成交金額算的（見下一節「市場關注度」），不是 AI 的判斷："
                         "看好而且已經高度關注的產業，利多可能已經反映在股價裡；看好但還在平常範圍的，代表市場還沒有明顯反應。", ""]
@@ -537,7 +538,7 @@ def news_table(stock_news: list[dict], fp: FactPack) -> list[str]:
              md(s.get("reason")), cite(s.get("fact_ids"))]
             for s in sorted(stock_news, key=lambda s: (s.get("stance") != "favor", -(s.get("confidence") or 0)))]
     return out + ["AI 依中央社標題、上市櫃重大訊息與 PTT 股票板的篇數判斷；"
-                  "程式把「方向 × 信心」放進篩選分數的「新聞輿論」一項（表上沒有的股票是 0）。", "",
+                  "程式把「方向 × 信心」放進篩選分數的「新聞輿論」一項（表上沒有的股票是 0）。", ""] + chart("news") + [
                   table(["標的", "看法", "信心", "理由", "依據"], rows), ""]
 
 

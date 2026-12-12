@@ -91,7 +91,7 @@ flowchart LR
 ```
 
 - 兩種擇一即可：只在自己的電腦用 SQLite，或在 NAS 上用 PostgreSQL 常駐。
-- `twanalyst schedule` 依 `config/settings.yaml` 的 `schedule` 執行（台北時間）：週一到週五 08:00、20:00 收證交所、櫃買與 GDELT；每天每 2 小時收中央社 RSS 與重大訊息；每天 08:30、20:30 收 PTT 計數；週六 09:00 `report --collect`（會呼叫 Claude，先收集全部來源）；週日 06:00 備份。同一時間到的工作一個接一個跑。
+- `twanalyst schedule` 依 `config/settings.yaml` 的 `schedule` 執行（台北時間）：週一到週五 08:00、20:00 收證交所、櫃買與 GDELT；每天每 2 小時收中央社 RSS 與重大訊息；每天 08:30、20:30 收 PTT 計數；週六 09:00 `report --collect`（會呼叫 Claude，先收集全部來源）；週日 06:00 備份。同一時間到的工作一個接一個跑；每個工作最多跑 `job_timeout_minutes` 分鐘（預設 180），超過就中止，後面的工作不會被擋住。
 - 資料（`data/`）、報告（`reports/`）、個人設定（`config/*.local.yaml`）、`.env` 都不進 git。
 
 ## 4. 模組
@@ -121,8 +121,8 @@ flowchart LR
 | | `holdings.py` | 持股的市值、未實現損益、參考價位 |
 | | `progress.py` | 資料累積進度與漏收的交易日 |
 | AI | `factpack.py` | 事實包：把統計量寫成有編號的中文事實，並保留結構化資料給報告用 |
-| | `synthesize.py` | 呼叫 Claude（結構化輸出），處理拒答、截斷與伺服器端備援 |
-| | `validate.py` | 檢查 AI 輸出：編號存在、標的在清單內、機率合理、每檔有反證與失效條件 |
+| | `synthesize.py` | 呼叫 Claude（結構化輸出），處理拒答、截斷與伺服器端備援；每次呼叫有總時限（`ai_call_timeout_minutes`），失敗的呼叫也記下用量與費用 |
+| | `validate.py` | 檢查 AI 輸出：編號存在、標的在清單內、機率合理、每檔有反證與失效條件；數字在引用的事實裡找不到時（不分正負號）列為警示，並指出其實在哪一筆事實 |
 | 輸出 | `report.py` | 把事實包與 AI 輸出組成 Markdown 週報 |
 | | `charts.py`、`webpage.py` | 圖表與單一檔案的 HTML 網頁版（不連外） |
 | 驗證 | `journal.py` | 記錄每次的機率判斷，期滿後算 Brier 分數並與基準率比較 |

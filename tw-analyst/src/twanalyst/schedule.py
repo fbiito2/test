@@ -108,9 +108,19 @@ def next_runs(now: datetime, jobs: list[Job]) -> tuple[datetime, list[Job]]:
     raise ConfigError("settings 的 schedule 沒有任何會執行的時間")
 
 
-def subprocess_runner(cli_args: list[str]) -> Callable[[list[str]], int]:
+TIMEOUT_RC = 124   # 工作超過時限被中止時回傳的代碼（和 GNU timeout 相同）
+
+
+def subprocess_runner(cli_args: list[str], timeout_minutes: float | None = None) -> Callable[[list[str]], int]:
+    """timeout_minutes：一個工作最多跑多久（settings 的 job_timeout_minutes，2026-12-12 起）。超過就中止子程序、
+    回傳 TIMEOUT_RC，排程繼續；週報卡住時（例如 AI 一直沒有回完），後面的收集與備份才不會一直被擋住。"""
     def run(args: list[str]) -> int:
-        return subprocess.run([sys.executable, "-m", "twanalyst.cli", *cli_args, *args]).returncode
+        cmd = [sys.executable, "-m", "twanalyst.cli", *cli_args, *args]
+        try:
+            return subprocess.run(cmd, timeout=timeout_minutes * 60 if timeout_minutes else None).returncode
+        except subprocess.TimeoutExpired:  # subprocess.run 已經把子程序結束掉了
+            print(f"[排程] 超過 {timeout_minutes:g} 分鐘還沒有結束，已中止（settings 的 job_timeout_minutes）", flush=True)
+            return TIMEOUT_RC
     return run
 
 

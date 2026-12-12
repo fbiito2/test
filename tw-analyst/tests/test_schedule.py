@@ -38,6 +38,30 @@ def test_shipped_settings_match_the_defaults(cfg):
     assert backup.days == {6} and backup.args == ("backup",) and not backup.run_at_start
 
 
+def test_a_job_that_runs_too_long_is_stopped(cfg, monkeypatch, capsys):
+    # 2026-12-12 起每個工作有時限：週報卡住時，後面的收集與備份才不會一直被擋住
+    import subprocess
+    from types import SimpleNamespace
+
+    asked = []
+
+    def too_long(cmd, timeout=None):
+        asked.append(timeout)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(schedule.subprocess, "run", too_long)
+    assert schedule.subprocess_runner(["--config-dir", "x"], 180)(["report"]) == schedule.TIMEOUT_RC == 124
+    assert asked == [180 * 60] and "超過 180 分鐘還沒有結束，已中止" in capsys.readouterr().out
+
+    def fine(cmd, timeout=None):
+        asked.append(timeout)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(schedule.subprocess, "run", fine)
+    assert schedule.subprocess_runner([])(["collect"]) == 0 and asked[-1] is None   # 沒設時限就不限
+    assert cfg.s("job_timeout_minutes") == 180 and cfg.s("ai_call_timeout_minutes") == 60   # 出廠設定
+
+
 def test_days_times_and_args_formats():
     assert schedule.parse_days("sat-mon") == {5, 6, 0}
     assert schedule.parse_days("mon, wed,FRI") == {0, 2, 4}

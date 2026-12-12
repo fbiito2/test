@@ -13,6 +13,7 @@ model: ""
 effort: high                # low | medium | high | xhigh | max
 max_tokens: 64000
 use_server_fallback: true   # 模型因安全分類器拒答時，由伺服器改用建議的備援模型重跑（fallbacks: "default"）
+ai_call_timeout_minutes: 60 # 每次呼叫 Claude 最多等幾分鐘；超過就中斷，這份存成 AI 失敗（已產生的部分可能照樣計費）。0＝不限
 # 估算費用用（美元／百萬 tokens）。依你選的模型的官方定價填寫；留空則只顯示 token 數。
 pricing_usd_per_mtok:
   input: null
@@ -203,6 +204,9 @@ fred_series:
 # 錯過的時間（前一個工作還在跑、停機）在 1 小時內會補跑，更早的不補，只記錄在輸出裡。
 # 2026-12-11 加了 GDELT（平日兩次）、中央社與重大訊息（每 2 小時：中央社每個分類只列最新 20 則；
 # 重大訊息的開放資料只給最近一個發言日，櫃買會落後一兩天）、PTT（每天兩次）。同一時間到的工作依這裡的順序一個接一個跑。
+# job_timeout_minutes：每個工作最多跑幾分鐘，超過就中止、排程繼續（2026-12-12 起；週報用 max 思考時一份可能要半小時以上，
+# 卡住的話後面的收集與備份會一直被擋住）。0＝不限。
+job_timeout_minutes: 180
 schedule:
   - {name: collect, days: mon-fri, times: ["08:00", "20:00"], args: [collect, --only, "twse,tpex,gdelt"], run_at_start: true}
   - {name: news,    days: mon-sun, times: ["00:00", "02:00", "04:00", "06:00", "08:00", "10:00", "12:00", "14:00", "16:00",

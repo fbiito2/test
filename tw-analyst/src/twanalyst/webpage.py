@@ -35,7 +35,8 @@ SECTIONS = [("⚠️", "check", "檢查未通過"), ("AI 摘要", "summary", "AI
             ("資料狀態", "status", "資料狀態"), ("附錄", "facts", "事實清單"), ("資料來源", "sources", "資料來源")]
 
 # 頁首的圖表捷徑：(圖表名稱, 顯示的文字)，順序和圖在頁面裡出現的順序相同
-CHART_LINKS = [("scenarios", "情境機率"), ("attention", "市場關注度"), ("attrend", "關注度走勢"),
+CHART_LINKS = [("scenarios", "情境機率"), ("outlook", "因子展望"), ("tilts", "產業傾向"), ("news", "個股新聞輿論"),
+               ("attention", "市場關注度"), ("attrend", "關注度走勢"),
                ("picks", "推薦的機率"), ("holdings", "持股位置"), ("calls", "AI 機率與基準率"),
                ("screen", "篩選分數"), ("exposure", "敏感度矩陣"), ("macro", "3 年百分位"), ("market", "大盤與外資"),
                ("targets", "12 週走勢")]
@@ -169,7 +170,7 @@ PAGE = """<!DOCTYPE html>
 --up:#ec4647;--down:#257de0;--flat:#8a908c;--grid:#e7e9e8;--axis:#b9bebb;--zone:#eceeed;
 --up1:#fce1e2;--up2:#f9c0c0;--up3:#f59b9c;--down1:#dceafa;--down2:#b5d3f4;--down3:#89b9ee;
 --mid:#d9dcda;--midink:#111312;color-scheme:light}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){__DARK__}}
+/* 一律白底（2026-12-12 使用者：「週報也是黑底」）：不跟著 Windows／瀏覽器的深色模式；要深色時在 <html> 加 data-theme="dark" */
 :root[data-theme="dark"]{__DARK__}
 *{box-sizing:border-box;min-width:0}
 [hidden]{display:none!important}
@@ -180,13 +181,15 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 system-ui,-ap
 .wrap{max-width:1080px;margin:0 auto}
 .head{background:var(--field);color:var(--fieldink)}
 h1,h2,h3{text-wrap:balance}
-h1{font-size:clamp(30px,4.6vw,44px);line-height:1.15;margin:0 0 18px;font-weight:700}
+/* 標題三層要一眼分得出來（2026-12-12 使用者：「主標大標小標題都不明顯」）：h1 最大最粗、h2 上方粗線、h3 左邊直條 */
+h1{font-size:clamp(32px,5vw,50px);line-height:1.12;margin:0 0 18px;font-weight:800;letter-spacing:.01em}
 .head blockquote{margin:0 0 14px;padding:0;border:0;color:inherit;font-size:14px;max-width:75ch}
 .head blockquote p{margin:0}
 .head ul{margin:0;padding-left:1.2em;font-size:14px}
-h2{font-size:24px;line-height:1.25;margin:52px 0 14px;padding-top:14px;border-top:2px solid var(--ink)}
+h2{font-size:clamp(24px,3vw,30px);line-height:1.25;margin:64px 0 18px;padding-top:16px;border-top:4px solid var(--ink);font-weight:800}
 h2:first-child,.figs+h2{margin-top:0}
-h3{font-size:16px;margin:28px 0 10px}
+h3{font-size:20px;line-height:1.35;margin:36px 0 12px;padding-left:12px;border-left:4px solid var(--ink);font-weight:700}
+h2+h3{margin-top:20px}
 p,li{max-width:78ch}
 a{color:inherit;text-decoration-color:var(--mute);text-underline-offset:3px}
 a:hover{text-decoration-color:currentColor}
@@ -264,10 +267,15 @@ blockquote{margin:0 0 16px;padding-left:14px;border-left:2px solid var(--line);c
 .db-track .lv.add{margin-top:6px}
 .db-track .lv.trim{margin-top:-13px}
 .db-val b{display:inline-block;min-width:2.7em;margin-right:4px;text-align:end;color:var(--ink);font-weight:600}
-@media (min-width:601px){.db.att .db-row{grid-template-columns:minmax(0,13em) minmax(0,1fr) auto}}
+@media (min-width:601px){.db.att .db-row{grid-template-columns:minmax(0,13em) minmax(0,1fr) auto}
+.db.sbs.wide .db-row{grid-template-columns:minmax(0,19em) minmax(0,1fr) auto}}
 .db-axis,.pr-axis{min-height:18px;font-size:11px;color:var(--mute)}
 .db-axis .db-track,.pr-axis .pr-track{height:18px;background:none}
 .db-axis span,.pr-axis span{position:absolute;top:2px;transform:translateX(-50%);font-variant-numeric:tabular-nums}
+.db-axis span.first{left:0;transform:none}.db-axis span.last{right:0;transform:none}
+.sb .sb-bar{top:50%;height:14px;margin-top:-7px;background:var(--c)}
+.sb .sb-bar.up{border-radius:0 4px 4px 0}.sb .sb-bar.down{border-radius:4px 0 0 4px}
+.sb-tag{display:inline-block;margin-left:6px;padding:0 6px;border:1px solid var(--axis);border-radius:4px;font-size:12px;line-height:18px;color:var(--ink)}
 .pr-track{height:24px;background:linear-gradient(var(--axis),var(--axis)) center/100% 1px no-repeat}
 .pr-zone{top:4px;bottom:4px;width:10%;background:var(--zone)}
 .pr-zone.lo{left:0}.pr-zone.hi{right:0}
@@ -284,8 +292,9 @@ blockquote{margin:0 0 16px;padding-left:14px;border-left:2px solid var(--line);c
 .db,.pr{display:grid;grid-template-columns:minmax(0,11em) minmax(0,1fr) auto;column-gap:12px;font-size:14px}
 .pr{grid-template-columns:minmax(0,17em) minmax(0,1fr) 2.4em}
 .db.att{grid-template-columns:minmax(0,13em) minmax(0,1fr) auto}
-.db-row,.pr-row,.db.att .db-row{grid-column:1/-1;grid-template-columns:subgrid}
-@media (max-width:600px){.db,.pr,.db.att{grid-template-columns:minmax(0,1fr) auto}}
+.db.sbs.wide{grid-template-columns:minmax(0,19em) minmax(0,1fr) auto}
+.db-row,.pr-row,.db.att .db-row,.db.sbs.wide .db-row{grid-column:1/-1;grid-template-columns:subgrid}
+@media (max-width:600px){.db,.pr,.db.att,.db.sbs.wide{grid-template-columns:minmax(0,1fr) auto}}
 }
 
 .ts-cap{margin:12px 0 4px;font-size:13px;color:var(--mute)}

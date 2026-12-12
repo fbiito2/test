@@ -295,7 +295,7 @@ def group_text(g: dict, att: dict) -> str:
     kind = "題材" if g["kind"] == "group" else "產業"
     head = f"[關注度｜{kind}] {g['label']}"
     if g["kind"] == "group":
-        head += f"（使用者設定的 {g['n_listed']} 檔名單" + (f"；{g['note']}" if g.get("note") else "") + "）"
+        head += f"（題材名單 {g['n_listed']} 檔" + (f"；出處：{g['note']}" if g.get("note") else "") + "）"
     if not g.get("stage"):
         return head + f"：名單裡只有 {g['n']} 檔在篩選名單內而且歷史夠長，不到 {MIN_GROUP} 檔，無法判斷"
     text = f"{head}：可以判斷的 {g['n']} 檔裡 {g['n_active']} 檔異常活躍（{pct0(g['active'])}"
@@ -345,7 +345,7 @@ def stock_text(tid: str, r: dict, att: dict, groups: list[str]) -> str:
     if finite(r.get("ratio")):
         text += f"；近 {st['smooth']} 日成交金額是近 {RATIO_DAYS} 日平均的 {r['ratio']:.1f} 倍"
     if groups:
-        text += f"；在使用者追蹤的題材名單裡：{'、'.join(groups)}"
+        text += f"；在追蹤的題材名單裡：{'、'.join(groups)}"
     return text
 
 

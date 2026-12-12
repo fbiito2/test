@@ -145,7 +145,7 @@ def test_surging_industry_and_group(db, cfg):
     # 文字
     assert "可以判斷的 24 檔裡有 6 檔（25%）異常活躍，20 個交易日前（2026-11-10）是 0%" in attention.summary_text(att)
     text = attention.group_text(demo, att)
-    assert text.startswith("[關注度｜題材] 示範題材（使用者設定的 6 檔名單；測試用的名單）：可以判斷的 5 檔裡 4 檔異常活躍（80%；4 週前 0 檔）")
+    assert text.startswith("[關注度｜題材] 示範題材（題材名單 6 檔；出處：測試用的名單）：可以判斷的 5 檔裡 4 檔異常活躍（80%；4 週前 0 檔）")
     assert "狀態：高度關注，整組從 2026-12-01 起明顯偏高；最早開始的是 合成04(3004)，2026-12-01 起" in text
     assert text.endswith("沒有納入：9999")
     assert "不到 3 檔，無法判斷" in attention.group_text(tiny, att)
@@ -171,7 +171,7 @@ def test_facts_reach_both_ai_calls(db, cfg):
     by_code = {f.code: f for f in a if f.stage == "stock"}
     # 持股 3004：異常活躍、在題材名單裡；相關事實連到題材與所屬產業
     held = by_code["3004"]
-    assert "屬於異常活躍（2026-12-01 起）" in held.text and held.text.endswith("在使用者追蹤的題材名單裡：示範題材")
+    assert "屬於異常活躍（2026-12-01 起）" in held.text and held.text.endswith("在追蹤的題材名單裡：示範題材")
     assert {held.id, "A2", "A4"} <= set(rows["3004"]["related_fact_ids"])
     assert rows["3004"]["attention"] == {"pct": att["stocks"]["3004"]["pct"], "active": True,
                                          "ratio": att["stocks"]["3004"]["ratio"], "since": "2026-12-01", "open": False}
@@ -213,7 +213,7 @@ def test_report_section_and_tilt_column(db, cfg):
     assert hot.endswith("| 34.29%（4 週前 6.06%） | 99 | +4.1% | — | [A4](#fact-A4) |")
     assert "| 4.06%（4 週前 6.15%） | 0 |" in next(line for line in sec.splitlines() if line.startswith("| 甲產業 |"))
     demo = sec.split("### 題材：示範題材")[1].split("### ")[0]
-    assert "你設定的 6 檔名單（測試用的名單）。目前 5 檔裡 4 檔異常活躍，狀態：高度關注，整組從 2026-12-01 起明顯偏高。" in demo
+    assert "題材名單共 6 檔（出處：測試用的名單）。目前 5 檔裡 4 檔異常活躍，狀態：高度關注，整組從 2026-12-01 起明顯偏高。" in demo
     assert "名單裡 1 檔不在篩選名單內或歷史不夠長，沒有納入：9999。" in demo
     listed = re.findall(r"^\| (\d{4}) 合成\d+ \| (\S+) \| (\d+) \|", demo, re.M)
     assert [c for c, _, _ in listed] == ["3004", "3008", "3012", "3016", "3001"]      # 異常活躍的在前，平常的在後

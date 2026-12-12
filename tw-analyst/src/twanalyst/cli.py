@@ -131,7 +131,8 @@ def _predictions(output: dict, fp, validation) -> list[dict]:
 def cmd_report(args) -> int:
     from twanalyst import screen
     from twanalyst.report import render
-    from twanalyst.synthesize import SynthesisError, combine, synthesize_global, synthesize_stocks
+    from twanalyst.synthesize import (SynthesisError, add_spent, combine, spent_note, synthesize_global,
+                                      synthesize_stocks)
     from twanalyst.validate import validate
 
     if args.collect:
@@ -157,11 +158,14 @@ def cmd_report(args) -> int:
     fp = factpack.build_global(conn, cfg, today, prep)
     first = second = None
     error = None
+    failed_spent = []   # 失敗的呼叫（截斷、拒答、不是 JSON）也照樣計費：記下來加進總數（2026-12-12 起）
     if not args.dry_run:
         try:
             first = synthesize_global(fp.prompt_global(), cfg)
         except SynthesisError as e:
-            error = f"第一步（全球情勢判斷）失敗：{e}"
+            error = f"第一步（全球情勢判斷）失敗：{e}{spent_note(e)}"
+            if e.spent is not None:
+                failed_spent.append(e.spent)
             print(f"AI 彙整失敗：{error}", file=sys.stderr)
     view = first.output if first else None
 
@@ -194,9 +198,13 @@ def cmd_report(args) -> int:
         try:
             second = synthesize_stocks(fp.prompt_stocks(view), cfg)
         except SynthesisError as e:
-            error = f"第二步（逐檔評估）失敗：{e}"
+            error = f"第二步（逐檔評估）失敗：{e}{spent_note(e)}"
+            if e.spent is not None:
+                failed_spent.append(e.spent)
             print(f"AI 彙整失敗：{error}", file=sys.stderr)
     synth = combine(first, second) if first is not None else None
+    if synth is not None:
+        synth = add_spent(synth, failed_spent)
     output = synth.output if synth else None
     validation = validate(output, fp) if output else None
     save_scores = bool(all_scores) and not args.dry_run   # dry-run 是試跑，不列入權重檢討
@@ -217,13 +225,21 @@ def cmd_report(args) -> int:
         n += 1
     path.write_text(md, encoding="utf-8")
 
+    # 用量：成功的部分（含已加進去的失敗呼叫）；第一步就失敗時只有失敗的那一次，一樣記下來
+    if synth is not None:
+        used = (synth.served_model, synth.input_tokens, synth.output_tokens, synth.cost_usd)
+    elif failed_spent:
+        costs = [s.cost_usd for s in failed_spent]
+        used = (failed_spent[-1].served_model, sum(s.input_tokens for s in failed_spent),
+                sum(s.output_tokens for s in failed_spent), None if None in costs else sum(costs))
+    else:
+        used = (None, None, None, None)
     report_id = store.insert_returning_id(
         conn,
         "INSERT INTO reports(created_at, as_of, model, served_model, fallback_ran, input_tokens, output_tokens, cost_usd, "
         "factpack_json, output_json, markdown_path, dry_run) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (store.utcnow(), fp.as_of, cfg.model or None, synth.served_model if synth else None,
-         int(synth.fallback_ran) if synth else None, synth.input_tokens if synth else None,
-         synth.output_tokens if synth else None, synth.cost_usd if synth else None, fp.to_json(),
+        (store.utcnow(), fp.as_of, cfg.model or None, used[0], int(synth.fallback_ran) if synth else None,
+         used[1], used[2], used[3], fp.to_json(),
          json.dumps(output, ensure_ascii=False) if output else None, str(path), int(args.dry_run)))
     conn.commit()
     if save_scores:
@@ -243,7 +259,11 @@ def cmd_report(args) -> int:
     if synth:
         cost = f"，估計 US${synth.cost_usd:.2f}" if synth.cost_usd is not None else ""
         print(f"tokens：輸入 {synth.input_tokens:,}、輸出 {synth.output_tokens:,}{cost}"
-              + ("（使用了伺服器端備援模型）" if synth.fallback_ran else ""))
+              + ("（使用了伺服器端備援模型）" if synth.fallback_ran else "")
+              + ("（含失敗的呼叫，照樣計費）" if failed_spent else ""))
+    elif failed_spent:
+        cost = f"，估計 US${used[3]:.2f}" if used[3] is not None else ""
+        print(f"tokens：輸入 {used[1]:,}、輸出 {used[2]:,}{cost}（失敗的呼叫，照樣計費）")
     print(f"報告：{path}")
     html_path = _write_html(cfg, fp, output, md, path)  # 放在最後：報告與判斷都存好之後才做
     if html_path:
@@ -510,7 +530,9 @@ def cmd_schedule(args) -> int:
     for j in jobs:
         days = "、".join(schedule.DAY_NAMES[d] for d in sorted(j.days))
         log(f"[排程] {j.name}：{days} {'、'.join(t.strftime('%H:%M') for t in j.times)} → twanalyst {' '.join(j.args)}")
-    schedule.run_forever(jobs, schedule.subprocess_runner(cli_args), log)
+    limit = float(cfg.s("job_timeout_minutes", default=180) or 0) or None
+    log(f"[排程] 每個工作最多跑 {limit:g} 分鐘" if limit else "[排程] 工作沒有時限")
+    schedule.run_forever(jobs, schedule.subprocess_runner(cli_args, limit), log)
     return 0
 
 

@@ -14,10 +14,12 @@ from twanalyst.prices import price_series
 from twanalyst.report import md, render
 
 # 圖在頁面裡出現的順序（有全市場篩選、有持股、有產業或題材的成交明顯偏高、AI 彙整成功時十一張都有）
-# 依據在前、結論在後（2026-12-11 起）：情境（全球情勢）→ 市場關注度 → 推薦 → 持股
-FIGURES = ["chart-scenarios", "chart-attention", "chart-attrend", "chart-picks", "chart-holdings", "chart-calls",
-           "chart-screen", "chart-exposure", "chart-macro", "chart-market", "chart-targets"]
-DATA_FIGURES = FIGURES[7:]  # 只要有收集到的資料就畫得出來的四張
+# 依據在前、結論在後（2026-12-11 起）：情境（全球情勢）→ AI 的方向判斷 → 市場關注度 → 推薦 → 持股
+# 因子展望、產業傾向、個股新聞輿論三張是 2026-12-12 加的（使用者：「像這一類可以做成圖表？？」）
+FIGURES = ["chart-scenarios", "chart-outlook", "chart-tilts", "chart-news", "chart-attention", "chart-attrend",
+           "chart-picks", "chart-holdings", "chart-calls", "chart-screen", "chart-exposure", "chart-macro", "chart-market",
+           "chart-targets"]
+DATA_FIGURES = FIGURES[10:]  # 只要有收集到的資料就畫得出來的四張
 LEGACY_FIGURES = ["chart-scenarios", "chart-calls", *DATA_FIGURES]  # 改成全市場篩選之前的報告
 SURGE = "丁產業"  # 這個產業的成交在最後幾天放大：兩張市場關注度的圖都畫得出來
 HOLDINGS = 'holdings:\n  - {code: "2330", shares: 1000, cost: 90.0}\n  - {code: "3024", shares: 2000, cost: 80.0}\n'
@@ -456,13 +458,17 @@ def test_hostile_names_stay_text_in_charts(cfg):
         sensitivity=[sens("2330", "nasdaq", 1, 0.02, 3.0, "支持") | {"factor_label": evil}],
         charts={"market": {"index": {"key": "taiex", "label": evil, "points": [["2026-12-08", 1.0], ["2026-12-09", 2.0]]}},
                 "targets": {"2330": {"full": True, "points": [["2026-09-09", 100.0], ["2026-12-09", 110.0]]}}},
-        attention=attention_data(cfg, evil))
+        attention=attention_data(cfg, evil), factors=[{"key": "nasdaq", "label": evil}],
+        news_stocks=[{"code": "2330", "name": evil}])
     fp.targets = [{"code": "2330", "name": evil, "base_rate": 0.5}, {"code": "2317", "name": evil, "base_rate": 0.5}]
     out = {"scenarios": [{"name": "base", "probability": 1.0}], "picks": ["2330"],
            "targets": [{"code": "2330", "prob_up_4w": 0.6}, {"code": "2317", "prob_up_4w": 0.4}],
-           "holdings": [{"code": "2330", "action": evil, "add_level": "ma20", "trim_level": "low_12w"}]}
+           "holdings": [{"code": "2330", "action": evil, "add_level": "ma20", "trim_level": "low_12w"}],
+           "factor_outlook": [{"factor": "nasdaq", "direction": "up", "confidence": 0.4}],
+           "industry_tilts": [{"industry": evil, "stance": "avoid", "confidence": 0.3}],
+           "stock_news": [{"code": "2330", "stance": "favor", "confidence": 0.2}]}
     figs = charts.build_all(cfg, fp, out)
-    assert set(figs) == {name[6:] for name in FIGURES} and all(figs.values())  # 十一張圖都有畫到這個名稱
+    assert set(figs) == {name[6:] for name in FIGURES} and all(figs.values())  # 每張圖都有畫到這個名稱
     html = "".join(figs.values())
     page = Page(html)
     assert "img" not in page.tags and page.values("onerror") == [] and "<img" not in html
