@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from datetime import date, timedelta
 
 from twanalyst import holdings as hold
 from twanalyst import attention, domains, journal, progress, screen, weights
@@ -217,12 +219,32 @@ def basis_lines(j: dict) -> list[str]:
     return out
 
 
+def judge_span(fp: FactPack, codes: list[str]) -> tuple[str | None, str | None, list[tuple[str, str]]]:
+    """這幾檔的判斷期間：（起算日, 期滿日, 起算日和大家不一樣的 [(代號, 日期)]）。
+    機率是「從各檔最後收盤日起算 horizon_weeks 週」的機率（記錄判斷時的 start_date 就是最後收盤日，
+    期滿日＝起算日加 horizon_weeks 週，見 cli._predictions 與 journal）。起算日取最多檔共用的那一天。"""
+    rows_by = {t["code"]: t for t in fp.targets}
+    dates = {c: str(rows_by[c]["last_date"])[:10] for c in codes if (rows_by.get(c) or {}).get("last_date")}
+    if not dates:
+        return None, None, []
+    start = Counter(dates.values()).most_common(1)[0][0]
+    try:
+        end = (date.fromisoformat(start) + timedelta(weeks=int(fp.horizon_weeks))).isoformat()
+    except (TypeError, ValueError):
+        return None, None, []
+    return start, end, [(c, d) for c, d in dates.items() if d != start]
+
+
 def picks_section(fp: FactPack, scr: dict, picks: list[str] | None, judged: dict, band: tuple) -> list[str]:
     """推薦名單（排在全球情勢與市場關注度之後）。picks 不是 None：AI 推薦的（依推薦順序）；None：沒有經過 AI 評估，列程式篩出的候選。"""
     rows_by = {t["code"]: t for t in fp.targets}
     cands = [c for c in scr.get("candidates") or [] if c in rows_by]
     if picks:
-        out = [f"## 本週推薦（由高到低，共 {len(picks)} 檔）", ""] + chart("picks")
+        # 標題寫明判斷期間（2026-12-13）：原本叫「本週推薦」，使用者看成只看這一週（「是 12/12～12/18？」），
+        # 其實每一檔的機率是從最後收盤日起算 horizon_weeks 週
+        start, end, others = judge_span(fp, picks)
+        span = f"：{start} 收盤起 {fp.horizon_weeks} 週，到 {end}" if start else ""
+        out = [f"## 本期推薦{span}（由高到低，共 {len(picks)} 檔）", ""] + chart("picks")
         basis = has_basis(judged, picks)
         rows = []
         for i, code in enumerate(picks, 1):
@@ -245,9 +267,18 @@ def picks_section(fp: FactPack, scr: dict, picks: list[str] | None, judged: dict
         if basis:
             out += ["- 「全球情勢的影響」「市場關注度」是 AI 逐檔寫的兩項依據，根據的是上面「全球情勢」與「市場關注度」兩節；"
                     "排名主要依這兩項，再用估值、營收、篩選分數交叉檢查。完整內容與引用的事實在「逐檔說明」。"]
+        if start:
+            when = f"從 {start} 收盤起算 {fp.horizon_weeks} 週、到 {end}，還原報酬 > 0"
+            if others:
+                when += "（" + "、".join(f"{c} 的最後收盤日是 {d}，從那天起算" for c, d in others) + "）"
+            period = (f"- 判斷期間：機率是「{when}」的機率，不是只看這一週；期滿後自動驗證（見「過往判斷驗證」）。"
+                      f"下一期週報會重新評估、另出一份名單，兩期的判斷期間會重疊。")
+        else:
+            period = f"- 機率是「{fp.horizon_weeks} 週後還原報酬 > 0」的機率。"
         out += [f"- 排名是 AI 逐檔評估 {len(cands)} 檔候選之後的推薦順序；候選是程式依這次的全球判斷，從成交金額前 "
                 f"{f.get('members', '—')} 檔裡篩出來的（見「篩選過程」）。",
-                f"- 機率是「{fp.horizon_weeks} 週後還原報酬 > 0」的機率；基準率是這檔過去約 3 年、任一週起算 {fp.horizon_weeks} 週後上漲的比例。"
+                period,
+                f"- 基準率是這檔過去約 3 年、任一週起算 {fp.horizon_weeks} 週後上漲的比例。"
                 f"標籤：機率 ≥ {band[1]:.2f} 為偏多、≤ {band[0]:.2f} 為偏空，其餘中性。",
                 "- 每一檔的理由、反方證據、失效條件與參考價位在「逐檔說明」（點標的名稱可以跳過去）。"
                 "推薦有沒有用，要看「過往判斷驗證」裡累積的結果。"]
@@ -260,7 +291,7 @@ def picks_section(fp: FactPack, scr: dict, picks: list[str] | None, judged: dict
         return out
     if picks is not None:
         why = scr.get("reason") or ("這次沒有篩出候選" if scr else "沒有開啟全市場篩選（settings 的 universe.enabled）")
-        return ["## 本週推薦", "", f"這次沒有推薦名單：{md(why)}", ""]
+        return ["## 本期推薦", "", f"這次沒有推薦名單：{md(why)}", ""]
     if not cands:
         if not scr:
             return []

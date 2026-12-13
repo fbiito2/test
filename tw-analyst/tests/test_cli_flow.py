@@ -7,8 +7,8 @@ import pytest
 
 from conftest import FakeFinMind, with_local
 from test_finmind_flow import DIVIDEND, REDUCTION, dividend
-from test_journal_e2e import (AS_OF, END, _argv, fake_ai, global_output_for, populate, populate_universe, result,
-                              stocks_output_for)
+from test_journal_e2e import (AS_OF, END, PICKS_HEADING, _argv, fake_ai, global_output_for, populate, populate_universe,
+                              result, stocks_output_for)
 from twanalyst import cli, store
 from twanalyst.synthesize import SynthesisError
 
@@ -87,7 +87,7 @@ def test_report_ranks_picks_and_records_every_role(cfg, monkeypatch, capsys):
     assert not [w for w in fp["warnings"] if "除權息資料沒有查成" in w]
 
     md = (cfg.reports_dir / "2026-12-09.md").read_text(encoding="utf-8")
-    assert "## 本週推薦（由高到低，共 10 檔）" in md and "## 沒有推薦的候選" in md
+    assert f"## {PICKS_HEADING}" in md and "## 沒有推薦的候選" in md
     assert "| [2330 台積電](#t-2330) | 1,000 | 90.00 |" in md and "| [3024 合成24](#t-3024) | 2,000 | 80.00 |" in md
     assert (cfg.reports_dir / "2026-12-09.html").exists()
 
@@ -176,7 +176,7 @@ def test_second_step_failure_keeps_the_first_step(cfg, monkeypatch, capsys):
     assert "**AI 彙整只完成一部分：** 第二步（逐檔評估）失敗：逾時" in md
     # 第一步的判斷照樣用上：全球情勢列出來，篩選也代入了因子展望；候選標明沒有經過逐檔評估
     assert "## 全球情勢" in md and "## 因子展望、產業傾向與新聞輿論" in md
-    assert "## 本週候選（程式篩選，共 20 檔，未經 AI 評估）" in md and "## 本週推薦" not in md and "## 逐檔說明" not in md
+    assert "## 本週候選（程式篩選，共 20 檔，未經 AI 評估）" in md and "## 本期推薦" not in md and "## 逐檔說明" not in md
     fp, output = stored(cfg, 1)
     assert fp["sections"]["screen"]["used_outlook"] and "macro" in fp["sections"]["screen"]["weights"]
     assert output["headline"] == "測試標題" and "targets" not in output and "picks" not in output

@@ -11,7 +11,8 @@
 
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -26,6 +27,10 @@ from twanalyst.validate import validate
 
 AS_OF = date(2026, 12, 9)
 END = "2026-12-08"
+# 推薦那一段的標題寫明判斷期間（2026-12-13 起）：從最後收盤日起算 4 週。之前叫「本週推薦（由高到低，共 10 檔）」，
+# 使用者看成只看這一週
+DUE = (date.fromisoformat(END) + timedelta(weeks=4)).isoformat()
+PICKS_HEADING = f"本期推薦：{END} 收盤起 4 週，到 {DUE}（由高到低，共 10 檔）"
 INDUSTRIES = ("甲產業", "乙產業", "丙產業", "丁產業")
 UNIVERSE_START = "2023-08-01"
 
@@ -458,7 +463,8 @@ def test_full_report_with_screen(db, cfg):
     # 依據在前、結論在後（2026-12-11 起）：全球情勢 → 市場關注度 → 推薦 → 持股；2026-12-13 起全球情勢後面多「各面向的判讀」
     assert headings(md)[:13] == [
         "一句話總結", "全球情勢", "各面向的判讀", "本週主要變化", "情境", "全球 → 台股 傳導路徑", "因子展望、產業傾向與新聞輿論",
-        "市場關注度（產業與題材）", "本週推薦（由高到低，共 10 檔）", "我的持股", "逐檔說明", "沒有推薦的候選", "篩選過程"]
+        "市場關注度（產業與題材）", PICKS_HEADING, "我的持股", "逐檔說明", "沒有推薦的候選", "篩選過程"]
+    assert DUE == "2027-01-05"
     # 各面向的判讀：七類各一列；財經有明確影響、而且對得到產業傾向與因子展望（＝進了篩選分數）
     dom = md.split("## 各面向的判讀")[1].split("## 本週主要變化")[0]
     rows = [line for line in dom.splitlines() if line.startswith("| **")]
@@ -469,7 +475,10 @@ def test_full_report_with_screen(db, cfg):
     assert "| 沒有明確影響（信心 0.30） | 測試：政治這一類看過了 |" in rows[1] and "| — |" in rows[1]
     assert "有明確影響 1 類（其中 1 類進了篩選分數）" in dom and not any("各面向判讀" in w for w in v.warnings)
     # 推薦表：照 AI 的推薦順序，名稱連到逐檔說明
-    table = md.split("## 本週推薦")[1].split("## 我的持股")[0]
+    table = md.split("## 本期推薦")[1].split("## 我的持股")[0]
+    # 表格下面再講一次判斷期間，並說明不是只看這一週、下一期會重疊
+    assert (f"- 判斷期間：機率是「從 {END} 收盤起算 4 週、到 {DUE}，還原報酬 > 0」的機率，不是只看這一週；期滿後自動驗證"
+            in table and "下一期週報會重新評估、另出一份名單，兩期的判斷期間會重疊。" in table)
     ranked = re.findall(r"^\| (\d+) \| \[(\d{4}) [^\]]*\]\(#t-(\d{4})\) \|", table, re.M)
     assert [(int(r), c) for r, c, _ in ranked] == list(enumerate(out["picks"], 1)) and all(c == a for _, c, a in ranked)
     first = next(line for line in table.splitlines() if line.startswith("| 1 |"))
@@ -534,7 +543,20 @@ def test_report_without_ai_lists_screened_candidates(db, cfg):
     assert headings(part)[:10] == ["一句話總結", "全球情勢", "各面向的判讀", "本週主要變化", "情境", "全球 → 台股 傳導路徑",
                                    "因子展望、產業傾向與新聞輿論", "市場關注度（產業與題材）",
                                    "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股"]
-    assert "## 因子展望、產業傾向與新聞輿論" in part and "## 逐檔說明" not in part and "## 本週推薦" not in part
+    assert "## 因子展望、產業傾向與新聞輿論" in part and "## 逐檔說明" not in part and "## 本期推薦" not in part
+
+
+def test_picks_heading_states_the_judging_period():
+    """「本週推薦」被看成只看這一週（使用者 2026-12-13：「是 12/12～12/18？」）：標題寫明從哪一天收盤起算、到哪一天。"""
+    from twanalyst.report import judge_span
+
+    fp = SimpleNamespace(horizon_weeks=4, targets=[{"code": "1101", "last_date": "2026-12-11"},
+                                                    {"code": "1102", "last_date": "2026-12-11"},
+                                                    {"code": "6108", "last_date": "2026-12-09"}, {"code": "9999"}])
+    # 起算日取最多檔共用的最後收盤日；期滿日＝起算日加 4 週；最後收盤日不同的另外列出來
+    assert judge_span(fp, ["1101", "1102", "6108", "9999"]) == ("2026-12-11", "2027-01-08", [("6108", "2026-12-09")])
+    assert judge_span(fp, ["1101", "1102"]) == ("2026-12-11", "2027-01-08", [])
+    assert judge_span(fp, ["9999"]) == (None, None, []) and judge_span(fp, []) == (None, None, [])
 
 
 def test_old_reports_keep_their_layout(db, cfg):
@@ -549,7 +571,7 @@ def test_old_reports_keep_their_layout(db, cfg):
     assert headings(md)[:6] == ["一句話總結", "全球情勢", "本週主要變化", "情境", "全球 → 台股 傳導路徑",
                                 "標的判斷（4 週後還原報酬 > 0 的機率）"]
     assert "## 觀察標的資料" in md and "| 2330 台積電 |" in md
-    assert "## 本週推薦" not in md and "## 我的持股" not in md and "## 逐檔資料" not in md and "身分" not in md
+    assert "## 本期推薦" not in md and "## 我的持股" not in md and "## 逐檔資料" not in md and "身分" not in md
 
 
 def test_score_and_track_record(conn):

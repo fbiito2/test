@@ -7,7 +7,8 @@ from html.parser import HTMLParser
 import pytest
 
 from conftest import FakeFinMind, with_local
-from test_journal_e2e import AS_OF, END, _argv, fake_ai, full_report, legacy_output_for, populate, populate_universe
+from test_journal_e2e import (AS_OF, END, PICKS_HEADING, _argv, fake_ai, full_report, legacy_output_for, populate,
+                              populate_universe)
 from twanalyst import attention, charts, cli, factpack, store, webpage
 from twanalyst.factpack import Fact, FactPack
 from twanalyst.prices import price_series
@@ -534,7 +535,7 @@ def test_cli_writes_html_and_render_rebuilds_it(cfg, monkeypatch, capsys):
     md_path.unlink()
     assert cli.main(_argv(cfg, "render")) == 0
     restored = md_path.read_text(encoding="utf-8")
-    assert "## 本週推薦（由高到低，共 10 檔）" in restored and "模型：m" in restored and "估計費用約 US$0.02" in restored
+    assert f"## {PICKS_HEADING}" in restored and "模型：m" in restored and "估計費用約 US$0.02" in restored
 
     # 事實包裡沒有走勢序列的報告（早期的版本）：從資料庫補，截到報告當時的最後日期，所以之後多收的資料不會進到圖裡
     c = store.connect(cfg.database)
