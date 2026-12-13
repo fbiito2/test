@@ -1,4 +1,5 @@
 """檢查 AI 輸出：事實編號存在、標的在清單內、機率合理、情境機率加總為 1、每檔都有反證與失效條件；
+七個面向（財經、政治、天災與氣候、疫情、輿論、流行、科學）是不是都有交代、引用的是不是那一類的事實；
 推薦是不是剛好那幾檔候選、持股的動作與價位代號是不是程式給的選項。
 錯誤（errors）會在報告中醒目標示；數字比對只產生警示（warnings），因為推論中的數字不一定逐字出現在事實裡。"""
 
@@ -7,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from twanalyst import domains
 from twanalyst import holdings as hold
 from twanalyst.factpack import FactPack
 from twanalyst.synthesize import GLOBAL_LINKS, GLOBAL_PREFIXES, MAX_STOCK_NEWS
@@ -22,7 +24,7 @@ MAX_TILTS = 6
 # AI 輸出裡寫給人看的文字欄位。其餘欄位是代號、列舉值、數字或事實編號，程式要拿去比對，不能改動
 TEXT_FIELDS = frozenset({"headline", "global_summary", "title", "detail", "taiwan_impact", "description", "triggers",
                          "driver", "channel", "reason", "data_gaps", "thesis", "point", "invalidation", "watch_next",
-                         "rationale", "portfolio_note", "sensitivity_notes"})
+                         "rationale", "portfolio_note", "sensitivity_notes", "observation", "path"})
 # 程式內部的英文名稱：小寫、用底線連接（例如 global_view、prob_up_4w、low_12w）
 _INTERNAL_NAME = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
 
@@ -225,6 +227,66 @@ def validate(output: dict, fp: FactPack, codes: list[str] | None = None) -> Vali
         check_numbers(where, s.get("reason", ""), s.get("fact_ids"))
     if len(stock_news) > MAX_STOCK_NEWS:
         v.warnings.append(f"新聞輿論列了 {len(stock_news)} 檔，超過要求的 {MAX_STOCK_NEWS} 檔")
+
+    # ---- 各面向的判讀（2026-12-13 起必填）：七類都要交代，而且引用的要是那一類的事實 ----
+    # 使用者要的是用全球的政治、氣候、輿論、流行、科學等各種因素判斷台股；沒有這一段檢查，AI 只挑財經的寫也不會被發現。
+    listed_by = {d["domain"]: [str(x) for x in d.get("fact_ids") or []] for d in fp.sections.get("domains") or []}
+    reads = output.get("domain_reads")
+    if listed_by and reads is None and output.get("scenarios"):
+        v.errors.append(f"沒有寫各面向的判讀（{'、'.join(domains.LABELS[k] for k in listed_by)} 各一筆）")
+    seen_d: set[str] = set()
+    for r in reads or []:
+        key = str(r.get("domain"))
+        where = f"各面向判讀「{domains.LABELS.get(key, key)}」"
+        if listed_by and key not in listed_by:
+            v.errors.append(f"{where}：不是清單裡的面向")
+            continue
+        if key in seen_d:
+            v.errors.append(f"{where}：重複出現")
+            continue
+        seen_d.add(key)
+        listed = listed_by.get(key, [])
+        read = r.get("read")
+        if read not in domains.READS:
+            v.errors.append(f"{where}：判讀必須是 {'、'.join(domains.READS)} 其中之一，收到 {read!r}")
+            continue
+        if read == "no_data":
+            if listed:
+                v.errors.append(f"{where}：這一類列了 {len(listed)} 筆事實，不能寫「沒有資料」")
+            continue
+        if not listed:
+            v.errors.append(f"{where}：這一類沒有列任何事實，只能寫「沒有資料」，收到「{domains.READ_LABELS[read]}」")
+            continue
+        if r.get("direction") not in domains.DIRECTIONS:
+            v.errors.append(f"{where}：方向必須是 {'、'.join(domains.DIRECTIONS)} 其中之一，收到 {r.get('direction')!r}")
+        if not _prob(r.get("confidence")):
+            v.errors.append(f"{where}：信心不在 0–1：{r.get('confidence')!r}")
+        fids = [str(f) for f in r.get("fact_ids") or []]
+        check_ids(where, fids)
+        if fids and not set(fids) & set(listed):
+            v.errors.append(f"{where}：沒有引用任何列給這一類的事實（這一類有 {len(listed)} 筆）")
+        outside = [f for f in fids if f in ids and f not in listed]
+        if outside and set(fids) & set(listed):
+            v.warnings.append(f"{where}：另外引用了不屬於這一類的事實 {outside}")
+        if not str(r.get("observation") or "").strip():
+            v.errors.append(f"{where}：沒有寫這一類看到什麼")
+        if not str(r.get("path") or "").strip():
+            v.errors.append(f"{where}：沒有寫怎麼傳到台股（沒有明確影響時要寫為什麼沒有）")
+        bad = [x for x in r.get("industries") or [] if industries and x not in industries]
+        if bad:
+            v.errors.append(f"{where}：不在產業清單裡的產業 {bad}")
+        bad = [x for x in r.get("factors") or [] if x not in factor_keys]
+        if bad:
+            v.errors.append(f"{where}：不在因子清單裡的因子 {bad}")
+        check_numbers(where, f"{r.get('observation', '')} {r.get('path', '')}", fids)
+        if read == "impact" and not domains.reached(r, output):
+            # 判讀說有影響，卻沒有反映在程式拿去算分數的兩張表裡：這一類等於沒有進篩選分數
+            v.warnings.append(f"{where}：判讀是有明確影響，但它列的產業與因子沒有出現在產業傾向或因子展望裡"
+                              "（這一類的判讀沒有進篩選分數），請看這一筆寫的原因")
+    if reads is not None and listed_by:
+        missing = [domains.LABELS[k] for k in listed_by if k not in seen_d]
+        if missing:
+            v.errors.append(f"各面向判讀少了：{'、'.join(missing)}")
 
     # ---- 推薦與沒推薦的候選 ----
     picks: list[str] = []

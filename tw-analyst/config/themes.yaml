@@ -6,17 +6,23 @@
 # - DOC API 是全文搜尋，沒有「只比對標題」的語法，所以標題沒提到主題的文章也會被算進去。
 # - 改 query 之後，每次收集會用新查詢覆蓋最近 3 個月；更早、已存在資料庫裡的天數仍是舊查詢的結果，前後不可直接比較。
 #
+# domain（選填）：這個主題屬於哪個面向——finance 財經（沒寫就是它）、politics 政治、climate 天災與氣候、epidemic 疫情、
+#   opinion 輿論、trends 流行、science 科學與技術。AI 要對七個面向各寫一筆判讀，只能引用那一類的事實（見 src/twanalyst/domains.py）。
+#
 # title_terms（選填）：報告列出的代表性標題，只留標題含任一詞的文章（不分大小寫、部分比對即可）。
 #   標題是原文語言，所以要列出各語言的寫法。只影響列出的標題，不影響熱度計數（計數由 GDELT 依 query 算）。
 themes:
   - key: ai_semis
     label: "AI 晶片與資料中心需求"
+    domain: finance
     query: '("AI chips" OR "AI servers" OR "data center" OR "AI capex")'
   - key: export_controls
     label: "晶片出口管制"
+    domain: politics
     query: '("export controls" OR "entity list" OR "chip ban")'
   - key: taiwan_strait
     label: "台海情勢"
+    domain: politics
     # 2026-12-10 實測最近 7 天（artlist，依日期排序）：原查詢式 Taiwan (...) 有 23 篇，依標題判斷 9 篇與台海無關
     # （福建天氣、冰箱產品文、貸款廣告、棒球等）；加 repeat2:"Taiwan" 後剩 18 篇，排除的 5 篇是天氣、
     # 同一份智庫報告 3 篇、日本部署飛彈，沒有排除標題明確與台海有關的文章。repeat3 當時被限流，沒有量到。
@@ -27,22 +33,74 @@ themes:
                   One-China, 一個中國, 一个中国]
   - key: us_tariffs
     label: "美國關稅"
+    domain: politics
     query: '(tariff OR tariffs) (Taiwan OR semiconductor OR semiconductors)'
   - key: fed_policy
     label: "聯準會利率政策"
+    domain: finance
     query: '"Federal Reserve" ("rate cut" OR "rate hike" OR "interest rates")'
   - key: china_economy
     label: "中國經濟"
+    domain: finance
     query: '("Chinese economy" OR "China economy" OR "China stimulus")'
   - key: global_recession
     label: "全球衰退疑慮"
+    domain: finance
     query: '(recession OR "economic slowdown")'
   - key: shipping
     label: "航運與運價"
+    domain: finance
     query: '("freight rates" OR "shipping rates" OR "container shipping")'
   - key: tsmc
     label: "台積電相關報導"
+    domain: finance
     query: 'TSMC'
   - key: tw_market_media
     label: "台灣媒體股市報導"
+    domain: opinion
     query: 'sourcecountry:taiwan (stocks OR "stock market" OR TAIEX)'
+
+  # ---- 2026-12-13 加入：不是財經的全球因素 ----
+  # 使用者：「我要的是由全球各情勢、政治、氣候、輿論、流行、科學等等全球的各項因數來判斷台灣股市」（不只財經）。
+  # 上面 10 個主題都是財經、貿易與半導體。下面是政治、天災與氣候、疫情、輿論與流行、科學。
+  # 查詢詞刻意取得寬：熱度看的是「占 GDELT 當天監測量的比例」和它自己之前比，不是絕對篇數。
+  - key: war_conflict
+    label: "戰爭與武裝衝突"
+    domain: politics
+    query: '(airstrike OR airstrikes OR ceasefire OR invasion OR "missile attack" OR "military offensive")'
+  - key: world_politics
+    label: "各國政治與選舉"
+    domain: politics
+    query: '(election OR parliament OR "prime minister" OR president) (resigns OR impeachment OR coalition OR "snap election" OR "no confidence")'
+  - key: us_politics
+    label: "美國政治與政策"
+    domain: politics
+    query: '("White House" OR Congress OR Senate) ("executive order" OR "government shutdown" OR "debt ceiling" OR veto OR impeachment)'
+  - key: sanctions
+    label: "制裁與外交衝突"
+    domain: politics
+    query: '(sanctions OR embargo OR "trade war" OR "diplomatic row" OR "recalls ambassador")'
+  - key: disasters
+    label: "天災與極端天氣"
+    domain: climate
+    query: '(earthquake OR typhoon OR hurricane OR flooding OR wildfire OR drought OR heatwave)'
+  - key: climate_energy
+    label: "氣候政策與電力供應"
+    domain: climate
+    query: '("climate change" OR "carbon tax" OR "net zero" OR "power shortage" OR blackout OR "nuclear power")'
+  - key: epidemic
+    label: "疫情與公共衛生"
+    domain: epidemic
+    query: '(outbreak OR pandemic OR epidemic OR "bird flu" OR "public health emergency")'
+  - key: social_unrest
+    label: "抗議、罷工與抵制（輿論）"
+    domain: opinion
+    query: '(protest OR protests OR strike OR riot OR boycott) (thousands OR nationwide OR workers OR union)'
+  - key: consumer_trends
+    label: "消費與流行"
+    domain: trends
+    query: '("goes viral" OR "viral trend" OR "sold out" OR "record sales" OR "box office record")'
+  - key: science_tech
+    label: "科學與技術突破"
+    domain: science
+    query: '("scientific breakthrough" OR "quantum computing" OR "nuclear fusion" OR "humanoid robot" OR "gene therapy")'

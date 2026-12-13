@@ -89,6 +89,32 @@ def is_routine(subject: str, patterns: Iterable[str]) -> bool:
     return any(p and p in subject for p in patterns)
 
 
+# 重大訊息的「說明」欄是一串編號欄位（1.事實發生日:… 2.公司名稱:… 5.傳播媒體名稱:… 6.報導內容:…）。
+# 摘錄給 AI 時略過只是表頭的欄位，以及內容是「無」「不適用」的欄位；其餘照原順序接起來。
+_BODY_FIELD = re.compile(r"(?:(?<=\s)|^)\d{1,2}[.、](?=[^\d\s])")
+_BODY_HEADER = ("事實發生日", "公司名稱", "與公司關係", "相互持股比例", "事實發生主體")
+_BODY_EMPTY = {"", "無", "不適用", "否", "是", "na", "n/a"}
+
+
+def announcement_note(body: str | None, n: int) -> str:
+    """公告「說明」欄的摘錄，最多 n 個字（n <= 0 就不摘）。2026-12-13 加入：AI 在 12-12 的週報列出
+    「公司澄清媒體報導，但沒有被澄清的報導內容」「受裁罰，但沒有原因」兩條資料缺口，這些內容其實就在說明欄裡。"""
+    text = " ".join(str(body or "").split())
+    if n <= 0 or not text:
+        return ""
+    parts = []
+    for field in _BODY_FIELD.split(text):
+        field = field.strip(" ；;")
+        if not field:
+            continue
+        m = re.match(r"([^:：]{1,30})[:：]\s*(.*)$", field, re.S)
+        label, content = (m.group(1).strip(), m.group(2).strip()) if m else ("", field)
+        if any(label.startswith(h) for h in _BODY_HEADER) or content.strip(" 。.").lower() in _BODY_EMPTY:
+            continue
+        parts.append(f"{label}：{content}" if label else content)
+    return _short("；".join(parts), n)
+
+
 def _since(as_of: date, days: int) -> date:
     return as_of - timedelta(days=days - 1)
 
@@ -160,9 +186,10 @@ def announcements_week(conn: Connection, cfg, as_of: date, codes: set[str]) -> d
     routine = [str(p) for p in (ncfg.get("routine_subjects") or DEFAULT_ROUTINE)]
     max_stocks = int(ncfg.get("announce_max_stocks", 50))
     per_stock = int(ncfg.get("announce_per_stock", 4))
+    body_chars = int(ncfg.get("announce_body_chars", 200))
     lo = _since(as_of, days).isoformat()
     rows = [dict(r) for r in conn.execute(
-        "SELECT code, name, ann_date, ann_time, subject FROM announcements WHERE ann_date>=? AND ann_date<=? "
+        "SELECT code, name, ann_date, ann_time, subject, body FROM announcements WHERE ann_date>=? AND ann_date<=? "
         "ORDER BY ann_date DESC, ann_time DESC", (lo, as_of.isoformat())).fetchall()]
     total = len(rows)
     dates = sorted({r["ann_date"] for r in rows})
@@ -186,7 +213,9 @@ def announcements_week(conn: Connection, cfg, as_of: date, codes: set[str]) -> d
             if same:
                 same["count"] += 1
             else:
-                items.append({**r, "count": 1})
+                # 只留摘錄（note），不把整段說明放進事實包（事實包會整份存進資料庫）
+                item = {k: v for k, v in r.items() if k != "body"}
+                items.append({**item, "count": 1, "note": announcement_note(r.get("body"), body_chars)})
         stocks.append({"code": c, "name": kept[c][0]["name"], "n": len(kept[c]), "items": items[:per_stock]})
     return {"days": days, "dates": dates, "n_all": total, "n_routine": n_routine, "first_ever": first_ever,
             "stocks": stocks}
@@ -284,10 +313,13 @@ def global_facts(conn: Connection, cfg, as_of: date, add) -> dict:
                 f"資料庫裡最早的發言日是 {aw['first_ever']}）；"
                 f"篩選名單與追蹤標的有非例行公告的 {len(aw['stocks'])} 檔（例行的法說會、自結損益與營收、資金貸與與背書保證等 "
                 f"{aw['n_routine']} 則不列）")
+        if any(r.get("note") for s in aw["stocks"] for r in s["items"]):
+            text += "。逐檔事實裡〔說明：…〕是公告「說明」欄的原文摘錄（例如被澄清的報導內容與公司的回應、受裁罰的原因）"
         aw["id"] = add("B", "announcement", text)
         for s in aw["stocks"]:
             items = "；".join(f"{r['ann_date'][5:]} {_short(r['subject'], subj_max)}"
-                             + (f"（{r['count']} 則）" if r.get("count", 1) > 1 else "") for r in s["items"])
+                             + (f"（{r['count']} 則）" if r.get("count", 1) > 1 else "")
+                             + (f"〔說明：{r['note']}〕" if r.get("note") else "") for r in s["items"])
             shown = sum(r.get("count", 1) for r in s["items"])
             more = f"（另有 {s['n'] - shown} 則未列）" if s["n"] > shown else ""
             s["id"] = add("B", "announcement",

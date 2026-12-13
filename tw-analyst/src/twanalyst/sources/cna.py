@@ -24,8 +24,10 @@ from twanalyst.sources import PartialFailure
 FEED_URL = "https://feeds.feedburner.com/rsscna/{feed}"
 HOST = "feeds.feedburner.com"
 THEME = "cna"   # articles 表的 theme 欄
-DEFAULT_FEEDS = ["finance", "technology", "intworld", "mainland", "politics"]
-FEED_LABELS = {"finance": "產經", "technology": "科技", "intworld": "國際", "mainland": "兩岸", "politics": "政治"}
+# lifehealth（生活醫藥：天氣、健康、疫情）是 2026-12-13 加的：使用者要氣候、疫情等不是財經的因素
+DEFAULT_FEEDS = ["finance", "technology", "intworld", "mainland", "politics", "lifehealth"]
+FEED_LABELS = {"finance": "產經", "technology": "科技", "intworld": "國際", "mainland": "兩岸", "politics": "政治",
+               "lifehealth": "生活醫藥"}
 
 
 def parse_feed(raw: bytes | str, feed: str, fetched_at: str) -> list[dict]:

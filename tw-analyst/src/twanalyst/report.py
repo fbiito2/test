@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from twanalyst import holdings as hold
-from twanalyst import attention, journal, progress, screen, weights
+from twanalyst import attention, domains, journal, progress, screen, weights
 from twanalyst.config import Config
 from twanalyst.factpack import FactPack, fval, num, pct, pp, sig
 from twanalyst.journal import label_for
@@ -24,6 +24,7 @@ DISPLAY_NAMES = {
     "last_date": "最後收盤日", "horizon_weeks": "預測期間", "previous_report": "上一份報告",
     "stocks_in_screen": "篩選名單檔數", "global_link": "全球情勢的影響", "attention_read": "市場關注度",
     "stock_news": "新聞輿論", "news_stocks": "可以表態的個股",
+    "domain_reads": "各面向的判讀", "no_clear_impact": "沒有明確影響", "no_data": "沒有資料",
 }
 
 
@@ -468,8 +469,63 @@ def attention_section(fp: FactPack) -> list[str]:
     return out
 
 
+def domain_section(output: dict, fp: FactPack) -> list[str]:
+    """各面向的判讀（2026-12-13 起）：財經、政治、天災與氣候、疫情、輿論、流行、科學各一筆，AI 寫的；
+    最後一欄「進篩選分數的地方」是程式比對的——這一類列的產業與因子，有沒有出現在產業傾向與因子展望裡。
+    改版前的報告沒有這張表，整段不出現。"""
+    reads = output.get("domain_reads")
+    if not reads:
+        return []
+    listed = {d["domain"]: d.get("fact_ids") or [] for d in fp.sections.get("domains") or []}
+    labels = {f["key"]: f.get("short") or f["label"] for f in fp.sections.get("factors", [])}
+    by = {str(r.get("domain")): r for r in reads}
+
+    def hit_text(h: dict) -> str:
+        if h["kind"] == "industry":
+            return f"產業傾向：{md(h['name'])}（{STANCE.get(h.get('stance'), md(h.get('stance')))}）"
+        return f"因子展望：{md(labels.get(h['name'], h['name']))}（{FACTOR_DIRECTION.get(h.get('direction'), md(h.get('direction')))}）"
+
+    rows, n_impact, n_scored, n_none, n_nodata = [], 0, 0, 0, 0
+    for key, label in domains.DOMAINS:
+        r, n = by.get(key), len(listed.get(key, []))
+        name = f"**{label}**（{n} 筆事實）" if n else f"**{label}**（沒有事實）"
+        if r is None:
+            rows.append([name, "（AI 沒有寫這一類）", "—", "—", "—", "—"])
+            continue
+        read = r.get("read")
+        if read == "no_data":
+            n_nodata += 1
+            rows.append([name, "沒有資料", "—", "—", "—", "—"])
+            continue
+        hits = domains.reached(r, output)
+        conf = f"信心 {prob_cell(r.get('confidence'))}"
+        if read == "impact":
+            n_impact += 1
+            n_scored += bool(hits)
+            way = domains.DIRECTION_LABELS.get(r.get("direction"), md(r.get("direction")))
+            verdict = f"有明確影響（{way}，{conf}）"
+            score = "；".join(hit_text(h) for h in hits) if hits else "**沒有**：這一類的判讀沒有進篩選分數"
+        else:
+            n_none += 1
+            verdict = f"{domains.READ_LABELS.get(read, md(read))}（{conf}）"
+            score = "；".join(hit_text(h) for h in hits) if hits else "—"
+        rows.append([name, verdict, md(r.get("observation")), md(r.get("path")), score, cite(r.get("fact_ids"))])
+    summary = f"七個面向裡：有明確影響 {n_impact} 類"
+    if n_impact:
+        summary += f"（其中 {n_scored} 類進了篩選分數）"
+    summary += f"、沒有明確影響 {n_none} 類、沒有資料 {n_nodata} 類。"
+    return ["## 各面向的判讀", "",
+            "AI 對七個面向各自的判讀：這一類這週看到什麼、怎麼傳到台股。每一筆只能引用那一類的事實；"
+            "七類都要交代，看過之後沒有明確影響就照實寫。" + summary, "",
+            table(["面向", "判讀", "看到什麼", "怎麼傳到台股", "進篩選分數的地方", "依據"], rows), "",
+            "- 「進篩選分數的地方」不是 AI 寫的，是程式比對的：這一類列的產業與因子，有沒有出現在後面的「產業傾向」與「因子展望」裡"
+            "（那兩張表才會換成篩選分數；因子要有方向才算，看不出方向的不算）。"
+            "判讀有明確影響卻沒有進分數的，會列在最後面的「警示」。", ""]
+
+
 def global_sections(output: dict, fp: FactPack) -> list[str]:
-    out = ["## 全球情勢", "", md(output.get("global_summary"), True), "", "## 本週主要變化", ""]
+    out = ["## 全球情勢", "", md(output.get("global_summary"), True), ""] + domain_section(output, fp)
+    out += ["## 本週主要變化", ""]
     for i, c in enumerate(output.get("top_changes") or [], 1):
         out += [f"### {i}. {md(c.get('title'))}", "", md(c.get("detail"), True) + " " + cite(c.get("fact_ids")), "",
                 f"**對台股的意義：** {md(c.get('taiwan_impact'))}", ""]
@@ -589,6 +645,30 @@ def taiwan_news_section(fp: FactPack) -> list[str]:
             out += [table(["標的", "標題提到的篇數", "[標的]文看多", "[標的]文看空", "之前每天平均", "事實"], rows), ""]
     out += ["- 中央社的標題只代表媒體報導了什麼；重大訊息是公司自己的公告（已排除法說會、自結損益、資金貸與等例行公告）；"
             "PTT 只計算標題的篇數，程式不讀內文、也不把標題交給 AI。三者都是 2026-12-11 才開始收集。", ""]
+    return out
+
+
+def world_section(fp: FactPack) -> list[str]:
+    """官方政策聲明（聯準會、中央銀行）與全球事件（地震、災害警報、疫情、科學）。全文很長的收合起來。"""
+    policy, events = fp.sections.get("policy") or [], fp.sections.get("world") or []
+    out: list[str] = []
+    if policy:
+        out += ["## 官方政策聲明", ""]
+        for p in policy:
+            f = fp.fact(p["id"])
+            line = f"- {md(f.text if f else '')} [{p['id']}](#fact-{p['id']})"
+            if p.get("long"):
+                out += [f"<details><summary>{md(p['title'])}（{p['date']} 發布）全文</summary>", "", line, "", "</details>", ""]
+            else:
+                out += [line, ""]
+        out += ["- 聯準會的聲明與預測取自 federalreserve.gov，中央銀行的決議取自 cbc.gov.tw 的新聞稿，都是原文、沒有經過改寫。", ""]
+    if events:
+        out += ["## 全球事件（天災、疫情、科學）", ""]
+        for e in events:
+            f = fp.fact(e["id"])
+            out += [f"- {md(f.text if f else '')} [{e['id']}](#fact-{e['id']})"]
+        out += ["", "- 這一段是已經發生的事件與數量的紀錄（USGS、GDACS、WHO、arXiv），不是預測；"
+                    "AI 在判斷情境、傳導與產業傾向時會一起考慮。2026-12-13 才開始收集。", ""]
     return out
 
 
@@ -885,6 +965,7 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
                          pct(r.get("pct_rank_3y"), 0, False), f"[{r['id']}](#fact-{r['id']})"])
     out += [table(["指標", "最新", "日期", "1週/月", "4週/年", "z", "3年百分位", "事實"], rows), ""]
     out += domestic_section(fp)
+    out += world_section(fp)
     out += taiwan_news_section(fp)
 
     out += ["## 全球新聞主題（GDELT）", ""]
@@ -892,6 +973,10 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
              num(n["tone_recent"], 2, True), num(n["tone_base"], 2, True), n["last_date"], f"[{n['id']}](#fact-{n['id']})"]
             for n in s.get("news", [])]
     out += [table(["主題", "近7天日均篇數", "熱度倍數", "z", "語氣", "前期語氣", "資料至", "事實"], rows), ""]
+    gaps = s.get("news_gaps")
+    if gaps:
+        f = fp.fact(gaps["id"])
+        out += [f"- **這份報告缺的全球新聞**：{md(f.text if f else '')} [{gaps['id']}](#fact-{gaps['id']})", ""]
     if s.get("headlines"):
         out += ["<details><summary>代表性標題</summary>", ""]
         out += [headline_line(h) for h in s["headlines"]]
@@ -986,7 +1071,15 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
             "- 上市櫃公司重大訊息：臺灣證券交易所、證券櫃檯買賣中心 OpenAPI",
             "- 國家發展委員會「景氣指標及燈號」（政府資料開放平台資料集 6099）",
             "- NOAA Climate Prediction Center, Oceanic Niño Index (ONI)",
-            "- PTT 批踢踢實業坊 Stock 板：只計算標題的篇數，不保存標題與內文"]
+            "- PTT 批踢踢實業坊 Stock 板：只計算標題的篇數，不保存標題與內文",
+            "- Federal Reserve Board：FOMC 聲明與經濟預測（federalreserve.gov，公有領域）",
+            "- 中央銀行新聞稿（cbc.gov.tw，政府資料開放授權條款－第 1 版）",
+            "- U.S. Geological Survey 地震目錄（earthquake.usgs.gov，公有領域）",
+            "- GDACS 全球災害警報與協調系統（© European Union，CC BY 4.0；資訊僅供參考）",
+            "- World Health Organization, Disease Outbreak News：只用標題（CC BY-NC-SA 3.0 IGO）",
+            "- arXiv API：只用各分類的論文篇數（中繼資料 CC0）。Thank you to arXiv for use of its open access interoperability.",
+            "- 政策不確定性與股市波動新聞指數：Baker, Bloom & Davis（policyuncertainty.com），經 FRED 取得；"
+            "消費者信心：University of Michigan，經 FRED 取得"]
     if any(st["source"] == "finmind" and st["last_ok"] for st in fp.source_status):
         out += ["- FinMind（僅供研究參考；原始資料不得轉散布）"]
     if cfg.s("ptt", "enabled", default=False):

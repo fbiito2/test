@@ -5,7 +5,7 @@ from __future__ import annotations
 from twanalyst import store, universe
 from twanalyst.context import Context
 from twanalyst.sources import PartialFailure, cna, fred, gdelt, gpr, mops, ndc, noaa, polymarket, ptt, tpex, twse
-from twanalyst.sources import finmind
+from twanalyst.sources import arxiv, cbc, fed, finmind, gdacs, usgs, who
 
 SOURCES = {
     "fred": fred.collect,
@@ -13,6 +13,13 @@ SOURCES = {
     "polymarket": polymarket.collect,
     "ndc": ndc.collect,            # 國發會景氣指標（月）
     "noaa": noaa.collect,          # 聖嬰指數 ONI（月）
+    # 2026-12-13 加入：官方政策聲明與全球事件（不是財經數字；事實在 world.py）
+    "fed": fed.collect,            # 聯準會 FOMC 聲明、利率預測、新聞稿標題（RSS 只有最新 15 則）
+    "cbc": cbc.collect,            # 中央銀行理監事會議決議與新聞稿標題
+    "usgs": usgs.collect,          # 地震：台灣周邊規模 5 以上、全球 6.5 以上
+    "gdacs": gdacs.collect,        # 全球災害警報（橘色以上）
+    "who": who.collect,            # WHO 疫情通報的標題
+    "arxiv": arxiv.collect,        # 幾個科學領域最近 7 天的預印本數量（每 3 秒 1 次請求）
     "twse": twse.collect,
     "tpex": tpex.collect,
     "mops": mops.collect,          # 上市櫃重大訊息（只給最近一天，要每天收）

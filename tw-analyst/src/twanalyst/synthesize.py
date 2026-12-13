@@ -12,6 +12,7 @@ import json
 import threading
 from dataclasses import dataclass, replace
 
+from twanalyst import domains
 from twanalyst import holdings as hold
 from twanalyst.config import Config
 
@@ -56,7 +57,34 @@ GLOBAL_RULES = """
     code 只能用 news_stocks 清單裡的代號；fact_ids 至少要有一筆 news_stocks 裡這檔的事實編號。
     標題只代表媒體報導了什麼；重大訊息是公司自己的公告（例如澄清媒體報導、處分資產、受主管機關裁罰）；
     PTT 篇數多只代表散戶討論熱度高，本身不是利多或利空，只能當作輔助。
-    程式會把「方向 × 信心」放進篩選分數（新聞輿論這一項）：信心給得越高，這檔的名次變動越大。"""
+    程式會把「方向 × 信心」放進篩選分數（新聞輿論這一項）：信心給得越高，這檔的名次變動越大。
+13. 判斷全球情勢不能只看財經數字。讀這份研究的人要的是：用全球的政治、氣候、輿論、流行、科學等各種因素來判斷台股。
+    事實包裡這幾類的事實在這些地方：
+    政治與政策——聯準會與中央銀行的官方聲明（M 開頭、標示「聯準會」「中央銀行」）、政策不確定性與地緣政治風險的指數（M）、
+      GDELT 的政治、衝突、制裁主題（N、H）、預測市場（P）；
+    天災與氣候——地震與災害警報（G 開頭）、聖嬰指數（M）、GDELT 的天災與氣候主題；
+    疫情——WHO 疫情通報（G）、傳染病新聞指數（M）、GDELT 的疫情主題；
+    輿論與流行——GDELT 各主題的新聞量與語氣（N）、消費與流行主題與社會抗議主題的標題（H）、PTT 篇數（R）；
+    科學與技術——GDELT 的科學主題（N、H）、arXiv 預印本數量（G）。
+    寫 top_changes、scenarios、transmission、factor_outlook 與 industry_tilts 之前，這幾類都要看過：
+    有明確的傳導路徑通到台股產業或因子的就寫進去並引用事實；看過之後沒有明確影響的，不要勉強找關聯。
+    G 開頭的事實是已經發生的事件或數量的紀錄，不是預測。
+    官方聲明是原文：判斷利率與匯率方向時以它為準，不要用新聞標題的轉述取代它。
+    「[GDELT] 收集狀況」那一筆列出哪些主題沒有資料或資料舊：那是收集的問題，不代表沒有事；
+    判斷會受它影響的地方要降低信心，並把缺的寫進 data_gaps。
+14. domain_reads：domains 清單把事實分成七個面向（財經、政治、天災與氣候、疫情、輿論、流行、科學與技術）。
+    每個面向各寫一筆，一類都不能少；先寫這張表，再寫情境、傳導路徑、因子展望與產業傾向。
+    每一筆先讀 domains 裡列給那一類的事實（fact_ids），再判斷 read：
+    impact＝對未來幾週的台股有明確的影響；no_clear_impact＝看過了，沒有明確的影響；no_data＝那一類沒有列任何事實。
+    observation 寫這一類這週看到什麼；path 寫它經由哪些因子或產業傳到台股、方向是什麼——
+    選 no_clear_impact 時，path 寫為什麼判斷沒有影響（例如事件離台灣的供應鏈很遠、新聞量和平常差不多）。
+    fact_ids 只能引用列給那一類的事實，至少一筆。清單是空的那一類選 no_data：observation 與 path 留空字串、
+    direction 填 none、confidence 填 0、其他陣列留空。有列事實的那一類不可以選 no_data。
+    industries 與 factors 填這一類影響到的產業與因子，沒有就留空陣列。
+    這張表是給讀報告的人看每個面向怎麼推導的。選 impact 的那一類，它的影響應該也出現在 factor_outlook 或 industry_tilts 裡
+    （程式會比對這一筆列的產業與因子有沒有出現在那兩張表，沒有的話報告會標示「沒有進篩選分數」）；
+    判斷有影響、但不適合放進那兩張表時（例如影響太間接、信心太低、受影響的產業不在清單裡），在 path 說明原因。
+    不要為了每一類都有影響而勉強找關聯：照實寫 no_clear_impact 比硬湊一條傳導路徑有用。"""
 
 STOCK_RULES = """
 這一步的工作：「上一步的全球判斷」是你上一步對全球情勢的判斷，程式已經依它從全市場篩出候選（candidates）。
@@ -77,7 +105,7 @@ STOCK_RULES = """
    每筆也都必須寫下面兩項，各一到兩句，這是讀報告的人判斷推薦與持股的主要依據：
    global_link：上一步的全球判斷（情境、傳導路徑、因子展望、產業傾向）經由什麼途徑影響這檔。
      direction 從 positive（有利）、negative（不利）、mixed（有利有弊）、weak（關聯很弱）選一個；
-     關聯很弱就選 weak 並說明為什麼，不要勉強找關聯。fact_ids 至少要有一筆全球或大盤的事實（M、N、H、P、T、F 開頭）。
+     關聯很弱就選 weak 並說明為什麼，不要勉強找關聯。fact_ids 至少要有一筆全球或大盤的事實（M、G、N、H、P、T、F 開頭）。
      寫到這檔自己的因子敏感度或曝險檢驗（例如經檢驗顯著、t 值、R²、同週報酬平均差）時，那些數字在這檔的 K 或 X 事實裡：
      fact_ids 也要列出那筆 K 或 X 事實，不要只引用全球事實。
    attention_read：這檔與它所屬產業或題材的市場關注度狀態，以及它對這個判斷代表什麼
@@ -108,8 +136,8 @@ SYSTEM_GLOBAL = COMMON_RULES + "\n" + GLOBAL_RULES
 
 # 逐檔的「全球情勢的影響」方向（global_link.direction）
 GLOBAL_LINKS = ("positive", "negative", "mixed", "weak")
-# global_link 必須引用的事實前綴：總經與風險、新聞主題、新聞標題、預測市場、大盤、因子
-GLOBAL_PREFIXES = ("M", "N", "H", "P", "T", "F")
+# global_link 必須引用的事實前綴：總經與風險與官方聲明、全球事件、新聞主題、新聞標題、預測市場、大盤、因子
+GLOBAL_PREFIXES = ("M", "G", "N", "H", "P", "T", "F")
 SYSTEM_STOCKS = COMMON_RULES + "\n" + STOCK_RULES
 
 
@@ -137,11 +165,34 @@ def _conf() -> dict:
 MAX_STOCK_NEWS = 15
 
 
-def global_schema(factor_keys: list[str], industries: list[str], news_codes: list[str] | None = None) -> dict:
+def global_schema(factor_keys: list[str], industries: list[str], news_codes: list[str] | None = None,
+                  domain_keys: list[str] | None = None) -> dict:
     props = {
         "headline": {"type": "string", "description": "一句話總結本週最重要的變化與對台股的意義"},
         "global_summary": {"type": "string",
                            "description": "全球經濟、金融與地緣情勢摘要（3 到 6 句），事實性陳述以括號附事實編號，例如（M3）"},
+    }
+    if domain_keys:
+        # 各面向的判讀（2026-12-13 起）：放在最前面，先把七類逐一看過，再寫後面的情境、傳導與三張表
+        props["domain_reads"] = {
+            "type": "array", "description": "domains 清單裡的每個面向各一筆，順序照清單，一類都不能少",
+            "items": _obj({"domain": _enum(domain_keys),
+                           "read": {"type": "string", "enum": list(domains.READS),
+                                    "description": "impact＝對未來幾週的台股有明確影響；no_clear_impact＝看過了，沒有明確影響；"
+                                                   "no_data＝這一類沒有列任何事實"},
+                           "observation": {"type": "string", "description": "這一類這週看到什麼（一到三句，照事實寫）"},
+                           "path": {"type": "string",
+                                    "description": "怎麼傳到台股：經由哪些因子或產業、方向是什麼；沒有明確影響時寫為什麼判斷沒有"},
+                           "direction": {"type": "string", "enum": list(domains.DIRECTIONS),
+                                         "description": "對台股整體的方向；沒有明確影響或沒有資料填 none"},
+                           "confidence": _conf(),
+                           "industries": {"type": "array", "items": _enum(industries),
+                                          "description": "這一類影響到的產業（只能用 industries 清單裡的名稱）；沒有就留空陣列"},
+                           "factors": {"type": "array", "items": _enum(factor_keys),
+                                       "description": "這一類影響到的因子代號（只能用 factors 清單裡的）；沒有就留空陣列"},
+                           "fact_ids": {"type": "array", "items": {"type": "string"},
+                                        "description": "只能引用 domains 清單裡列給這一類的事實編號，至少一筆；沒有資料時留空陣列"}})}
+    props |= {
         "top_changes": {"type": "array", "description": "本週最重要的 3 到 5 個變化，依重要性排序",
                         "items": _obj({"title": {"type": "string"}, "detail": {"type": "string"},
                                        "taiwan_impact": {"type": "string", "description": "對台股的可能影響與傳導路徑"},
@@ -206,7 +257,7 @@ def stocks_schema(candidates: list[str], held: list[str], watch: list[str]) -> d
                                             "point": {"type": "string",
                                                       "description": "一到兩句：上一步的全球判斷經由什麼途徑影響這檔"},
                                             "fact_ids": _ids()},
-                                           "全球情勢對這檔的影響；fact_ids 至少一筆 M、N、H、P、T、F 開頭的事實，"
+                                           "全球情勢對這檔的影響；fact_ids 至少一筆 M、G、N、H、P、T、F 開頭的事實，"
                                            "寫到這檔的敏感度或曝險檢驗時也要列出那筆 K 或 X 事實"),
                        "attention_read": _obj({"point": {"type": "string",
                                                          "description": "一到兩句：關注度狀態，以及它對這個判斷代表什麼"},
@@ -416,8 +467,9 @@ def synthesize_global(prompt: dict, cfg: Config, client=None) -> SynthesisResult
     factors = [f["factor"] for f in prompt.get("factors") or []]
     industries = [i["industry"] for i in prompt.get("industries") or []]
     news_codes = [s["code"] for s in prompt.get("news_stocks") or []]
-    return request(SYSTEM_GLOBAL, user_message(prompt, "global"), global_schema(factors, industries, news_codes),
-                   cfg, client)
+    domain_keys = [d["domain"] for d in prompt.get("domains") or []]
+    return request(SYSTEM_GLOBAL, user_message(prompt, "global"),
+                   global_schema(factors, industries, news_codes, domain_keys), cfg, client)
 
 
 def synthesize_stocks(prompt: dict, cfg: Config, client=None) -> SynthesisResult:

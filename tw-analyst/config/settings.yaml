@@ -35,14 +35,18 @@ gdelt:
   artlist_timespan: "7d"
   artlist_max: 20             # 每個主題每次收集幾篇標題（同一個請求，多抓不會多花請求次數）
   headlines_per_theme: 8      # 報告與事實包每個主題最多列幾篇（依 themes.yaml 的 title_terms 篩選後）
-  max_retries: 2              # 每個請求遇到 429／無回應時最多重試幾次
   # 2026-12-11 實測：TCP 連線 0.2 秒，但 TLS 交握每次要 9.5～9.7 秒，而 HTTPS 的交握算在連線逾時裡，
   # 原本所有來源共用的 10 秒幾乎每次都逾時（NAS 與筆電都一樣）。
   connect_timeout: 30
   read_timeout: 120
-  # 同一天實測：兩個請求隔約 19 秒仍收到 429，GDELT 的限流不只「每 5 秒 1 次」；被限流或沒回應時等久一點再重試
-  retry_wait_seconds: 30      # 第 1 次重試等 30 秒、第 2 次 60 秒
-  stop_after_throttled_themes: 2  # 連續這麼多個主題被限流就停止本次 GDELT 收集（0 = 不停止）
+  # 這個 API 沒有金鑰或 token，大部分請求會被回 429（2026-12-13 實測 12 個只過 2 個；隔 6、30、60 秒再試都一樣會被擋，
+  # 隔了十幾個小時的第一個請求也被擋）。2026-12-13 之前每次都從第一個主題收起、連續 2 個主題被擋就停，
+  # 所以 10 個主題裡 7 個從來沒收到資料。現在：每個（主題 × 新聞量／標題／語氣）是一個請求，每次從最久沒更新的收起，
+  # 每個請求只試一次，被擋的排到最後面等一下再試，一直試到 max_minutes；當天收過的不重收。
+  max_retries: 0              # 同一個請求原地重試幾次（0＝不原地重試，交給上面的輪流再試）
+  retry_wait_seconds: 15      # 被擋之後等幾秒再送下一個請求
+  max_minutes: 20             # 每次收集最多試幾分鐘（0＝不限）
+  stop_after_failures: 12     # 連續這麼多次被擋或沒回應就停止這次收集（0＝不停）
 
 finmind:
   token_env: FINMIND_TOKEN    # 從環境變數讀 token。選用：沒設定也能收集（官方上限每小時 300 次；註冊後帶 token 是 600 次）
@@ -111,7 +115,8 @@ ptt:
 # 只涵蓋約 4.7 小時），所以排程每 2 小時收一次。
 # 使用規範（2026-12-11 讀過）：個人、非商業使用，註明出處；只存標題、導言與連結，不存全文。
 cna:
-  feeds: [finance, technology, intworld, mainland, politics]   # 產經、科技、國際、兩岸、政治
+  # 產經、科技、國際、兩岸、政治、生活醫藥（天氣、健康、疫情；2026-12-13 加入）
+  feeds: [finance, technology, intworld, mainland, politics, lifehealth]
   min_interval_seconds: 2
 
 # 新聞輿論事實（交給 AI 判斷個股的新聞輿論影響，結果進篩選分數的 news 一項）
@@ -119,11 +124,27 @@ news:
   days: 7                     # 看最近幾天
   cna_per_stock: 3            # 提到同一檔股票的中央社標題最多給幾則
   cna_max_stock_headlines: 60 # 提到股票的標題最多給幾則
-  cna_max_theme_headlines: 50 # 沒提到股票、但和下面關鍵詞有關的標題最多給幾則
+  cna_max_theme_headlines: 80 # 沒提到股票、但和下面關鍵詞有關的標題最多給幾則（2026-12-13 從 50 調到 80：關鍵詞加了第二段）
   # 單獨的「AI」太廣（2026-12-11 實測：一天裡大半是 AI 資安、監管、應用的國際新聞，和台股供應鏈無關），改用「伺服器」
+  # 第二段是 2026-12-13 加的，不是財經的：政治與衝突、天災與氣候、疫情、輿論與流行、科學與技術
   cna_terms: ["關稅", "美中", "中美", "川普", "晶片", "半導體", "伺服器", "輝達", "出口", "外銷訂單", "央行", "升息", "降息",
               "利率", "通膨", "新台幣", "匯率", "台股", "美股", "油價", "景氣", "經濟成長", "軍演", "共軍", "地震", "颱風",
-              "停電", "缺電", "聖嬰"]
+              "停電", "缺電", "聖嬰",
+              "大選", "選舉", "罷免", "內閣", "制裁", "停火", "戰爭", "空襲", "飛彈", "封鎖",
+              "洪水", "水災", "乾旱", "寒流", "熱浪", "野火", "海嘯", "限電", "核電", "碳費", "氣候",
+              "疫情", "流感", "禽流感", "病毒", "世衛",
+              "罷工", "抗議", "抵制", "民調", "爆紅", "熱賣", "搶購", "票房",
+              "量子", "核融合", "機器人", "衛星", "太空", "新藥", "突破"]
+  # 關鍵詞屬於哪個面向（「各面向判讀」用，見 src/twanalyst/domains.py）。沒列到的關鍵詞算財經（finance）。
+  cna_term_domains:
+    politics: ["關稅", "美中", "中美", "川普", "軍演", "共軍", "大選", "選舉", "罷免", "內閣", "制裁", "停火", "戰爭", "空襲",
+               "飛彈", "封鎖"]
+    climate: ["地震", "颱風", "停電", "缺電", "聖嬰", "洪水", "水災", "乾旱", "寒流", "熱浪", "野火", "海嘯", "限電", "核電",
+              "碳費", "氣候"]
+    epidemic: ["疫情", "流感", "禽流感", "病毒", "世衛"]
+    opinion: ["罷工", "抗議", "抵制", "民調"]
+    trends: ["爆紅", "熱賣", "搶購", "票房"]
+    science: ["量子", "核融合", "機器人", "衛星", "太空", "新藥", "突破"]
   announce_max_stocks: 50     # 重大訊息：最多列幾檔（非例行公告多的優先）
   announce_per_stock: 4       # 每檔最多列幾則
   announce_subject_chars: 80
@@ -173,6 +194,45 @@ news:
     騰雲: []
     青雲: []
 
+# 官方政策聲明與全球事件（2026-12-13 加入；使用者要的是用全球的政治、氣候、輿論、流行、科學等各種因素判斷台股，不只財經）。
+# 每個來源的重用規定寫在 src/twanalyst/sources/ 底下各自的檔案開頭。事實在 src/twanalyst/world.py。
+fed:                          # 聯準會：FOMC 聲明全文、利率預測中位數、其他新聞稿標題（公有領域）
+  enabled: true
+  min_interval_seconds: 2
+cbc:                          # 中央銀行：理監事會議決議全文、其他新聞稿標題（政府資料開放授權）
+  enabled: true
+  min_interval_seconds: 2
+  keep_days: 200              # 只存最近幾天的新聞稿（RSS 一次給 500 則）
+usgs:                         # 美國地質調查所地震目錄（公有領域）
+  enabled: true
+  min_interval_seconds: 2
+  days: 30                    # 看最近幾天
+  taiwan_box: [20.0, 27.0, 118.0, 124.5]   # 台灣周邊：南界、北界緯度，西界、東界經度
+  taiwan_min_magnitude: 5.0
+  global_min_magnitude: 6.5
+gdacs:                        # 全球災害警報與協調系統（CC BY 4.0）
+  enabled: true
+  min_interval_seconds: 2
+  min_level: orange           # 只存橘色與紅色警報（綠色的一次有一兩百則，大多是野火）
+who:                          # 世界衛生組織疫情通報：只存標題（CC BY-NC-SA 3.0 IGO）
+  enabled: true
+  min_interval_seconds: 2
+  fetch: 20
+  keep_days: 120
+arxiv:                        # 預印本數量：只取筆數，不存標題與摘要（中繼資料 CC0；每 3 秒最多 1 次請求）
+  enabled: true
+  min_interval_seconds: 3.2
+  categories: {cs.AI: "人工智慧", cs.RO: "機器人", quant-ph: "量子物理", cond-mat.supr-con: "超導",
+               physics.plasm-ph: "電漿與核融合"}
+world:                        # 上面這些來源寫成事實時的範圍
+  fed_title_days: 30
+  fed_titles: 6
+  cbc_title_days: 14
+  cbc_titles: 10
+  who_days: 30
+
+# 2026-12-13 查到：在台灣的網路上，DNS 會把 gamma-api.polymarket.com 導到封鎖頁（憑證是 rpz10-landing，台灣的 DNS RPZ），
+# 所以搬到家裡的 NAS 之後（12-10 起）幾乎收不到。這是刻意的封鎖，程式不繞過；收不到時「資料狀態」會寫明原因。
 polymarket:
   queries: ["taiwan", "fed rate", "tariff", "recession", "semiconductor"]
   pinned_event_slugs: []      # 想固定追蹤的事件 slug（網址 polymarket.com/event/<slug>）
@@ -181,6 +241,8 @@ polymarket:
   max_markets_per_event: 2    # 多選項事件（例如「降息幾次」）只留成交量最大的幾個，並略過機率 < 1% 的選項
 
 # FRED 序列（daily：看週/月變化；monthly：看最新一期與年增）
+# domain（選填）：這個序列屬於哪個面向（「各面向判讀」用）——finance 財經（沒寫就是它）、politics 政治、climate 天災與氣候、
+# epidemic 疫情、opinion 輿論、trends 流行、science 科學與技術。
 fred_series:
   - {id: DGS10,        label: "美國10年期公債殖利率", unit: "%",        transform: diff, freq: daily}
   - {id: DGS2,         label: "美國2年期公債殖利率",  unit: "%",        transform: diff, freq: daily}
@@ -191,11 +253,20 @@ fred_series:
   - {id: DCOILBRENTEU, label: "布蘭特原油價格",       unit: "美元/桶",  transform: pct,  freq: daily}
   - {id: DTWEXBGS,     label: "美元廣義貿易加權指數", unit: "指數",     transform: pct,  freq: daily}
   - {id: DEXTAUS,      label: "美元兌新台幣（台幣/美元）", unit: "TWD", transform: pct, freq: daily}
-  - {id: USEPUINDXD,   label: "美國經濟政策不確定性（7日平均）", unit: "指數", transform: diff, freq: daily, smooth_days: 7}
+  - {id: USEPUINDXD,   label: "美國經濟政策不確定性（7日平均）", unit: "指數", transform: diff, freq: daily, smooth_days: 7, domain: politics}
   - {id: CPIAUCSL,     label: "美國 CPI（季調）",     unit: "指數",     transform: pct,  freq: monthly}
   - {id: UNRATE,       label: "美國失業率",           unit: "%",        transform: diff, freq: monthly}
   - {id: PAYEMS,       label: "美國非農就業人數",     unit: "千人",     transform: diff, freq: monthly}
   - {id: INDPRO,       label: "美國工業生產指數",     unit: "指數",     transform: pct,  freq: monthly}
+  # 2026-12-13 加入：不是財經價格的指數（使用者要用政治、疫情、民心等全球因素判斷，不只財經）。
+  # 「股市波動新聞指數」（Equity Market Volatility Tracker）＝美國報紙談股市波動的文章裡，提到這個類別的比例換算成的指數。
+  # 月指數記在當月 1 日、下個月才公布（2026-12-13 看到的最新一期是 11 月；消費者信心在 FRED 上再晚一個月，最新是 10 月）。
+  - {id: GEPUCURRENT,        label: "全球經濟政策不確定性指數",             unit: "指數", transform: diff, freq: monthly, domain: politics}
+  - {id: EMVTRADEPOLEMV,     label: "股市波動新聞指數：貿易政策",           unit: "指數", transform: diff, freq: monthly, domain: politics}
+  - {id: EMVNATSEC,          label: "股市波動新聞指數：國家安全政策",       unit: "指數", transform: diff, freq: monthly, domain: politics}
+  - {id: EMVELECTGOVRN,      label: "股市波動新聞指數：選舉與政治治理",     unit: "指數", transform: diff, freq: monthly, domain: politics}
+  - {id: INFECTDISEMVTRACKD, label: "股市波動新聞指數：傳染病（7日平均）", unit: "指數", transform: diff, freq: daily, smooth_days: 7, domain: epidemic}
+  - {id: UMCSENT,            label: "美國密西根大學消費者信心",             unit: "指數", transform: diff, freq: monthly, domain: opinion}
 
 # 常駐排程（twanalyst schedule 使用，例如在 NAS 的容器裡；用系統排程就不必理會）。
 # 時間是台北時間；days 用 mon tue wed thu fri sat sun，可寫範圍 mon-fri 或逗號分隔；args 是 twanalyst 的參數。
@@ -206,11 +277,18 @@ fred_series:
 # 重大訊息的開放資料只給最近一個發言日，櫃買會落後一兩天）、PTT（每天兩次）。同一時間到的工作依這裡的順序一個接一個跑。
 # job_timeout_minutes：每個工作最多跑幾分鐘，超過就中止、排程繼續（2026-12-12 起；週報用 max 思考時一份可能要半小時以上，
 # 卡住的話後面的收集與備份會一直被擋住）。0＝不限。
+# 2026-12-13：GDELT 從 collect（平日兩次）拿出來，自己每 2 小時收一次、每次最多 20 分鐘（見上面 gdelt 的說明：
+# 大部分請求會被限流，要多試幾輪才收得齊）；另外加了 world（官方聲明與全球事件，每天兩次）。
+# 週六 09:00 週報和 GDELT 同時到：週報排前面先跑（週報自己的 --collect 也會收 GDELT）。
 job_timeout_minutes: 180
 schedule:
-  - {name: collect, days: mon-fri, times: ["08:00", "20:00"], args: [collect, --only, "twse,tpex,gdelt"], run_at_start: true}
+  - {name: collect, days: mon-fri, times: ["08:00", "20:00"], args: [collect, --only, "twse,tpex"], run_at_start: true}
   - {name: news,    days: mon-sun, times: ["00:00", "02:00", "04:00", "06:00", "08:00", "10:00", "12:00", "14:00", "16:00",
                                            "18:00", "20:00", "22:00"], args: [collect, --only, "cna,mops"], run_at_start: true}
+  - {name: world,   days: mon-sun, times: ["07:30", "19:30"],
+     args: [collect, --only, "fed,cbc,usgs,gdacs,who,arxiv"], run_at_start: true}
   - {name: ptt,     days: mon-sun, times: ["08:30", "20:30"], args: [collect, --only, ptt]}
   - {name: report,  days: sat,     times: ["09:00"],          args: [report, --collect]}
+  - {name: gdelt,   days: mon-sun, times: ["01:00", "03:00", "05:00", "07:00", "09:00", "11:00", "13:00", "15:00", "17:00",
+                                           "19:00", "21:00", "23:00"], args: [collect, --only, gdelt], run_at_start: true}
   - {name: backup,  days: sun,     times: ["06:00"],          args: [backup]}   # 備份到 data/backups/，保留最新 8 個

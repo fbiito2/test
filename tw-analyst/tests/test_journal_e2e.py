@@ -38,6 +38,10 @@ def walk(rng, n, start, vol, drift=0.0):
     return start * np.cumprod(1 + rng.normal(drift, vol, n))
 
 
+# 2026-12-13 加進 settings.yaml 的 FRED 新聞指數：合成資料另外產生（見 populate 的最後），原本的合成資料維持原樣
+NEWS_INDEXES = {"GEPUCURRENT", "EMVTRADEPOLEMV", "EMVNATSEC", "EMVELECTGOVRN", "INFECTDISEMVTRACKD", "UMCSENT"}
+
+
 def populate(conn, cfg) -> None:
     rng = np.random.default_rng(7)
     days = pd.bdate_range("2022-01-03", END)
@@ -50,7 +54,7 @@ def populate(conn, cfg) -> None:
     put("fred", "NASDAQCOM", nasdaq)
     months = pd.date_range("2022-01-01", "2026-10-01", freq="MS")
     for fs in cfg.fred_series:
-        if fs.id == "NASDAQCOM":
+        if fs.id == "NASDAQCOM" or fs.id in NEWS_INDEXES:
             continue
         if fs.freq == "daily":
             put("fred", fs.id, walk(rng, n, 50, 0.005))
@@ -105,6 +109,17 @@ def populate(conn, cfg) -> None:
     for sid, start in (("score", 25.0), ("leading_cyc", 100.0), ("coincident_cyc", 100.0), ("export_orders", 50.0)):
         put("ndc", sid, start + np.cumsum(mrng.normal(0, 1.5, len(mdays))), mdays)
     put("noaa", "ONI", np.cumsum(mrng.normal(0, 0.3, len(mdays))), mdays)
+
+    # 2026-12-13 加的新聞指數（政策不確定性、貿易政策、選舉、傳染病、消費者信心）：也用另一個亂數產生器。
+    # 月指數每個月要不一樣——上面那種每個序列都相同的直線，拿來當因子會完全共線、迴歸算不出來。
+    wrng = np.random.default_rng(17)
+    wmonths = pd.date_range("2019-01-01", "2026-11-01", freq="MS")   # 月指數記在當月 1 日，最新一期是上個月
+    for fs in cfg.fred_series:
+        if fs.id in NEWS_INDEXES:
+            if fs.freq == "daily":
+                put("fred", fs.id, 10 + np.abs(np.cumsum(wrng.normal(0, 0.5, n))))
+            else:
+                put("fred", fs.id, 100 + np.cumsum(wrng.normal(0, 3.0, len(wmonths))), wmonths)
 
     # 台灣新聞輿論：中央社標題、重大訊息、PTT 篇數都只提到固定追蹤的台積電（它不會進候選，候選名單不受影響）
     store.upsert_articles(conn, [{"theme": "cna", "url": "https://www.cna.com.tw/news/afe/202612080001.aspx",
@@ -203,6 +218,26 @@ def global_output_for(prompt: dict) -> dict:
         s = prompt["news_stocks"][0]
         out["stock_news"] = [{"code": s["code"], "stance": "favor", "confidence": 0.5, "reason": "測試：新聞有利",
                               "fact_ids": s["fact_ids"][:1]}]
+    if prompt.get("domains"):
+        # 各面向的判讀（2026-12-13 起必填）：財經有明確影響（經由那斯達克與第一個產業，和上面兩張表一致），
+        # 其他有事實的面向寫「沒有明確影響」，沒有事實的寫「沒有資料」
+        has_nasdaq = any(f["factor"] == "nasdaq" for f in prompt["factors"])
+        out["domain_reads"] = []
+        for d in prompt["domains"]:
+            if not d["fact_ids"]:
+                out["domain_reads"].append({"domain": d["domain"], "read": "no_data", "observation": "", "path": "",
+                                            "direction": "none", "confidence": 0, "industries": [], "factors": [],
+                                            "fact_ids": []})
+            elif d["domain"] == "finance" and (industries or has_nasdaq):
+                out["domain_reads"].append({"domain": "finance", "read": "impact", "observation": "測試：財經面的變化",
+                                            "path": "測試：經由美國科技股傳到台股", "direction": "positive",
+                                            "confidence": 0.6, "industries": industries[:1],
+                                            "factors": ["nasdaq"] if has_nasdaq else [], "fact_ids": d["fact_ids"][:1]})
+            else:
+                out["domain_reads"].append({"domain": d["domain"], "read": "no_clear_impact",
+                                            "observation": f"測試：{d['label']}這一類看過了", "path": "測試：和台股的關聯不明確",
+                                            "direction": "none", "confidence": 0.3, "industries": [], "factors": [],
+                                            "fact_ids": d["fact_ids"][:1]})
     return out
 
 
@@ -420,10 +455,19 @@ def test_full_report_with_screen(db, cfg):
     assert v.ok, v.errors
     assert v.valid_codes == set(out["picks"]) | set(cfg.target_codes()) and v.valid_passed == set(scr["candidates"][10:])
     md = render(cfg, fp, out, None, v, dry_run=False)
-    # 依據在前、結論在後（2026-12-11 起）：全球情勢 → 市場關注度 → 推薦 → 持股
-    assert headings(md)[:12] == [
-        "一句話總結", "全球情勢", "本週主要變化", "情境", "全球 → 台股 傳導路徑", "因子展望、產業傾向與新聞輿論",
+    # 依據在前、結論在後（2026-12-11 起）：全球情勢 → 市場關注度 → 推薦 → 持股；2026-12-13 起全球情勢後面多「各面向的判讀」
+    assert headings(md)[:13] == [
+        "一句話總結", "全球情勢", "各面向的判讀", "本週主要變化", "情境", "全球 → 台股 傳導路徑", "因子展望、產業傾向與新聞輿論",
         "市場關注度（產業與題材）", "本週推薦（由高到低，共 10 檔）", "我的持股", "逐檔說明", "沒有推薦的候選", "篩選過程"]
+    # 各面向的判讀：七類各一列；財經有明確影響、而且對得到產業傾向與因子展望（＝進了篩選分數）
+    dom = md.split("## 各面向的判讀")[1].split("## 本週主要變化")[0]
+    rows = [line for line in dom.splitlines() if line.startswith("| **")]
+    assert [r.split("**")[1] for r in rows] == ["財經", "政治", "天災與氣候", "疫情", "輿論", "流行", "科學與技術"]
+    tilt = out["industry_tilts"][0]["industry"]
+    assert "| 有明確影響（有利，信心 0.60） | 測試：財經面的變化 | 測試：經由美國科技股傳到台股 |" in rows[0]
+    assert f"| 產業傾向：{tilt}（看好）；因子展望：那斯達克（高於過去平均） | 〔[" in rows[0] and "筆事實） |" in rows[0]
+    assert "| 沒有明確影響（信心 0.30） | 測試：政治這一類看過了 |" in rows[1] and "| — |" in rows[1]
+    assert "有明確影響 1 類（其中 1 類進了篩選分數）" in dom and not any("各面向判讀" in w for w in v.warnings)
     # 推薦表：照 AI 的推薦順序，名稱連到逐檔說明
     table = md.split("## 本週推薦")[1].split("## 我的持股")[0]
     ranked = re.findall(r"^\| (\d+) \| \[(\d{4}) [^\]]*\]\(#t-(\d{4})\) \|", table, re.M)
@@ -487,8 +531,9 @@ def test_report_without_ai_lists_screened_candidates(db, cfg):
     assert v.ok, v.errors
     part = render(cfg, fp, view, result(view), v, dry_run=False, error="第二步（逐檔評估）失敗：逾時")
     assert "**AI 彙整只完成一部分：** 第二步（逐檔評估）失敗：逾時" in part
-    assert headings(part)[:9] == ["一句話總結", "全球情勢", "本週主要變化", "情境", "全球 → 台股 傳導路徑", "因子展望、產業傾向與新聞輿論",
-                                  "市場關注度（產業與題材）", "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股"]
+    assert headings(part)[:10] == ["一句話總結", "全球情勢", "各面向的判讀", "本週主要變化", "情境", "全球 → 台股 傳導路徑",
+                                   "因子展望、產業傾向與新聞輿論", "市場關注度（產業與題材）",
+                                   "本週候選（程式篩選，共 20 檔，未經 AI 評估）", "我的持股"]
     assert "## 因子展望、產業傾向與新聞輿論" in part and "## 逐檔說明" not in part and "## 本週推薦" not in part
 
 
@@ -496,6 +541,7 @@ def test_old_reports_keep_their_layout(db, cfg):
     fp = factpack.build(db, cfg, AS_OF)
     for t in fp.targets:  # 舊的事實包沒有身分
         t.pop("role")
+    fp.sections.pop("domains")  # 也沒有面向清單（2026-12-13 才有）：舊報告不檢查「各面向的判讀」，也不出現那一段
     out = legacy_output_for(fp.to_prompt())
     v = validate(out, fp)
     assert v.ok, v.errors

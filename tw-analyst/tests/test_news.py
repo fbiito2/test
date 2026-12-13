@@ -75,8 +75,10 @@ def test_global_facts(conn, cfg):
     assert text["H2"] == "[中央社｜國際] 2026-12-08 07:00：美國宣布新一輪關稅措施（測試標題）（關鍵詞：關稅）"
     # 例行的自結營收不列
     assert "非例行公告的 1 檔" in text["B1"] and "1 則不列" in text["B1"]
-    assert text["B2"] == ("[重大訊息] 2330 台積電：3 則非例行公告：12-08 代子公司公告取得機器設備（測試）；"
+    # 2026-12-13 起：公告的「說明」欄摘錄接在主旨後面（沒有說明的那兩則不加）；總覽那一筆說明〔說明：…〕是什麼
+    assert text["B2"] == ("[重大訊息] 2330 台積電：3 則非例行公告：12-08 代子公司公告取得機器設備（測試）〔說明：測試〕；"
                           "12-07 取得營業用機器設備（測試）（2 則）")
+    assert "〔說明：…〕是公告「說明」欄的原文摘錄" in text["B1"]
     # PTT 只有篇數
     assert "2026-12-07～2026-12-08（2 天" in text["R1"] and "共 620 篇" in text["R1"] and "還沒有更早的資料" in text["R1"]
     assert text["R2"] == ("[PTT 股票板] 2330 台積電：2026-12-07～2026-12-08 標題提到的有 27 篇"
@@ -93,6 +95,36 @@ def test_global_facts(conn, cfg):
     facts, add = collector()
     late = news.global_facts(conn, cfg, date(2026, 12, 20), add)
     assert facts == [] and late["news_stocks"] == [] and late["ptt"] is None
+
+
+def test_announcement_note_keeps_what_the_ai_asked_for(conn, cfg):
+    # 2026-12-12 的週報裡 AI 列的資料缺口：「公司澄清媒體報導，但沒有被澄清的報導內容」「受裁罰，但沒有原因」——內容就在說明欄
+    clarify = ("1.事實發生日:115/12/10 2.公司名稱:測試公司 3.與公司關係(請輸入本公司或子公司):本公司 4.相互持股比例:不適用 "
+               "5.傳播媒體名稱:某報 6.報導內容:報載本公司明年將調降資本支出三成。 "
+               "7.發生緣由:本公司未曾對外發布相關資訊，資本支出規劃以公開資訊觀測站公告為準。 8.因應措施:無 9.其他應敘明事項:無")
+    note = news.announcement_note(clarify, 200)
+    assert note == ("傳播媒體名稱：某報；報導內容：報載本公司明年將調降資本支出三成。；"
+                    "發生緣由：本公司未曾對外發布相關資訊，資本支出規劃以公開資訊觀測站公告為準。")
+    # 表頭欄位（日期、公司名稱、關係、持股）與「無／不適用」的欄位不摘；太長就截斷
+    assert "公司名稱" not in note and "因應措施" not in note and "115/12/10" not in note
+    assert news.announcement_note(clarify, 20) == "傳播媒體名稱：某報；報導內容：報載本公…" and len(news.announcement_note(clarify, 20)) == 20
+    # 內文裡的小數（1.5 億元）不會被當成欄位編號；沒有編號的內文照原樣
+    fine = "1.事實發生日:115/12/09 2.發生緣由:主管機關裁處罰鍰新台幣 1.5 億元，因未依規定申報。 3.因應措施:依規定繳納並改善"
+    assert news.announcement_note(fine, 200) == "發生緣由：主管機關裁處罰鍰新台幣 1.5 億元，因未依規定申報。；因應措施：依規定繳納並改善"
+    assert news.announcement_note("公司說明  如下：沒有編號的內文", 200) == "公司說明 如下：沒有編號的內文"
+    assert news.announcement_note(None, 200) == news.announcement_note("  ", 200) == news.announcement_note(clarify, 0) == ""
+
+    # 接進事實：澄清公告的報導內容與公司的回應都在；設定成 0 就不摘
+    store.upsert_announcements(conn, [{"code": "2330", "ann_date": "2026-12-08", "ann_time": "190000", "subject": "澄清媒體報導（測試）",
+                                       "name": "台積電", "market": "twse", "body": clarify}])
+    conn.commit()
+    facts, add = collector()
+    news.global_facts(conn, cfg, AS_OF, add)
+    b = next(f["text"] for f in facts if f["id"] == "B2")
+    assert "12-08 澄清媒體報導（測試）〔說明：傳播媒體名稱：某報；報導內容：報載本公司明年將調降資本支出三成。；發生緣由：" in b
+    facts, add = collector()
+    news.global_facts(conn, with_local(cfg, "settings", "news: {announce_body_chars: 0}\n"), AS_OF, add)
+    assert not any("〔說明" in f["text"] or "說明」欄" in f["text"] for f in facts)
 
 
 def test_stock_news_is_checked_and_only_cited_entries_count(conn, cfg):

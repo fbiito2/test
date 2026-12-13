@@ -50,6 +50,12 @@ def factor_data(conn: Connection, f: Factor, end: date | None = None) -> tuple[p
     """回傳（因子週序列, 最後一週裡最後一筆原始資料的日期）。
     end：月資料（ffill）沿用上一筆一直延伸到 end 當天或之前的最後一個週五；沒給就用今天（台北時間）。"""
     s = load_series(conn, f.source, f.series)
+    if f.lag_days and not s.empty:
+        # 月指數記在當月 1 日、下個月初才公布：日期往後移，數字才落在「實際知道它」的那一週（見 config.Factor.lag_days）
+        s = s.copy()
+        s.index = s.index + pd.Timedelta(days=f.lag_days)
+        cutoff = pd.Timestamp(end or datetime.now(TAIPEI).date())
+        s = s[s.index <= cutoff]   # 往後移之後落在未來的（還沒公布）不算
     x = _weekly(s, f, end)
     if x.empty:
         return x, None

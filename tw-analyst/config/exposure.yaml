@@ -10,6 +10,10 @@
 #   scale      （選填）先把原始序列乘上這個數再計算，例如 1.0e-8 把「元」換成「億元」；預設 1
 #   short      （選填）網頁版圖表欄位用的短名稱；沒填就用 label
 #   ffill      （選填）月資料填 true：沒有新資料的週沿用上一筆（週變化 0），一直延伸到最近一週
+#   lag_days   （選填）序列的日期往後移幾天再算。月指數記在當月 1 日、下個月才公布時用：不移的話，會把當時還不知道的數字
+#              算進那個月的報酬關係裡
+#   domain     （選填）這個因子屬於哪個面向：finance 財經（沒寫就是它）、politics 政治、climate 天災與氣候、epidemic 疫情、
+#              opinion 輿論、trends 流行、science 科學與技術（「各面向判讀」用，見 src/twanalyst/domains.py）
 # hypotheses:
 #   sign  +1：因子上升時標的傾向上漲；-1：傾向下跌；0：方向不確定，交給資料判斷
 factors:
@@ -19,15 +23,22 @@ factors:
   nasdaq:       {short: "那斯達克", label: "那斯達克週報酬",                   source: fred,    series: NASDAQCOM,    transform: pct,   agg: last}
   oil:          {short: "油價", label: "布蘭特油價週變化率",               source: fred,    series: DCOILBRENTEU, transform: pct,   agg: last}
   usd_broad:    {short: "美元指數", label: "美元指數週變化率",                 source: fred,    series: DTWEXBGS,     transform: pct,   agg: last}
-  epu:          {short: "政策不確定", label: "美國政策不確定性（週平均）變化",   source: fred,    series: USEPUINDXD,   transform: diff,  agg: mean}
-  gprd:         {short: "地緣風險", label: "全球地緣政治風險（週平均）變化",   source: gpr,     series: GPRD,         transform: diff,  agg: mean}
+  epu:          {short: "政策不確定", label: "美國政策不確定性（週平均）變化",   source: fred,    series: USEPUINDXD,   transform: diff,  agg: mean, domain: politics}
+  gprd:         {short: "地緣風險", label: "全球地緣政治風險（週平均）變化",   source: gpr,     series: GPRD,         transform: diff,  agg: mean, domain: politics}
   foreign_flow: {short: "外資買超", label: "外資買賣超週加總（億元）", source: finmind, series: "inst:Foreign_Investor:net", transform: level, agg: sum, scale: 1.0e-8}
   margin:       {short: "融資餘額", label: "融資餘額（金額）週變化率",         source: finmind, series: "margin:MarginPurchaseMoney:TodayBalance", transform: pct, agg: last}
   # 2026-12-11 加入（國內景氣與氣候）。月資料：每月公布那一週才有變化，其餘週是 0
   ndc_score:    {short: "景氣分數", label: "景氣對策信號綜合分數的月變化（分）", source: ndc, series: score,         transform: diff, agg: last, ffill: true}
   ndc_leading:  {short: "領先指標", label: "領先指標不含趨勢指數的月變化",      source: ndc, series: leading_cyc,   transform: diff, agg: last, ffill: true}
   export_orders: {short: "外銷訂單", label: "外銷訂單動向指數的月變化",        source: ndc, series: export_orders, transform: diff, agg: last, ffill: true}
-  oni:          {short: "聖嬰指數", label: "聖嬰指數 ONI 的月變化（°C）",      source: noaa, series: ONI,          transform: diff, agg: last, ffill: true}
+  oni:          {short: "聖嬰指數", label: "聖嬰指數 ONI 的月變化（°C）",      source: noaa, series: ONI,          transform: diff, agg: last, ffill: true, domain: climate}
+  # 2026-12-13 加入（政治與疫情的新聞指數；使用者要用政治、氣候、輿論、流行、科學等全球因素判斷，而且都要進篩選分數）。
+  # 月指數記在當月 1 日、下個月才公布：lag_days 把日期往後移 40 天再算（2026-12-13 看到 11 月的值已經公布），
+  # 數字才落在實際知道它的那一週。傳染病指數是日資料，不用移。
+  global_epu:   {short: "全球政策不確定", label: "全球經濟政策不確定性指數的月變化",       source: fred, series: GEPUCURRENT,        transform: diff, agg: last, ffill: true, lag_days: 40, domain: politics}
+  trade_policy: {short: "貿易政策新聞", label: "股市波動新聞指數（貿易政策）的月變化",     source: fred, series: EMVTRADEPOLEMV,     transform: diff, agg: last, ffill: true, lag_days: 40, domain: politics}
+  elections:    {short: "選舉與治理", label: "股市波動新聞指數（選舉與政治治理）的月變化", source: fred, series: EMVELECTGOVRN,      transform: diff, agg: last, ffill: true, lag_days: 40, domain: politics}
+  infect:       {short: "傳染病新聞", label: "股市波動新聞指數（傳染病，週平均）變化",     source: fred, series: INFECTDISEMVTRACKD, transform: diff, agg: mean, domain: epidemic}
 
 hypotheses:
   "0050":

@@ -11,6 +11,8 @@ from typing import Any
 
 import yaml
 
+from twanalyst import domains
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 MARKETS = {"twse", "tpex"}
@@ -78,6 +80,7 @@ class Theme:
     label: str
     query: str
     title_terms: tuple[str, ...] = ()  # 代表性標題只留標題含任一詞的文章；空白＝不篩
+    domain: str = "finance"            # 面向（見 domains.py）：finance、politics、climate、epidemic、opinion、trends、science
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,7 @@ class FredSeries:
     transform: str
     freq: str
     smooth_days: int | None = None
+    domain: str = "finance"   # 面向（見 domains.py）
 
 
 @dataclass(frozen=True)
@@ -111,6 +115,10 @@ class Factor:
     scale: float = 1.0  # 先把原始序列乘上這個數，例如 1e-8 把「元」換成「億元」
     short: str = ""     # 圖表欄位用的短名稱；沒填就用 label
     ffill: bool = False  # 月資料：沒有新資料的週沿用上一筆（週變化是 0），一直延伸到最近一週
+    # 序列的日期往後移幾天再算週變化。FRED 的月指數（政策不確定性、新聞指數等）把整個月的值記在當月 1 日，
+    # 實際要到下個月初才公布：不往後移的話，會把「還不知道的數字」算進那個月的週報酬關係裡。
+    lag_days: int = 0
+    domain: str = "finance"   # 面向（見 domains.py）
 
 
 @dataclass(frozen=True)
@@ -258,10 +266,17 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
     th = load_yaml(config_dir, "themes")
     ex = load_yaml(config_dir, "exposure")
 
-    themes = [Theme(key=str(t["key"]), label=str(t["label"]), query=str(t["query"]),
-                    title_terms=tuple(str(x) for x in t.get("title_terms") or [] if str(x).strip()))
-              for t in th.get("themes") or []]
+    try:
+        themes = [Theme(key=str(t["key"]), label=str(t["label"]), query=str(t["query"]),
+                        title_terms=tuple(str(x) for x in t.get("title_terms") or [] if str(x).strip()),
+                        domain=domains.check(t.get("domain"), f"themes {t.get('key')}"))
+                  for t in th.get("themes") or []]
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
     theme_keys = {t.key for t in themes}
+    bad = [d for d in ((settings.get("news") or {}).get("cna_term_domains") or {}) if d not in domains.KEYS]
+    if bad:
+        raise ConfigError(f"settings 的 news.cna_term_domains：{bad} 不是面向的代號（可用：{'、'.join(domains.KEYS)}）")
 
     targets: list[Target] = []
     seen: set[str] = set()
@@ -290,9 +305,13 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
     for s in settings.get("fred_series") or []:
         if s.get("transform") not in {"diff", "pct"} or s.get("freq") not in {"daily", "monthly"}:
             raise ConfigError(f"fred_series {s.get('id')}：transform 需為 diff/pct，freq 需為 daily/monthly")
+        try:
+            dom = domains.check(s.get("domain"), f"fred_series {s.get('id')}")
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
         fred.append(FredSeries(id=str(s["id"]), label=str(s["label"]), unit=str(s.get("unit", "")),
                                transform=s["transform"], freq=s["freq"],
-                               smooth_days=int(s["smooth_days"]) if s.get("smooth_days") else None))
+                               smooth_days=int(s["smooth_days"]) if s.get("smooth_days") else None, domain=dom))
 
     factors: dict[str, Factor] = {}
     for key, f in (ex.get("factors") or {}).items():
@@ -306,9 +325,20 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
             scale = float("nan")
         if not math.isfinite(scale) or scale <= 0:
             raise ConfigError(f"exposure 因子 {key}：scale 需為正數")
+        try:
+            lag_days = int(f.get("lag_days", 0) or 0)
+        except (TypeError, ValueError):
+            lag_days = -1
+        if lag_days < 0:
+            raise ConfigError(f"exposure 因子 {key}：lag_days 需為 0 以上的整數")
+        try:
+            dom = domains.check(f.get("domain"), f"exposure 因子 {key}")
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
         factors[str(key)] = Factor(key=str(key), label=str(f["label"]), source=f["source"],
                                    series=str(f["series"]), transform=f["transform"], agg=f["agg"], scale=scale,
-                                   short=str(f.get("short") or ""), ffill=bool(f.get("ffill", False)))
+                                   short=str(f.get("short") or ""), ffill=bool(f.get("ffill", False)),
+                                   lag_days=lag_days, domain=dom)
 
     holdings = parse_holdings(load_yaml(config_dir, "holdings").get("holdings"))
     groups = parse_groups(load_yaml(config_dir, "groups").get("groups"), theme_keys, warnings)

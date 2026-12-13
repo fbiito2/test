@@ -64,9 +64,11 @@ def collect(ctx: Context) -> int:
     found: dict[str, dict] = {}
     errors = []
 
+    blocked = 0
     for q in pm.get("queries") or []:
         try:
-            data = ctx.http.get(f"{BASE}/public-search", params={"q": q}).json()
+            # 最多重試 1 次：被 DNS 封鎖時每個搜尋詞照預設重試 4 次（共等 75 秒），五個搜尋詞要白等 6 分鐘
+            data = ctx.http.get(f"{BASE}/public-search", params={"q": q}, max_retries=1).json()
             ms = []
             for ev in data.get("events") or []:
                 ms.extend(pick_event_markets(binary_markets(ev, min_vol, q, now_iso), per_event))
@@ -74,7 +76,19 @@ def collect(ctx: Context) -> int:
             for m in ms[:per_query]:
                 found.setdefault(m["market_id"], m)
         except Exception as e:
-            errors.append(f"搜尋 {q!r}: {e}")
+            if "self-signed certificate" in str(e):
+                # 2026-12-13 查到：台灣的 DNS（RPZ）把這個網域導到封鎖頁，對方拿出來的是自簽憑證 rpz10-landing。
+                # 這是刻意的封鎖，不繞過；訊息寫清楚原因，不要留一長串看不懂的 SSL 錯誤
+                blocked += 1
+                errors.append(f"搜尋 {q!r}：連到的是 DNS 封鎖頁（台灣的網路封鎖了 Polymarket 的 API），收不到")
+            else:
+                errors.append(f"搜尋 {q!r}: {e}")
+    if blocked and not found:
+        # 全部被擋：之前收到的市場標成非活躍（機率已經是舊的，不能再當成現在的數字交給 AI），然後把原因講清楚
+        ctx.conn.execute("UPDATE pm_markets SET active=0")
+        ctx.conn.commit()
+        raise RuntimeError("在這條網路上收不到：DNS 把 gamma-api.polymarket.com 導到封鎖頁（台灣的 DNS RPZ）。"
+                           "不是程式或設定的問題，程式不繞過封鎖")
 
     for slug in pm.get("pinned_event_slugs") or []:
         try:

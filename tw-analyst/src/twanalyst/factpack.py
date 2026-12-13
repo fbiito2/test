@@ -6,7 +6,8 @@
 build() 一次做完兩個階段（不篩選，只有固定追蹤標的與持股），給 factpack 指令與測試用。
 
 編號前綴：
-  M 總經與風險指標（FRED、GPR、國發會景氣指標、NOAA 聖嬰指數）
+  M 總經與風險指標（FRED、GPR、國發會景氣指標、NOAA 聖嬰指數）、官方政策聲明（聯準會、中央銀行）
+  G 全球事件（地震、災害警報、疫情通報、科學預印本數量）
   N 新聞主題（GDELT）與中央社標題總覽   H 新聞標題（GDELT、中央社）   B 上市櫃重大訊息
   P 預測市場（Polymarket）         T 台股大盤                F 因子（篩選用的總經變數）
   I 產業概況（篩選名單內）         D 產業營收                J 過往判斷紀錄
@@ -23,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 
 from twanalyst import holdings as hold
-from twanalyst import attention, journal, progress, screen, signals, store, universe
+from twanalyst import attention, domains, journal, progress, screen, signals, store, universe, world
 from twanalyst.news import global_facts as news_facts
 from twanalyst.config import Config, Target
 from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
@@ -142,6 +143,9 @@ class FactPack:
                            for i in self.sections.get("industries", []) if i.get("tiltable")],
             "news_stocks": [{"code": s["code"], "name": s["name"], "fact_ids": s["fact_ids"]}
                             for s in self.sections.get("news_stocks") or []],
+            # 七個面向各有哪些事實：AI 要對每一類寫一筆判讀（domain_reads），只能引用列給那一類的事實
+            "domains": [{"domain": d["domain"], "label": d["label"], "fact_ids": d["fact_ids"]}
+                        for d in self.sections.get("domains") or []],
             "facts": [{"id": f.id, "cat": f.cat, "text": f.text} for f in self.facts if f.stage == "global"],
             "source_status": self.source_status, "data_warnings": self.warnings,
             "previous_report": self.previous,
@@ -160,9 +164,9 @@ class FactPack:
         return {
             "as_of": self.as_of, "horizon_weeks": self.horizon_weeks, "benchmark": self.benchmark,
             # 用中文的鍵名：用英文（global_view）時，AI 會把它照抄進寫給人看的句子裡（2026-12-10 的報告出現過）
-            GLOBAL_VIEW_KEY: {k: (view or {}).get(k) for k in ("headline", "global_summary", "top_changes", "scenarios",
-                                                              "transmission", "factor_outlook", "industry_tilts",
-                                                              "stock_news")},
+            GLOBAL_VIEW_KEY: {k: (view or {}).get(k) for k in ("headline", "global_summary", "domain_reads", "top_changes",
+                                                              "scenarios", "transmission", "factor_outlook",
+                                                              "industry_tilts", "stock_news")},
             "picks_wanted": self.sections.get("picks_wanted", 0),
             "candidates": [t["code"] for t in self.targets if t.get("role") == "candidate"],
             "holdings": [t["code"] for t in self.targets if t.get("role") == "holding"],
@@ -381,32 +385,54 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
     # --- 全球新聞（GDELT） ---
     n_headlines = int(cfg.s("gdelt", "headlines_per_theme", default=8))
     theme_fact: dict[str, str] = {}
+    missing: list[str] = []   # 新聞量從來沒收到的主題
+    stale: list[str] = []     # 新聞量停在 3 天以前的主題
+    no_heads: list[str] = []  # 最近沒有標題的主題
     for th in cfg.themes:
         st = signals.theme_stats(conn, th.key)
         if not st:
             warnings.append(f"GDELT 主題 {th.key} 沒有資料")
-            continue
-        text = (f"[GDELT] 主題「{th.label}」：近 {st['recent_days']} 天平均每日 {st['recent_count_avg']:,.0f} 篇"
-                f"（占 GDELT 監測量 {st['share_recent'] * 100:.3f}%）")
-        if finite(st["ratio"]):
-            text += f"，為前 {st['base_days']} 天平均的 {st['ratio']:.2f} 倍"
-            if finite(st["z"]):
-                text += f"（z={st['z']:+.1f}）"
+            missing.append(th.label)
         else:
-            text += "（歷史天數不足，無法比較）"
-        if finite(st["tone_recent"]):
-            text += f"；平均語氣 {st['tone_recent']:+.2f}"
-            if finite(st["tone_base"]):
-                text += f"（前期 {st['tone_base']:+.2f}；數值越低越負面）"
-        text += f"。資料至 {st['last_date']}"
-        fid = add("N", "news", text)
-        theme_fact[th.key] = fid
-        sections["news"].append({"id": fid, "key": th.key, "label": th.label, **st})
-        for h in signals.headlines(conn, th.key, as_of, n_headlines, title_terms=th.title_terms):
+            text = (f"[GDELT] 主題「{th.label}」：近 {st['recent_days']} 天平均每日 {st['recent_count_avg']:,.0f} 篇"
+                    f"（占 GDELT 監測量 {st['share_recent'] * 100:.3f}%）")
+            if finite(st["ratio"]):
+                text += f"，為前 {st['base_days']} 天平均的 {st['ratio']:.2f} 倍"
+                if finite(st["z"]):
+                    text += f"（z={st['z']:+.1f}）"
+            else:
+                text += "（歷史天數不足，無法比較）"
+            if finite(st["tone_recent"]):
+                text += f"；平均語氣 {st['tone_recent']:+.2f}"
+                if finite(st["tone_base"]):
+                    text += f"（前期 {st['tone_base']:+.2f}；數值越低越負面）"
+            text += f"。資料至 {st['last_date']}"
+            if date.fromisoformat(st["last_date"]) < as_of - timedelta(days=3):
+                stale.append(f"{th.label}（至 {st['last_date']}）")
+            fid = add("N", "news", text)
+            theme_fact[th.key] = fid
+            sections["news"].append({"id": fid, "key": th.key, "label": th.label, **st})
+        # 新聞量、標題、語氣是分開的三個請求（GDELT 限流，不一定同一天收到）：有標題就列，不等新聞量
+        heads = signals.headlines(conn, th.key, as_of, n_headlines, title_terms=th.title_terms)
+        if not heads:
+            no_heads.append(th.label)
+        for h in heads:
             day = (h["seendate"] or "")[:8]
             day = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else "—"
             hid = add("H", "headline", f"[GDELT 標題｜{th.label}] {day} {h['domain']}（{h['language']}）：{h['title']}")
             sections["headlines"].append({"id": hid, "theme": th.key, "date": day, **h})
+    if cfg.themes and (missing or stale or no_heads):
+        # 2026-12-13：GDELT 大部分請求會被限流，之前 10 個主題有 7 個從來沒有資料，而事實包沒有說——AI 與讀報告的人都看不出缺了什麼
+        parts = [f"{len(cfg.themes)} 個主題裡 {len(cfg.themes) - len(missing)} 個有新聞量資料"]
+        if missing:
+            parts.append("還沒有新聞量資料的主題：" + "、".join(missing))
+        if stale:
+            parts.append("新聞量停在 3 天以前的主題：" + "、".join(stale))
+        if no_heads:
+            parts.append("最近 10 天沒有收到標題的主題：" + "、".join(no_heads))
+        gid = add("N", "news", "[GDELT] 收集狀況：" + "；".join(parts)
+                               + "。GDELT 會限流，收集不到是收集的問題：沒有資料或資料舊，不代表那個主題沒有新聞或情勢平靜")
+        sections["news_gaps"] = {"id": gid, "total": len(cfg.themes), "missing": missing, "stale": stale, "no_headlines": no_heads}
 
     # --- 預測市場（Polymarket） ---
     for m in signals.polymarket_rows(conn, as_of):
@@ -415,6 +441,8 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
                 f"累計成交量 {num(m['volume'], 0)}；事件：{m['event_title']}")
         fid = add("P", "pm", text)
         sections["pm"].append({"id": fid, **m})
+    if not sections["pm"] and (cfg.settings.get("polymarket") or {}).get("queries"):
+        warnings.append("預測市場（Polymarket）這次沒有資料，原因見「資料狀態」表的 polymarket 那一列")
 
     # --- 台股大盤 ---
     ms = signals.market_stats(conn)
@@ -476,6 +504,11 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
 
     # --- 國內景氣（國發會）與氣候（NOAA 聖嬰指數）：月資料 ---
     sections["domestic"] = domestic_facts(conn, add)
+
+    # --- 官方政策聲明（聯準會、中央銀行）與全球事件（地震、災害警報、疫情、科學）：2026-12-13 加入 ---
+    sections["policy"], w1 = world.policy_facts(conn, cfg, as_of, add)
+    sections["world"], w2 = world.event_facts(conn, cfg, as_of, add)
+    warnings += w1 + w2
 
     # --- 新聞與輿論：中央社標題、重大訊息、PTT 股票板的篇數（AI 依這些判斷個股的新聞輿論影響） ---
     sections.update(news_facts(conn, cfg, as_of, add))
@@ -567,6 +600,9 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
     if prev:
         parts = "、".join(f"{p['code']} {p['prob_up_4w']:.2f}" for p in prev["targets"] if p.get("prob_up_4w") is not None)
         add("J", "journal", f"[紀錄] 上一份報告（資料日 {prev['as_of']}）的 4 週上漲機率：{parts}")
+
+    # --- 每個面向（財經、政治、天災與氣候、疫情、輿論、流行、科學）有哪些事實：AI 要對七類各寫一筆判讀 ---
+    sections["domains"] = domains.index(cfg, sections)
 
     return FactPack(as_of=as_of.isoformat(), generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     horizon_weeks=horizon, benchmark=bench, facts=facts, targets=[], sections=sections,

@@ -28,12 +28,19 @@ _TIME = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)")
 # settings.yaml 沒有 schedule 時使用；和 README「排程」一節相同
 DEFAULT_JOBS = [
     {"name": "collect", "days": "mon-fri", "times": ["08:00", "20:00"],
-     "args": ["collect", "--only", "twse,tpex,gdelt"], "run_at_start": True},
+     "args": ["collect", "--only", "twse,tpex"], "run_at_start": True},
     # 中央社 RSS 每個分類只列最新 20 則；重大訊息的開放資料只給最近一個發言日（櫃買會落後一兩天）：兩個都常收
     {"name": "news", "days": "mon-sun", "times": [f"{h:02d}:00" for h in range(0, 24, 2)],
      "args": ["collect", "--only", "cna,mops"], "run_at_start": True},
+    # 官方政策聲明（聯準會、中央銀行）與全球事件（地震、災害警報、疫情、預印本數量）：2026-12-13 加入
+    {"name": "world", "days": "mon-sun", "times": ["07:30", "19:30"],
+     "args": ["collect", "--only", "fed,cbc,usgs,gdacs,who,arxiv"], "run_at_start": True},
     {"name": "ptt", "days": "mon-sun", "times": ["08:30", "20:30"], "args": ["collect", "--only", "ptt"]},
     {"name": "report", "days": "sat", "times": ["09:00"], "args": ["report", "--collect"]},
+    # GDELT 大部分請求會被限流，一次只收得到一部分：每 2 小時收一次、每次最多 20 分鐘，從最久沒更新的接著收
+    # （2026-12-13 之前和 collect 一起平日收兩次，10 個主題裡 7 個從來沒收到）。排在週報後面：週六 09:00 同時到時週報先跑
+    {"name": "gdelt", "days": "mon-sun", "times": [f"{h:02d}:00" for h in range(1, 24, 2)],
+     "args": ["collect", "--only", "gdelt"], "run_at_start": True},
     {"name": "backup", "days": "sun", "times": ["06:00"], "args": ["backup"]},
 ]
 

@@ -25,17 +25,31 @@ def test_weekdays_used_below():
 def test_shipped_settings_match_the_defaults(cfg):
     jobs = schedule.parse_jobs(cfg.s("schedule"))
     assert jobs == DEFAULT
-    collect, news_job, ptt_job, report, backup = jobs
+    collect, news_job, world_job, ptt_job, report, gdelt_job, backup = jobs
     assert collect.days == {0, 1, 2, 3, 4} and [t.strftime("%H:%M") for t in collect.times] == ["08:00", "20:00"]
-    assert collect.args == ("collect", "--only", "twse,tpex,gdelt") and collect.run_at_start
+    assert collect.args == ("collect", "--only", "twse,tpex") and collect.run_at_start
     # 中央社 RSS 每個分類只列最新的 20 則、重大訊息只給最近一個發言日：每天每 2 小時收一次
     assert news_job.days == set(range(7)) and [t.strftime("%H:%M") for t in news_job.times] == [
         f"{h:02d}:00" for h in range(0, 24, 2)]
     assert news_job.args == ("collect", "--only", "cna,mops") and news_job.run_at_start
+    # 官方政策聲明與全球事件：每天兩次（2026-12-13 加入）
+    assert world_job.days == set(range(7)) and [t.strftime("%H:%M") for t in world_job.times] == ["07:30", "19:30"]
+    assert world_job.args == ("collect", "--only", "fed,cbc,usgs,gdacs,who,arxiv") and world_job.run_at_start
     assert ptt_job.days == set(range(7)) and [t.strftime("%H:%M") for t in ptt_job.times] == ["08:30", "20:30"]
     assert ptt_job.args == ("collect", "--only", "ptt") and not ptt_job.run_at_start
     assert report.days == {5} and report.args == ("report", "--collect") and not report.run_at_start
+    # GDELT 大部分請求會被限流：自己每 2 小時收一次（奇數整點，和新聞錯開）；2026-12-13 之前和 collect 一起平日收兩次，
+    # 10 個主題裡 7 個從來沒收到。排在週報後面：週六 09:00 同時到的時候週報先跑
+    assert gdelt_job.days == set(range(7)) and [t.strftime("%H:%M") for t in gdelt_job.times] == [
+        f"{h:02d}:00" for h in range(1, 24, 2)]
+    assert gdelt_job.args == ("collect", "--only", "gdelt") and gdelt_job.run_at_start
+    assert jobs.index(report) < jobs.index(gdelt_job)
     assert backup.days == {6} and backup.args == ("backup",) and not backup.run_at_start
+    # 排程裡收集的來源都是真的存在的來源
+    from twanalyst.collect import SOURCES
+    for j in jobs:
+        if j.args[:2] == ("collect", "--only"):
+            assert set(j.args[2].split(",")) <= set(SOURCES)
 
 
 def test_a_job_that_runs_too_long_is_stopped(cfg, monkeypatch, capsys):
@@ -98,15 +112,18 @@ def test_a_schedule_that_never_runs_is_rejected():
 
 
 def test_next_runs():
-    collect, news_job, ptt_job, report, backup = DEFAULT
+    collect, news_job, world_job, ptt_job, report, gdelt_job, backup = DEFAULT
     # 同一時間到的工作一起回傳，依設定順序
-    assert schedule.next_runs(at(2026, 12, 11, 19), DEFAULT) == (at(2026, 12, 11, 20), [collect, news_job])
+    assert schedule.next_runs(at(2026, 12, 11, 19), DEFAULT) == (at(2026, 12, 11, 19, 30), [world_job])
+    assert schedule.next_runs(at(2026, 12, 11, 19, 30), DEFAULT) == (at(2026, 12, 11, 20), [collect, news_job])
     # 正好在執行時間上不算「之後」
     assert schedule.next_runs(at(2026, 12, 11, 20), DEFAULT) == (at(2026, 12, 11, 20, 30), [ptt_job])
-    assert schedule.next_runs(at(2026, 12, 11, 20, 30), DEFAULT) == (at(2026, 12, 11, 22), [news_job])
-    assert schedule.next_runs(at(2026, 12, 12, 8, 30), DEFAULT) == (at(2026, 12, 12, 9), [report])
-    assert schedule.next_runs(at(2026, 12, 13, 4), DEFAULT) == (at(2026, 12, 13, 6), [news_job, backup])
-    assert schedule.next_runs(at(2026, 12, 14, 6), DEFAULT) == (at(2026, 12, 14, 8), [collect, news_job])
+    assert schedule.next_runs(at(2026, 12, 11, 20, 30), DEFAULT) == (at(2026, 12, 11, 21), [gdelt_job])
+    assert schedule.next_runs(at(2026, 12, 11, 21), DEFAULT) == (at(2026, 12, 11, 22), [news_job])
+    # 週六 09:00 週報和 GDELT 同時到：週報排前面
+    assert schedule.next_runs(at(2026, 12, 12, 8, 30), DEFAULT) == (at(2026, 12, 12, 9), [report, gdelt_job])
+    assert schedule.next_runs(at(2026, 12, 13, 5), DEFAULT) == (at(2026, 12, 13, 6), [news_job, backup])
+    assert schedule.next_runs(at(2026, 12, 14, 7, 30), DEFAULT) == (at(2026, 12, 14, 8), [collect, news_job])
     # 其他時區的時間先換算成台北時間（UTC 11:30 = 台北 19:30）
     assert schedule.next_runs(datetime(2026, 12, 11, 11, 30, tzinfo=timezone.utc), DEFAULT)[0] == at(2026, 12, 11, 20)
     # 同一時間的工作一起回傳，依設定順序
@@ -138,8 +155,10 @@ def label(args):
     return args[2] if args[:2] == ["collect", "--only"] else args[0]
 
 
-DAILY = "twse,tpex,gdelt"
+DAILY = "twse,tpex"
 NEWS = "cna,mops"
+WORLD = "fed,cbc,usgs,gdacs,who,arxiv"
+GDELT = "gdelt"
 
 
 def run(jobs, clock, rounds, durations=None):
@@ -156,20 +175,28 @@ def run(jobs, clock, rounds, durations=None):
 
 def test_runs_follow_the_schedule():
     clock = FakeClock(at(2026, 12, 11, 19))
-    calls, logs = run(DEFAULT, clock, rounds=4)
-    assert calls == [(DAILY, at(2026, 12, 11, 19)), (NEWS, at(2026, 12, 11, 19, 2)),  # run_at_start 的兩項
-                     (DAILY, at(2026, 12, 11, 20)), (NEWS, at(2026, 12, 11, 20, 2)),  # 同時到：一個接一個跑
+    calls, logs = run(DEFAULT, clock, rounds=6)
+    assert calls == [(DAILY, at(2026, 12, 11, 19)), (NEWS, at(2026, 12, 11, 19, 2)),   # run_at_start 的四項，
+                     (WORLD, at(2026, 12, 11, 19, 4)), (GDELT, at(2026, 12, 11, 19, 6)),  # 依設定的順序一個接一個
+                     (WORLD, at(2026, 12, 11, 19, 30)),
+                     (DAILY, at(2026, 12, 11, 20)), (NEWS, at(2026, 12, 11, 20, 2)),   # 同時到：一個接一個跑
                      ("ptt", at(2026, 12, 11, 20, 30)),
+                     (GDELT, at(2026, 12, 11, 21)),
                      (NEWS, at(2026, 12, 11, 22)),
-                     (NEWS, at(2026, 12, 12, 0))]
+                     (GDELT, at(2026, 12, 11, 23))]
     assert any("下一次：2026-12-11 20:00（台北時間）collect、news" in m for m in logs)
     assert not any("錯過" in m or "補跑" in m for m in logs)
-    # 週六 09:00 週報；週日 06:00 新聞與備份同時到
+    # 週六 09:00 週報先跑、GDELT 接在後面；週日 06:00 新聞與備份同時到
     clock = FakeClock(at(2026, 12, 12, 8, 45))
-    calls, logs = run(DEFAULT, clock, rounds=13)
+    calls, logs = run(DEFAULT, clock, rounds=24)
     assert [c for c in calls if c[0] in ("report", "backup")] == [("report", at(2026, 12, 12, 9)),
                                                                   ("backup", at(2026, 12, 13, 6, 2))]
+    assert calls[4:6] == [("report", at(2026, 12, 12, 9)), (GDELT, at(2026, 12, 12, 9, 2))]
     assert calls[-2:] == [(NEWS, at(2026, 12, 13, 6)), ("backup", at(2026, 12, 13, 6, 2))]
+    # 一天裡 GDELT 每 2 小時一次（奇數整點）、全球事件兩次
+    day = [c for c in calls if at(2026, 12, 12, 9, 30) < c[1] < at(2026, 12, 13, 6)]
+    assert [c[1].hour for c in day if c[0] == GDELT] == [11, 13, 15, 17, 19, 21, 23, 1, 3, 5]
+    assert [c[1].strftime("%H:%M") for c in day if c[0] == WORLD] == ["19:30"]
     assert not any("錯過" in m or "補跑" in m for m in logs)
 
 
@@ -187,12 +214,14 @@ def test_slots_late_by_up_to_an_hour_are_caught_up_and_older_ones_skipped():
 
 
 def test_after_a_long_sleep_only_the_last_hour_is_caught_up():
-    clock = FakeClock(at(2026, 12, 7, 7), jumps=[timedelta(days=3, hours=13, minutes=25)])  # 醒來時是星期四 20:34
+    clock = FakeClock(at(2026, 12, 7, 7), jumps=[timedelta(days=3, hours=13, minutes=25)])  # 醒來時是星期四 20:38
     calls, logs = run(DEFAULT, clock, rounds=2)
     assert calls == [(DAILY, at(2026, 12, 7, 7)), (NEWS, at(2026, 12, 7, 7, 2)),
-                     (DAILY, at(2026, 12, 10, 20, 34)), (NEWS, at(2026, 12, 10, 20, 36)),   # 星期四 20:00 的補跑
-                     ("ptt", at(2026, 12, 10, 20, 38))]                                      # 星期四 20:30 的補跑
-    assert any("錯過 2026-12-07 08:00 到 2026-12-10 19:34" in m for m in logs)
+                     (WORLD, at(2026, 12, 7, 7, 4)), (GDELT, at(2026, 12, 7, 7, 6)),
+                     (DAILY, at(2026, 12, 10, 20, 38)), (NEWS, at(2026, 12, 10, 20, 40)),   # 星期四 20:00 的補跑
+                     ("ptt", at(2026, 12, 10, 20, 42))]                                      # 星期四 20:30 的補跑
+    # 星期四 19:00 的 GDELT 與 19:30 的全球事件晚了超過 1 小時：不補跑（下一個時段會收）
+    assert any("錯過 2026-12-07 07:30 到 2026-12-10 19:38" in m for m in logs)
 
 
 def test_a_failing_job_does_not_stop_the_schedule():
