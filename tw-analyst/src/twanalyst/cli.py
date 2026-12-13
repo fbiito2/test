@@ -188,7 +188,9 @@ def cmd_report(args) -> int:
               f"候選 {f['candidates']} 檔")
     elif scr is not None:
         print(f"沒有做全市場篩選：{scr.get('reason', '')}")
-    fp.warnings = sorted(set(fp.warnings) | set(warns) | set(event_warns) | set(review_warns))
+    # first.notes：AI 呼叫要讓讀報告的人知道的事（例如 API 不收完整的輸出格式定義，改用了精簡的）
+    fp.warnings = sorted(set(fp.warnings) | set(warns) | set(event_warns) | set(review_warns)
+                         | set(first.notes if first else ()))
     # 整份篩選的分數不放進事實包（報告只列前 30 名），報告存好之後另外存進 screen_scores
     all_scores = scr.pop("all", None) if scr is not None else None
     factpack.add_stocks(fp, conn, cfg, today, targets, roles, scr, prep, outlook)
@@ -202,12 +204,16 @@ def cmd_report(args) -> int:
             if e.spent is not None:
                 failed_spent.append(e.spent)
             print(f"AI 彙整失敗：{error}", file=sys.stderr)
+    if second is not None and second.notes:
+        fp.warnings = sorted(set(fp.warnings) | set(second.notes))
     synth = combine(first, second) if first is not None else None
     if synth is not None:
         synth = add_spent(synth, failed_spent)
     output = synth.output if synth else None
     validation = validate(output, fp) if output else None
-    save_scores = bool(all_scores) and not args.dry_run   # dry-run 是試跑，不列入權重檢討
+    # dry-run 是試跑，不列入權重檢討。AI 第一步失敗的那一份也不存（2026-12-13 起）：它的篩選沒有 AI 判斷的三項
+    # （總經、產業、新聞），而同一週有好幾份時權重檢討用最後一份——存了會蓋掉同一週正常的那一份
+    save_scores = bool(all_scores) and not args.dry_run and first is not None
     if cfg.s("weight_review", "enabled", default=True):
         try:
             fp.sections["weight_review"] = weights.review(conn, cfg, today, extra_saved=int(save_scores))

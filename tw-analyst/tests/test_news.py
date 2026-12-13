@@ -148,7 +148,10 @@ def test_stock_news_is_checked_and_only_cited_entries_count(conn, cfg):
 
     schema = global_schema(["nasdaq"], ["半導體業"], ["2330", "2317"])
     item = schema["properties"]["stock_news"]["items"]
-    assert item["properties"]["code"]["enum"] == ["2330", "2317"] and item["properties"]["stance"]["enum"] == ["favor", "avoid"]
+    # 代號不寫成 enum（2026-12-13：定義太大會被 API 整個拒絕）；不在清單裡的代號由上面那兩道檢查擋下
+    code = item["properties"]["code"]
+    assert "enum" not in code and code["type"] == "string" and "news_stocks 清單裡的股票代號" in code["description"]
+    assert item["properties"]["stance"]["enum"] == ["favor", "avoid"]
     assert "stock_news" not in global_schema(["nasdaq"], ["半導體業"])["properties"]  # 沒有可以表態的股票：不問
 
 

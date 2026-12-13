@@ -58,7 +58,8 @@ class Outlook:
 
 def outlook_from(view: dict | None, news_by_code: dict[str, list[str]] | None = None) -> Outlook | None:
     """news_by_code：代號 → 提到這檔的新聞、重大訊息、PTT 事實編號。有給時，新聞輿論的表態必須引用其中至少一筆才算
-    （AI 輸出的格式只限制了代號，沒辦法限制引用的事實；沒引用到的那一筆不進分數，報告的檢查會列出來）。"""
+    （AI 輸出的格式不限制代號、也沒辦法限制引用的事實——2026-12-13 起代號不寫成 enum；不在清單裡的代號、
+    沒引用到相關事實的那一筆都不進分數，報告的檢查會列出來）。"""
     if not view:
         return None
 

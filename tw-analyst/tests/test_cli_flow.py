@@ -223,6 +223,26 @@ def test_failed_calls_are_still_counted(cfg, monkeypatch, capsys):
     assert row["cost_usd"] == pytest.approx(0.02)
 
 
+def test_notes_from_the_ai_calls_show_up_in_the_report(cfg, monkeypatch):
+    """API 不收完整的輸出格式定義、改用精簡的才成功時（2026-12-13）：兩次呼叫的說明都要出現在報告的警示裡。"""
+    seed(cfg)
+    use_fake_finmind(monkeypatch)
+    import twanalyst.synthesize as synth_mod
+
+    first = "第一次 AI 呼叫（全球情勢）：API 不收「完整的定義」，改用「精簡的定義」才成功"
+    second = "第二次 AI 呼叫（逐檔評估）：API 不收「完整的定義」，改用「精簡的定義」才成功"
+    monkeypatch.setattr(synth_mod, "synthesize_global",
+                        lambda prompt, cfg_, client=None: result(global_output_for(prompt), notes=(first,)))
+    monkeypatch.setattr(synth_mod, "synthesize_stocks",
+                        lambda prompt, cfg_, client=None: result(stocks_output_for(prompt), notes=(second,)))
+    assert cli.main(_argv(cfg, "report")) == 0
+    md = (cfg.reports_dir / "2026-12-09.md").read_text(encoding="utf-8")
+    assert f"- {first}" in md and f"- {second}" in md
+    fp, _ = stored(cfg, 1)
+    assert first in fp["warnings"] and second in fp["warnings"]
+    assert query(cfg, "SELECT COUNT(*) AS n FROM screen_scores")[0]["n"] > 0   # 成功的週報照樣存整份篩選
+
+
 def test_first_step_failure_falls_back_to_the_program_screen(cfg, monkeypatch, capsys):
     seed(cfg)
     use_fake_finmind(monkeypatch)
@@ -234,7 +254,8 @@ def test_first_step_failure_falls_back_to_the_program_screen(cfg, monkeypatch, c
     monkeypatch.setattr(synth_mod, "synthesize_global", global_fail)
     monkeypatch.setattr(synth_mod, "synthesize_stocks", lambda *a, **k: pytest.fail("第一步失敗時不該做第二步"))
     assert cli.main(_argv(cfg, "report")) == 2
-    assert "AI 彙整失敗：第一步（全球情勢判斷）失敗：額度不足" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "AI 彙整失敗：第一步（全球情勢判斷）失敗：額度不足" in captured.err
     md = (cfg.reports_dir / "2026-12-09-ai-failed.md").read_text(encoding="utf-8")
     assert "**AI 彙整失敗：** 第一步（全球情勢判斷）失敗：額度不足" in md
     assert "## 本週候選（程式篩選，共 20 檔，未經 AI 評估）" in md and "## 全球情勢" not in md
@@ -242,6 +263,10 @@ def test_first_step_failure_falls_back_to_the_program_screen(cfg, monkeypatch, c
     scr = fp["sections"]["screen"]
     assert output is None and not scr["used_outlook"] and set(scr["weights"]) == {"momentum", "revenue"}
     assert query(cfg, "SELECT COUNT(*) AS n FROM predictions")[0]["n"] == 0
+    # 這一份的整份篩選分數不存（2026-12-13）：沒有 AI 判斷的三項；同一週有好幾份時權重檢討用最後一份，
+    # 存了會蓋掉同一週正常的那一份（12-13 實際發生過：失敗的那一跑存了 522 檔，排在 12-12 那份後面）
+    assert query(cfg, "SELECT COUNT(*) AS n FROM screen_scores")[0]["n"] == 0
+    assert "存下整份篩選的分數" not in captured.out
 
 
 def test_output_that_fails_the_checks_is_flagged_but_kept(cfg, monkeypatch, capsys):

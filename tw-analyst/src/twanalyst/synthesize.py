@@ -9,6 +9,7 @@ combine() 把兩次的輸出併成一份（存進資料庫、交給報告）。"
 from __future__ import annotations
 
 import json
+import re
 import threading
 from dataclasses import dataclass, replace
 
@@ -79,8 +80,8 @@ GLOBAL_RULES = """
     observation 寫這一類這週看到什麼；path 寫它經由哪些因子或產業傳到台股、方向是什麼——
     選 no_clear_impact 時，path 寫為什麼判斷沒有影響（例如事件離台灣的供應鏈很遠、新聞量和平常差不多）。
     fact_ids 只能引用列給那一類的事實，至少一筆。清單是空的那一類選 no_data：observation 與 path 留空字串、
-    direction 填 none、confidence 填 0、其他陣列留空。有列事實的那一類不可以選 no_data。
-    industries 與 factors 填這一類影響到的產業與因子，沒有就留空陣列。
+    direction 填 none、confidence 填 0、其他欄位留空。有列事實的那一類不可以選 no_data。
+    industries 與 factors 填這一類影響到的產業與因子（名稱要和 industries、factors 清單裡的一字不差），沒有就留空。
     這張表是給讀報告的人看每個面向怎麼推導的。選 impact 的那一類，它的影響應該也出現在 factor_outlook 或 industry_tilts 裡
     （程式會比對這一筆列的產業與因子有沒有出現在那兩張表，沒有的話報告會標示「沒有進篩選分數」）；
     判斷有影響、但不適合放進那兩張表時（例如影響太間接、信心太低、受影響的產業不在清單裡），在 path 說明原因。
@@ -141,9 +142,22 @@ GLOBAL_PREFIXES = ("M", "G", "N", "H", "P", "T", "F")
 SYSTEM_STOCKS = COMMON_RULES + "\n" + STOCK_RULES
 
 
-def _ids() -> dict:
+def _ids(as_text: bool = False, what: str = "支撐此點的事實編號") -> dict:
+    """事實編號。as_text＝在定義裡寫成一段文字（例如「M3、N2」），收到後由 normalize_output 拆回清單。"""
+    if as_text:
+        return {"type": "string", "description": f"{what}，用頓號（、）隔開，例如 M3、N2；必須存在於事實包中；沒有就留空字串"}
     return {"type": "array", "items": {"type": "string"},
-            "description": "支撐此點的事實編號，例如 [\"M3\", \"N2\"]；必須存在於事實包中"}
+            "description": f"{what}，例如 [\"M3\", \"N2\"]；必須存在於事實包中"}
+
+
+def _names_text(what: str) -> dict:
+    """好幾個名稱寫成一段文字（定義裡不用陣列），收到後由 normalize_output 拆回清單。"""
+    return {"type": "string", "description": f"{what}；好幾個用頓號（、）隔開，沒有就留空字串"}
+
+
+def _lines_text(what: str) -> dict:
+    """條列的內容寫成一段文字、一項一行（定義裡不用陣列），收到後由 normalize_output 拆回清單。"""
+    return {"type": "string", "description": f"{what}；一項一行，沒有就留空字串"}
 
 
 def _obj(props: dict, desc: str | None = None) -> dict:
@@ -162,21 +176,74 @@ def _conf() -> dict:
     return {"type": "number", "description": "信心，0 到 1"}
 
 
+def _name(values: list[str], listed: bool, where: str) -> dict:
+    """名稱或代號的欄位。listed＝把清單寫成 enum，由 API 保證只會出現清單裡的值；
+    否則是一般字串，說明裡寫清楚只能用哪張清單，寫錯的由程式檢查（validate.py）。"""
+    if listed and values:
+        return _enum(values)
+    return {"type": "string", "description": f"只能用{where}，要一字不差"}
+
+
 MAX_STOCK_NEWS = 15
+
+# 輸出格式定義的大小上限與精簡等級（2026-12-13）。
+# API 把定義編譯成文法，文法的大小有內部上限（文件只說有上限，沒有給數字）。12-13 加了「各面向的判讀」之後，
+# 第一次呼叫整個被拒絕：HTTP 400「The compiled grammar is too large」，那份週報沒有產生出來。
+# 當天用 claude-fable-5-2 實測（只送定義、輸出上限 1 個 token；被拒絕的 0.3 秒就回來、不計費），26 份定義的結果都符合：
+#     欄位數（每個物件的 properties 加總）＋陣列數 ≤ 63 → 收下；≥ 64 → 拒絕。
+#   例：12-12 收下的那份 39＋15＝54；12-13 被拒絕的那份 49＋19＝68；46＋17＝63 收下、46＋18＝64 拒絕、47＋17＝64 拒絕。
+#   和 enum 有幾個值無關（23 個值、200 個值的定義只要超過 63 一樣被拒絕），所以把名稱清單拿掉沒有用。
+#   這是量出來的，不是文件寫的：API 之後可能改。改定義時要算一下（tests 裡有檢查），超過就用下面的辦法省。
+# 省的辦法：內容只是「一串名稱」或「條列」的欄位，定義裡寫成一段文字（用頓號隔開、或一項一行）而不是陣列，
+# 每個省 1；收到後由 normalize_output 拆回清單，後面的檢查、篩選、報告看到的形狀和以前一樣。
+#   第一次呼叫（全球）：
+#     0＝預設（49＋14＝63，剛好在上限）：各面向判讀的產業與因子、情境的觸發指標、傳導路徑的受影響產業、資料缺口
+#       寫成文字；事實編號仍是陣列；因子展望的因子、產業傾向的產業、各面向判讀的面向寫成 enum
+#       （這三個直接決定篩選分數與判讀歸到哪一類，由 API 保證不會寫錯名稱）。
+#     1＝更精簡（49＋7＝56）：事實編號也寫成文字，名稱清單都不寫 enum（由程式檢查）。內容一樣完整。
+#     2＝再拿掉「各面向的判讀」整張表（最後手段：至少週報出得來，報告的檢查會標示缺這一段）。
+#   第二次呼叫（逐檔）：34＋13＝47。0＝代號寫成 enum（預設）；1＝代號是一般字串。
+# API 還是說太大時，request_any 會照順序改送下一級。
+SCHEMA_BUDGET = 63
+GLOBAL_LEVELS = (("完整的定義", 0), ("更精簡的定義（事實編號寫成文字；因子、產業、面向的名稱不由 API 限制，由程式檢查）", 1),
+                 ("最精簡的定義（沒有「各面向的判讀」這張表）", 2))
+STOCK_LEVELS = (("完整的定義", 0), ("精簡的定義（代號不由 API 限制，由程式檢查）", 1))
+
+
+def schema_size(schema: dict) -> int:
+    """欄位數＋陣列數（API 實測的上限是 SCHEMA_BUDGET，見上面的說明）。"""
+    n, stack = 0, [schema]
+    while stack:
+        s = stack.pop()
+        if not isinstance(s, dict):
+            continue
+        if s.get("type") == "object":
+            n += len(s.get("properties") or {})
+            stack.extend((s.get("properties") or {}).values())
+        elif s.get("type") == "array":
+            n += 1
+            stack.append(s.get("items"))
+    return n
 
 
 def global_schema(factor_keys: list[str], industries: list[str], news_codes: list[str] | None = None,
-                  domain_keys: list[str] | None = None) -> dict:
+                  domain_keys: list[str] | None = None, level: int = 0) -> dict:
+    listed = level < 1
+    text_ids = level >= 1
+
+    def ids(what: str = "支撐此點的事實編號") -> dict:
+        return _ids(text_ids, what)
+
     props = {
         "headline": {"type": "string", "description": "一句話總結本週最重要的變化與對台股的意義"},
         "global_summary": {"type": "string",
                            "description": "全球經濟、金融與地緣情勢摘要（3 到 6 句），事實性陳述以括號附事實編號，例如（M3）"},
     }
-    if domain_keys:
+    if domain_keys and level < 2:
         # 各面向的判讀（2026-12-13 起）：放在最前面，先把七類逐一看過，再寫後面的情境、傳導與三張表
         props["domain_reads"] = {
             "type": "array", "description": "domains 清單裡的每個面向各一筆，順序照清單，一類都不能少",
-            "items": _obj({"domain": _enum(domain_keys),
+            "items": _obj({"domain": _name(domain_keys, listed, " domains 清單裡的面向代號"),
                            "read": {"type": "string", "enum": list(domains.READS),
                                     "description": "impact＝對未來幾週的台股有明確影響；no_clear_impact＝看過了，沒有明確影響；"
                                                    "no_data＝這一類沒有列任何事實"},
@@ -186,72 +253,123 @@ def global_schema(factor_keys: list[str], industries: list[str], news_codes: lis
                            "direction": {"type": "string", "enum": list(domains.DIRECTIONS),
                                          "description": "對台股整體的方向；沒有明確影響或沒有資料填 none"},
                            "confidence": _conf(),
-                           "industries": {"type": "array", "items": _enum(industries),
-                                          "description": "這一類影響到的產業（只能用 industries 清單裡的名稱）；沒有就留空陣列"},
-                           "factors": {"type": "array", "items": _enum(factor_keys),
-                                       "description": "這一類影響到的因子代號（只能用 factors 清單裡的）；沒有就留空陣列"},
-                           "fact_ids": {"type": "array", "items": {"type": "string"},
-                                        "description": "只能引用 domains 清單裡列給這一類的事實編號，至少一筆；沒有資料時留空陣列"}})}
+                           "industries": _names_text("這一類影響到的產業：只能用 industries 清單裡的名稱，要一字不差"),
+                           "factors": _names_text("這一類影響到的因子：只能用 factors 清單裡的因子代號（factor 欄位），要一字不差"),
+                           "fact_ids": ids("只能引用 domains 清單裡列給這一類的事實編號，至少一筆（沒有資料時留空）")})}
     props |= {
         "top_changes": {"type": "array", "description": "本週最重要的 3 到 5 個變化，依重要性排序",
                         "items": _obj({"title": {"type": "string"}, "detail": {"type": "string"},
                                        "taiwan_impact": {"type": "string", "description": "對台股的可能影響與傳導路徑"},
-                                       "fact_ids": _ids()})},
+                                       "fact_ids": ids()})},
         "scenarios": {"type": "array", "description": "剛好三個：base、bull、bear",
                       "items": _obj({"name": {"type": "string", "enum": ["base", "bull", "bear"]},
                                      "probability": {"type": "number", "description": "0 到 1，三個情境加總為 1"},
                                      "description": {"type": "string"},
-                                     "triggers": {"type": "array", "items": {"type": "string"},
-                                                  "description": "會讓這個情境成真的可觀察指標"},
-                                     "fact_ids": _ids()})},
+                                     "triggers": _lines_text("會讓這個情境成真的可觀察指標"),
+                                     "fact_ids": ids()})},
         "transmission": {"type": "array", "description": "全球驅動因素經由哪些變數影響哪些產業",
                          "items": _obj({"driver": {"type": "string"},
                                         "channel": {"type": "string", "description": "傳導變數與機制"},
-                                        "affected_industries": {"type": "array", "items": _enum(industries)},
+                                        "affected_industries": _names_text(
+                                            "受影響的產業：只能用 industries 清單裡的名稱，要一字不差"),
                                         "direction": {"type": "string", "enum": ["positive", "negative", "mixed"]},
                                         "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-                                        "fact_ids": _ids()})},
+                                        "fact_ids": ids()})},
     }
     if factor_keys:
         props["factor_outlook"] = {
             "type": "array", "description": "factors 清單裡的每個因子各一筆",
-            "items": _obj({"factor": _enum(factor_keys),
+            "items": _obj({"factor": _name(factor_keys, listed, " factors 清單裡的因子代號（factor 欄位）"),
                            "direction": {"type": "string", "enum": ["up", "down", "flat"],
                                          "description": "未來幾週的平均水準相對於過去平均"},
                            "confidence": _conf(), "reason": {"type": "string", "description": "一到兩句"},
-                           "fact_ids": _ids()})}
+                           "fact_ids": ids()})}
     if industries:
         props["industry_tilts"] = {
             "type": "array", "description": "有依據看好或看壞的產業，最多 6 個；沒有就留空陣列",
-            "items": _obj({"industry": _enum(industries), "stance": {"type": "string", "enum": ["favor", "avoid"]},
+            "items": _obj({"industry": _name(industries, listed, " industries 清單裡的產業名稱"),
+                           "stance": {"type": "string", "enum": ["favor", "avoid"]},
                            "confidence": _conf(), "reason": {"type": "string", "description": "一到兩句，說明傳導路徑"},
-                           "fact_ids": _ids()})}
+                           "fact_ids": ids()})}
     if news_codes:
+        # 代號不寫成 enum：有新聞的個股每週幾十到上百檔，每週都不一樣（定義一變，API 就要重新編譯）。
+        # 不在 news_stocks 裡的代號不會進篩選分數（screen.outlook_from），報告的檢查會列出來（validate.py）
         props["stock_news"] = {
             "type": "array", "description": f"新聞或輿論有明確利多或利空的個股，最多 {MAX_STOCK_NEWS} 檔；沒有就留空陣列",
-            "items": _obj({"code": _enum(news_codes), "stance": {"type": "string", "enum": ["favor", "avoid"]},
+            "items": _obj({"code": _name([], False, " news_stocks 清單裡的股票代號"),
+                           "stance": {"type": "string", "enum": ["favor", "avoid"]},
                            "confidence": _conf(),
                            "reason": {"type": "string", "description": "一到兩句：哪則新聞或公告、為什麼有利或不利"},
-                           "fact_ids": _ids()})}
-    props["data_gaps"] = {"type": "array", "items": {"type": "string"}}
+                           "fact_ids": ids()})}
+    props["data_gaps"] = _lines_text("需要但事實包裡沒有的資訊")
     return _obj(props)
 
 
-def stocks_schema(candidates: list[str], held: list[str], watch: list[str]) -> dict:
+_NAME_SEP = re.compile(r"[、,，;；\s]+")
+_NOTHING = {"無", "沒有", "無。", "沒有。", "none", "None", "N/A", "n/a", "-", "—", "–"}   # 該留空卻寫了「無」
+
+
+def _split_names(v) -> list:
+    """「半導體業、航運業」→ 清單。本來就是清單的原樣回傳。"""
+    if isinstance(v, str):
+        return [x for x in (s.strip(" \"'[]()（）「」") for s in _NAME_SEP.split(v)) if x and x not in _NOTHING]
+    return list(v or [])
+
+
+def _split_lines(v) -> list:
+    """一項一行的文字 → 清單（去掉行首的項目符號）。本來就是清單的原樣回傳。"""
+    if isinstance(v, str):
+        return [x for x in (ln.strip().lstrip("-•・*").strip() for ln in v.splitlines()) if x and x not in _NOTHING]
+    return list(v or [])
+
+
+# 第一次呼叫的輸出裡，哪些欄位在定義裡是文字、收到後要拆回清單（陣列名稱 → 欄位 → 拆法）
+_TEXT_LISTS = {"scenarios": {"triggers": _split_lines}, "transmission": {"affected_industries": _split_names},
+               "domain_reads": {"industries": _split_names, "factors": _split_names}}
+
+
+def normalize_output(output: dict) -> dict:
+    """把定義裡為了省大小而寫成文字的清單拆回清單（見 GLOBAL_LEVELS 上面的說明）。
+    後面的檢查、篩選、報告，以及資料庫裡存的輸出，形狀都和以前一樣；本來就是清單的不動（舊的報告、測試用的假輸出）。"""
+    out: dict = {}
+    for key, value in output.items():
+        if key == "data_gaps":
+            out[key] = _split_lines(value)
+        elif isinstance(value, list) and value and all(isinstance(x, dict) for x in value):
+            fixes = _TEXT_LISTS.get(key, {})
+            items = []
+            for x in value:
+                x = dict(x)
+                if "fact_ids" in x:
+                    x["fact_ids"] = _split_names(x["fact_ids"])
+                for field, split in fixes.items():
+                    if field in x:
+                        x[field] = split(x[field])
+                items.append(x)
+            out[key] = items
+        else:
+            out[key] = value
+    return out
+
+
+def stocks_schema(candidates: list[str], held: list[str], watch: list[str], level: int = 0) -> dict:
+    """level：0＝代號寫成 enum；1＝代號是一般字串，由程式檢查（見 GLOBAL_LEVELS 上面的說明）。"""
+    listed = level < 1
     point = _obj({"point": {"type": "string"}, "fact_ids": _ids()})
     prob = {"type": "number", "description": "最後收盤日起 4 週後還原報酬 > 0 的機率（0 到 1）"}
-    level = {"type": "string", "enum": [*hold.LEVELS, hold.NONE],
-             "description": "價位代號；只能用該檔 L 事實列出的，沒有合適的填 none"}
+    price_level = {"type": "string", "enum": [*hold.LEVELS, hold.NONE],
+                   "description": "價位代號；只能用該檔 L 事實列出的，沒有合適的填 none"}
     props: dict = {}
     if candidates:
-        props["picks"] = {"type": "array", "items": _enum(candidates),
+        props["picks"] = {"type": "array", "items": _name(candidates, listed, " candidates 清單裡的代號"),
                           "description": "推薦的候選代號，剛好 picks_wanted 檔，最推薦的排第一"}
         props["passed"] = {"type": "array", "description": "沒有推薦的其餘候選，每檔一筆",
-                           "items": _obj({"code": _enum(candidates), "prob_up_4w": prob,
+                           "items": _obj({"code": _name(candidates, listed, " candidates 清單裡的代號"), "prob_up_4w": prob,
                                           "reason": {"type": "string", "description": "一句話：為什麼沒有選它"}})}
     props["targets"] = {
         "type": "array", "description": "每一檔推薦、每一檔持股、每一檔固定追蹤標的各一筆",
-        "items": _obj({"code": _enum(candidates + held + watch), "prob_up_4w": prob,
+        "items": _obj({"code": _name(candidates + held + watch, listed, " candidates、holdings、watch 清單裡的代號"),
+                       "prob_up_4w": prob,
                        "thesis": {"type": "string", "description": "核心看法（2 到 3 句）"},
                        "global_link": _obj({"direction": {"type": "string", "enum": list(GLOBAL_LINKS)},
                                             "point": {"type": "string",
@@ -270,8 +388,9 @@ def stocks_schema(candidates: list[str], held: list[str], watch: list[str]) -> d
     if held:
         props["holdings"] = {
             "type": "array", "description": "每一檔持股各一筆",
-            "items": _obj({"code": _enum(held), "action": {"type": "string", "enum": list(hold.ACTIONS)},
-                           "add_level": level, "trim_level": level,
+            "items": _obj({"code": _name(held, listed, " holdings 清單裡的代號"),
+                           "action": {"type": "string", "enum": list(hold.ACTIONS)},
+                           "add_level": price_level, "trim_level": price_level,
                            "rationale": {"type": "string", "description": "一到三句：為什麼是這個動作、為什麼選這兩個價位"},
                            "fact_ids": _ids()})}
         props["portfolio_note"] = {"type": "string", "description": "整體持股的 2 到 4 句總結"}
@@ -304,6 +423,15 @@ class SynthesisRefused(SynthesisError):
         self.explanation = explanation
 
 
+class SchemaTooLarge(SynthesisError):
+    """API 不收這份輸出格式定義：編譯出來的文法超過內部上限（HTTP 400）。
+    請求在開始產生之前就被拒絕，回應裡沒有用量；換一份比較精簡的定義可以重送（request_any）。"""
+
+
+# API 說「定義太大」的幾種說法：12-13 實際收到的是第一種；後兩種是文件上寫的（Schema is too complex for compilation）
+GRAMMAR_TOO_LARGE = ("compiled grammar is too large", "too complex for compilation", "schema is too complex")
+
+
 def spent_note(e: SynthesisError) -> str:
     """錯誤訊息後面接的一句：失敗的這一步用掉多少（2026-12-12 起；之前失敗的呼叫不記帳）。"""
     s = getattr(e, "spent", None)
@@ -323,6 +451,7 @@ class SynthesisResult:
     output_tokens: int
     cost_usd: float | None
     stop_reason: str
+    notes: tuple[str, ...] = ()   # 要讓讀報告的人知道的事（例如這次改用了精簡的輸出格式定義）；週報放進「資料狀態」
 
 
 def user_message(prompt: dict, step: str = "") -> str:
@@ -399,7 +528,10 @@ def api_error(e: Exception) -> SynthesisError | None:
         return SynthesisError("找不到可用的 Claude API 憑證：請先執行 `ant auth login`，或設定環境變數 ANTHROPIC_API_KEY"
                               f"（{type(e).__name__}）")
     if isinstance(e, anthropic.APIStatusError):
-        return SynthesisError(f"Claude API 回應錯誤（HTTP {e.status_code}）：{e.message}")
+        text = f"Claude API 回應錯誤（HTTP {e.status_code}）：{e.message}"
+        if e.status_code == 400 and any(h in str(e.message).lower() for h in GRAMMAR_TOO_LARGE):
+            return SchemaTooLarge(text)
+        return SynthesisError(text)
     if isinstance(e, anthropic.APIConnectionError):
         return SynthesisError(f"無法連線到 Claude API：{e}")
     if isinstance(e, anthropic.AnthropicError):
@@ -462,21 +594,51 @@ def request(system: str, user: str, schema: dict, cfg: Config, client=None) -> S
     return parse_message(msg, model, cfg.s("pricing_usd_per_mtok"))
 
 
+def request_any(system: str, user: str, schemas: list[tuple[str, dict]], cfg: Config, client=None,
+                step: str = "AI 呼叫") -> SynthesisResult:
+    """schemas：由完整到精簡的幾份輸出格式定義，每份是（名稱, 定義）。API 說定義太大（SchemaTooLarge）時改送下一份；
+    內容一樣的定義不重送。被拒絕的請求在開始產生之前就擋下來，回應裡沒有用量。
+    全部被拒絕才算失敗；成功的不是第一份時，在結果的 notes 記一句，週報會放進「資料狀態」。"""
+    rejected: list[str] = []
+    tried: list[dict] = []
+    last: SchemaTooLarge | None = None
+    for name, schema in schemas:
+        if schema in tried:
+            continue
+        tried.append(schema)
+        try:
+            r = request(system, user, schema, cfg, client)
+        except SchemaTooLarge as e:
+            rejected.append(name)
+            last = e
+            print(f"{step}：API 不收「{name}」（輸出格式定義太大，HTTP 400，請求在產生之前就被拒絕），改送下一份", flush=True)
+            continue
+        if rejected:
+            names = "、".join(f"「{n}」" for n in rejected)
+            r = replace(r, notes=(*r.notes, f"{step}：API 不收{names}（輸出格式定義太大，HTTP 400；請求在產生之前就被拒絕），"
+                                            f"改用「{name}」才成功"))
+        return r
+    if last is None:
+        raise SynthesisError(f"{step}：沒有可以送的輸出格式定義")
+    raise SynthesisError(f"{last}（{len(rejected)} 份輸出格式定義都被拒絕：{'、'.join(rejected)}）") from last
+
+
 def synthesize_global(prompt: dict, cfg: Config, client=None) -> SynthesisResult:
     """第一次呼叫：prompt 是 FactPack.prompt_global()。"""
     factors = [f["factor"] for f in prompt.get("factors") or []]
     industries = [i["industry"] for i in prompt.get("industries") or []]
     news_codes = [s["code"] for s in prompt.get("news_stocks") or []]
     domain_keys = [d["domain"] for d in prompt.get("domains") or []]
-    return request(SYSTEM_GLOBAL, user_message(prompt, "global"),
-                   global_schema(factors, industries, news_codes, domain_keys), cfg, client)
+    schemas = [(name, global_schema(factors, industries, news_codes, domain_keys, level)) for name, level in GLOBAL_LEVELS]
+    r = request_any(SYSTEM_GLOBAL, user_message(prompt, "global"), schemas, cfg, client, "第一次 AI 呼叫（全球情勢）")
+    return replace(r, output=normalize_output(r.output))
 
 
 def synthesize_stocks(prompt: dict, cfg: Config, client=None) -> SynthesisResult:
     """第二次呼叫：prompt 是 FactPack.prompt_stocks(第一次的輸出)。"""
-    schema = stocks_schema(list(prompt.get("candidates") or []), list(prompt.get("holdings") or []),
-                           list(prompt.get("watch") or []))
-    return request(SYSTEM_STOCKS, user_message(prompt, "stocks"), schema, cfg, client)
+    lists = (list(prompt.get("candidates") or []), list(prompt.get("holdings") or []), list(prompt.get("watch") or []))
+    schemas = [(name, stocks_schema(*lists, level)) for name, level in STOCK_LEVELS]
+    return request_any(SYSTEM_STOCKS, user_message(prompt, "stocks"), schemas, cfg, client, "第二次 AI 呼叫（逐檔評估）")
 
 
 def add_spent(r: SynthesisResult, spent: list[Spent]) -> SynthesisResult:
@@ -503,4 +665,4 @@ def combine(first: SynthesisResult, second: SynthesisResult | None) -> Synthesis
                            fallback_ran=first.fallback_ran or second.fallback_ran,
                            input_tokens=first.input_tokens + second.input_tokens,
                            output_tokens=first.output_tokens + second.output_tokens, cost_usd=cost,
-                           stop_reason=second.stop_reason)
+                           stop_reason=second.stop_reason, notes=(*first.notes, *second.notes))

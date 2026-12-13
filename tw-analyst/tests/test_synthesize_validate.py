@@ -198,7 +198,8 @@ def test_request_shape_of_both_calls(cfg, monkeypatch):
     props = k["output_config"]["format"]["schema"]["properties"]
     assert props["factor_outlook"]["items"]["properties"]["factor"]["enum"] == ["nasdaq"]
     assert props["industry_tilts"]["items"]["properties"]["industry"]["enum"] == ["半導體業"]
-    assert props["transmission"]["items"]["properties"]["affected_industries"]["items"]["enum"] == ["半導體業"]
+    # 傳導路徑的受影響產業：定義裡是一段文字（用頓號隔開），收到後拆回清單，名稱由程式檢查
+    assert props["transmission"]["items"]["properties"]["affected_industries"]["type"] == "string"
     assert "targets" not in props and "picks" not in props
     assert r.output["headline"] == "h"
 
@@ -226,7 +227,190 @@ def test_schema_leaves_out_what_this_report_does_not_have():
     # 沒有因子與產業清單（篩選名單還沒有資料）：不要求這兩張表；空的清單不能寫成 enum
     props = global_schema([], [])["properties"]
     assert "factor_outlook" not in props and "industry_tilts" not in props
-    assert props["transmission"]["items"]["properties"]["affected_industries"]["items"] == {"type": "string"}
+    assert props["transmission"]["items"]["properties"]["affected_industries"]["type"] == "string"
+
+
+def _enum_values(node) -> int:
+    """定義裡所有 enum 的值加起來有幾個。"""
+    if isinstance(node, dict):
+        return len(node.get("enum") or []) + sum(_enum_values(v) for v in node.values())
+    if isinstance(node, list):
+        return sum(_enum_values(v) for v in node)
+    return 0
+
+
+def test_schema_stays_within_the_size_the_api_accepts_and_has_leaner_levels():
+    """2026-12-13：加了「各面向的判讀」之後，第一次呼叫的定義被 API 整個拒絕（HTTP 400，compiled grammar is too large），
+    那份週報沒有產生出來。當天實測的規則：欄位數＋陣列數 ≤ 63 才收（synthesize.SCHEMA_BUDGET，說明在 GLOBAL_LEVELS 上面）。
+    之後改定義（加欄位、加表）超過這個數，這個測試會先擋下來。"""
+    from twanalyst.synthesize import SCHEMA_BUDGET, schema_size
+
+    factors = [f"factor{i}" for i in range(18)]
+    industries = [f"產業{i}" for i in range(23)]
+    news = [str(1101 + i) for i in range(65)]
+    doms = ["finance", "politics", "climate", "epidemic", "opinion", "trends", "science"]
+    assert SCHEMA_BUDGET == 63
+    # 算法本身：物件的欄位數＋陣列數
+    assert schema_size({"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "array", "items": {
+        "type": "object", "properties": {"c": {"type": "number"}}}}}}) == 2 + 1 + 1
+
+    full = global_schema(factors, industries, news, doms)
+    p = full["properties"]
+    assert schema_size(full) == 63 <= SCHEMA_BUDGET                 # 12-13 實測收下的那一份
+    assert schema_size(global_schema(factors, industries, news * 3, doms)) == 63   # 新聞多的那一週也一樣大
+    # 各面向判讀的 9 個欄位都在；直接決定分數與歸類的三個名稱寫成 enum
+    reads = p["domain_reads"]["items"]["properties"]
+    assert list(reads) == ["domain", "read", "observation", "path", "direction", "confidence", "industries", "factors", "fact_ids"]
+    assert reads["domain"]["enum"] == doms
+    assert p["factor_outlook"]["items"]["properties"]["factor"]["enum"] == factors
+    assert p["industry_tilts"]["items"]["properties"]["industry"]["enum"] == industries
+    # 內容只是一串名稱或條列的欄位：定義裡是文字（省大小），收到後由 normalize_output 拆回清單
+    for field in (reads["industries"], reads["factors"], p["transmission"]["items"]["properties"]["affected_industries"]):
+        assert field["type"] == "string" and "頓號" in field["description"] and "一字不差" in field["description"]
+    for field in (p["scenarios"]["items"]["properties"]["triggers"], p["data_gaps"]):
+        assert field["type"] == "string" and "一項一行" in field["description"]
+    assert reads["fact_ids"]["type"] == "array" and p["top_changes"]["items"]["properties"]["fact_ids"]["type"] == "array"
+
+    # 更精簡的一級：事實編號也寫成文字、名稱清單不寫 enum；內容一樣完整（各面向判讀還在）
+    lean = global_schema(factors, industries, news, doms, level=1)
+    q = lean["properties"]
+    assert schema_size(lean) == 56 and set(q) == set(p)
+    assert list(q["domain_reads"]["items"]["properties"]) == list(reads)
+    for field in (q["factor_outlook"]["items"]["properties"]["factor"], q["industry_tilts"]["items"]["properties"]["industry"],
+                  q["domain_reads"]["items"]["properties"]["domain"]):
+        assert "enum" not in field and field["type"] == "string" and "一字不差" in field["description"]
+    for name in ("domain_reads", "top_changes", "scenarios", "transmission", "factor_outlook", "industry_tilts", "stock_news"):
+        ids = q[name]["items"]["properties"]["fact_ids"]
+        assert ids["type"] == "string" and "頓號" in ids["description"]
+    assert _enum_values(lean) < _enum_values(full)
+    # 固定的小選項都還在
+    assert q["domain_reads"]["items"]["properties"]["read"]["enum"] == ["impact", "no_clear_impact", "no_data"]
+    assert q["factor_outlook"]["items"]["properties"]["direction"]["enum"] == ["up", "down", "flat"]
+
+    last = global_schema(factors, industries, news, doms, level=2)
+    assert set(last["properties"]) == set(p) - {"domain_reads"} and "domain_reads" not in last["required"]
+    assert schema_size(last) == 45
+
+    # 第二次呼叫：20 檔候選、6 檔持股，離上限還遠
+    codes = [str(2000 + i) for i in range(20)]
+    assert schema_size(stocks_schema(codes, codes[:6], ["0050"])) == 47 <= SCHEMA_BUDGET
+    s0 = stocks_schema(CANDIDATES, ["2330"], ["0050"])["properties"]
+    s1 = stocks_schema(CANDIDATES, ["2330"], ["0050"], level=1)["properties"]
+    assert set(s0) == set(s1)
+    for field in (s1["picks"]["items"], s1["passed"]["items"]["properties"]["code"], s1["targets"]["items"]["properties"]["code"],
+                  s1["holdings"]["items"]["properties"]["code"]):
+        assert "enum" not in field and field["type"] == "string"
+    assert s1["holdings"]["items"]["properties"]["action"]["enum"] == list(hold.ACTIONS)
+
+
+def test_text_lists_are_split_back_into_lists():
+    """定義裡寫成文字的清單，收到後拆回清單：後面的檢查、篩選、報告看到的形狀和以前一樣。"""
+    from twanalyst.synthesize import normalize_output
+
+    raw = {"headline": "h", "data_gaps": "缺 11 月外銷訂單\n- 預測市場收不到\n\n",
+           "domain_reads": [{"domain": "politics", "read": "impact", "industries": "半導體業、航運業", "factors": "us10y, global_epu",
+                             "fact_ids": ["M1", "N1"]},
+                            {"domain": "trends", "read": "no_data", "industries": "", "factors": "無", "fact_ids": []}],
+           "scenarios": [{"name": "base", "probability": 0.5, "triggers": "美債殖利率跌破 4%\n• 外資連續買超", "fact_ids": "M1、N1"}],
+           "transmission": [{"driver": "d", "affected_industries": "半導體業；電腦及週邊設備業", "fact_ids": "（M1）"}],
+           "factor_outlook": [{"factor": "nasdaq", "fact_ids": ""}], "industry_tilts": [], "stock_news": []}
+    out = normalize_output(raw)
+    assert out["data_gaps"] == ["缺 11 月外銷訂單", "預測市場收不到"]
+    assert out["domain_reads"][0]["industries"] == ["半導體業", "航運業"] and out["domain_reads"][0]["factors"] == ["us10y", "global_epu"]
+    assert out["domain_reads"][1]["industries"] == [] and out["domain_reads"][1]["factors"] == []
+    assert out["domain_reads"][0]["fact_ids"] == ["M1", "N1"]                      # 本來就是清單：不動
+    assert out["scenarios"][0]["triggers"] == ["美債殖利率跌破 4%", "外資連續買超"] and out["scenarios"][0]["fact_ids"] == ["M1", "N1"]
+    assert out["transmission"][0]["affected_industries"] == ["半導體業", "電腦及週邊設備業"]
+    assert out["transmission"][0]["fact_ids"] == ["M1"] and out["factor_outlook"][0]["fact_ids"] == []
+    assert out["industry_tilts"] == [] and out["headline"] == "h" and raw["data_gaps"].startswith("缺")   # 不改到原本的
+    # 舊格式（全部是清單）進來：一模一樣出去
+    old = global_part()
+    assert normalize_output(old) == old
+
+
+class FlakyClient(FakeClient):
+    """前幾次呼叫丟出指定的例外，之後正常回應；記下每一次送出的參數。"""
+
+    def __init__(self, m, errors):
+        super().__init__(m)
+        self.errors = list(errors)
+        self.calls = []
+
+    def _stream(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.errors:
+            raise self.errors.pop(0)
+        return FakeStream(self.m)
+
+
+def test_falls_back_to_a_leaner_schema_when_the_api_says_the_grammar_is_too_large(cfg, monkeypatch, capsys):
+    import anthropic
+    httpx = pytest.importorskip("httpx2")
+    monkeypatch.setenv("TWANALYST_MODEL", "test-model-id")
+    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+
+    def too_large():
+        # 2026-12-13 實際收到的訊息
+        return anthropic.BadRequestError(
+            "400 The compiled grammar is too large, which would cause performance issues. Simplify your tool schemas or "
+            "reduce the number of strict tools. (request_id: req_x, path: /v1/messages, type: invalid_request_error)",
+            response=httpx.Response(400, request=req), body=None)
+
+    prompt = {"factors": [{"factor": "nasdaq", "label": "那斯達克週報酬", "fact_id": "F1"}],
+              "industries": [{"industry": "半導體業", "stocks_in_screen": 5, "fact_id": "I1"}],
+              "news_stocks": [{"code": "2330", "name": "台積電", "fact_ids": ["H1"]}],
+              "domains": [{"domain": "finance", "label": "財經", "fact_ids": ["M1"]}], "facts": []}
+    ok = msg([text_block(json.dumps({"headline": "h"}))])
+
+    # 完整的定義被拒絕一次：改送精簡的，成功；結果帶一句給報告的說明
+    client = FlakyClient(ok, [too_large()])
+    r = synthesize_global(prompt, cfg, client=client)
+    assert r.output == {"headline": "h"} and len(client.calls) == 2
+    sent = [c["output_config"]["format"]["schema"]["properties"] for c in client.calls]
+    assert sent[0]["factor_outlook"]["items"]["properties"]["factor"]["enum"] == ["nasdaq"]
+    assert "enum" not in sent[1]["factor_outlook"]["items"]["properties"]["factor"] and "domain_reads" in sent[1]
+    assert len(r.notes) == 1 and "API 不收「完整的定義」" in r.notes[0] and "改用「更精簡的定義" in r.notes[0]
+    # 定義裡寫成文字的清單，回來時已經拆回清單（這裡的假回應只有 headline，其他欄位不存在就不動）
+    lean_reply = msg([text_block(json.dumps({"headline": "h", "data_gaps": "缺甲\n缺乙",
+                                             "scenarios": [{"name": "base", "triggers": "指標一\n指標二", "fact_ids": "M1、N1"}]}))])
+    got = synthesize_global(prompt, cfg, client=FlakyClient(lean_reply, [too_large()])).output
+    assert got["data_gaps"] == ["缺甲", "缺乙"] and got["scenarios"][0]["triggers"] == ["指標一", "指標二"]
+    assert got["scenarios"][0]["fact_ids"] == ["M1", "N1"]
+    assert "第一次 AI 呼叫（全球情勢）：API 不收「完整的定義」" in capsys.readouterr().out
+    assert client.calls[0]["messages"] == client.calls[1]["messages"]   # 內容一樣，只換定義
+
+    # 連精簡的也被拒絕：拿掉「各面向的判讀」再送（最後手段）
+    client = FlakyClient(ok, [too_large(), too_large()])
+    r = synthesize_global(prompt, cfg, client=client)
+    assert len(client.calls) == 3 and "domain_reads" not in client.calls[2]["output_config"]["format"]["schema"]["properties"]
+    assert "改用「最精簡的定義（沒有「各面向的判讀」這張表）」才成功" in r.notes[0]
+
+    # 全部被拒絕：這一步失敗，訊息說明試過哪幾份；沒有用量
+    with pytest.raises(SynthesisError, match="3 份輸出格式定義都被拒絕") as e:
+        synthesize_global(prompt, cfg, client=FlakyClient(ok, [too_large(), too_large(), too_large()]))
+    assert e.value.spent is None and "compiled grammar is too large" in str(e.value)
+
+    # 一次就成功：不重送、沒有說明
+    client = FlakyClient(ok, [])
+    assert synthesize_global(prompt, cfg, client=client).notes == () and len(client.calls) == 1
+
+    # 其他的 400（例如參數寫錯）不是定義太大：不重送
+    other = anthropic.BadRequestError("400 max_tokens: must be at most 128000", response=httpx.Response(400, request=req), body=None)
+    client = FlakyClient(ok, [other])
+    with pytest.raises(SynthesisError, match="must be at most 128000"):
+        synthesize_global(prompt, cfg, client=client)
+    assert len(client.calls) == 1
+
+    # 第二次呼叫也一樣：代號的 enum 拿掉再送
+    client = FlakyClient(ok, [too_large()])
+    r = synthesize_stocks({"candidates": ["1101", "1102"], "holdings": ["2330"], "watch": ["0050"], "facts": []}, cfg, client=client)
+    codes = [c["output_config"]["format"]["schema"]["properties"]["targets"]["items"]["properties"]["code"] for c in client.calls]
+    assert codes[0]["enum"] == ["1101", "1102", "2330", "0050"] and "enum" not in codes[1]
+    assert "第二次 AI 呼叫（逐檔評估）：API 不收「完整的定義」" in r.notes[0]
+
+    # 兩次呼叫的說明都留到合併後的結果（週報放進「資料狀態」）
+    a = replace(r, notes=("甲",))
+    assert combine(a, replace(r, notes=("乙",))).notes == ("甲", "乙") and add_spent(a, [Spent(1, 1, 0.0, "m")]).notes == ("甲",)
 
 
 def test_requires_model(cfg):
