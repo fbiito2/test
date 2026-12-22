@@ -35,6 +35,9 @@ DEFAULT_JOBS = [
     # 官方政策聲明（聯準會、中央銀行）與全球事件（地震、災害警報、疫情、預印本數量）：2026-12-13 加入
     {"name": "world", "days": "mon-sun", "times": ["07:30", "19:30"],
      "args": ["collect", "--only", "fed,cbc,usgs,gdacs,who,arxiv"], "run_at_start": True},
+    # 個股新聞標題（FinMind）：07:45 收前一天（UTC）的，和週六 09:00 的週報隔一小時以上，FinMind 每小時的額度才不會互相擠掉；
+    # 15:40 是補漏用的，平常沒有東西要收（2026-12-22 加入）
+    {"name": "stocknews", "days": "mon-sun", "times": ["07:45", "15:40"], "args": ["collect", "--only", "stocknews"]},
     {"name": "ptt", "days": "mon-sun", "times": ["08:30", "20:30"], "args": ["collect", "--only", "ptt"]},
     {"name": "report", "days": "sat", "times": ["09:00"], "args": ["report", "--collect"]},
     # GDELT 大部分請求會被限流，一次只收得到一部分：每 2 小時收一次、每次最多 20 分鐘，從最久沒更新的接著收

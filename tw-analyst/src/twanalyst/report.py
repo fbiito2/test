@@ -7,7 +7,7 @@ from collections import Counter
 from datetime import date, timedelta
 
 from twanalyst import holdings as hold
-from twanalyst import attention, domains, journal, progress, screen, weights
+from twanalyst import attention, domains, journal, progress, screen, stocknews, weights
 from twanalyst.config import Config
 from twanalyst.factpack import FactPack, fval, num, pct, pp, sig
 from twanalyst.journal import label_for
@@ -58,6 +58,7 @@ GLOBAL_LINK = {"positive": "有利", "negative": "不利", "mixed": "有利有�
 BASIS_CHARS = 60   # 表格裡「全球情勢的影響」「市場關注度」最多顯示幾個字，完整內容在逐檔說明
 ROLE_ORDER = {"candidate": 0, "holding": 1, "watch": 2}
 THESIS_CHARS = 80   # 表格裡的「核心看法」最多顯示幾個字，完整內容在逐檔說明
+PASSED_NEWS = 3     # 沒推薦的候選，每檔最多列幾件新聞
 _ANCHOR_OK = re.compile(r"[0-9A-Za-z]+")
 
 
@@ -104,6 +105,27 @@ def headline_line(h: dict) -> str:
     url = md_url(h.get("url"))
     title = md(h.get("title"))
     return f"- [{h['id']}] {h['date']} {md(h.get('domain'))}：" + (f"[{title}]({url})" if url else title)
+
+
+def news_item(it: dict) -> str:
+    """個股新聞一件：日期、標題（連到原文）、媒體。"""
+    url, title = md_url(it.get("link")), md(it.get("title"))
+    more = f"等 {it['outlets']} 家" if int(it.get("outlets") or 1) > 1 else ""
+    return f"{stocknews.taipei_day(it.get('published'))} " + (f"[{title}]({url})" if url else title) + f"（{md(it.get('source') or '—')}{more}）"
+
+
+def stock_news_lines(fp: FactPack, code: str, title: str = "最近的新聞", limit: int | None = None) -> list[str]:
+    """一檔股票最近的新聞，標題點得開。2026-12-22 之前的報告沒有這份資料，整段不出現。"""
+    by = fp.sections.get("stocknews_targets")
+    if by is None or code.startswith("00"):   # ETF 不收個股新聞
+        return []
+    s = by.get(code)
+    if not s:
+        return [f"**{title}：** 這幾天沒有可以列的報導（沒有收到，或收到的都濾掉了：排行與例行整理、只報漲跌、講的不是這家公司）。", ""]
+    items = s["items"][:limit] if limit else s["items"]
+    shown = sorted(items, key=lambda it: str(it.get("published")), reverse=True)
+    some = f"，列 {len(shown)} 件" if s["n"] > len(shown) else ""
+    return [f"**{title}**（{s['n']} 件不同的報導{some}）{cite(s.get('ids'))}", ""] + [f"- {news_item(it)}" for it in shown] + [""]
 
 
 def chart(name: str) -> list[str]:
@@ -624,7 +646,8 @@ def news_table(stock_news: list[dict], fp: FactPack) -> list[str]:
              NEWS_STANCE.get(s.get("stance"), md(s.get("stance"))), prob_cell(s.get("confidence")),
              md(s.get("reason")), cite(s.get("fact_ids"))]
             for s in sorted(stock_news, key=lambda s: (s.get("stance") != "favor", -(s.get("confidence") or 0)))]
-    return out + ["AI 依中央社標題、上市櫃重大訊息與 PTT 股票板的篇數判斷；"
+    media = "各家媒體的個股新聞標題、" if fp.sections.get("stocknews") else ""   # 2026-12-22 之前的報告沒有這份資料
+    return out + [f"AI 依中央社標題、{media}上市櫃重大訊息與 PTT 股票板的篇數判斷；"
                   "程式把「方向 × 信心」放進篩選分數的「新聞輿論」一項（表上沒有的股票是 0）。", ""] + chart("news") + [
                   table(["標的", "看法", "信心", "理由", "依據"], rows), ""]
 
@@ -646,8 +669,8 @@ def taiwan_news_section(fp: FactPack) -> list[str]:
     from twanalyst.sources.cna import FEED_LABELS
 
     s = fp.sections
-    cw, aw, pw = s.get("cna") or {}, s.get("announcements") or {}, s.get("ptt")
-    if not (cw.get("n") or aw.get("n_all") or pw):
+    cw, aw, pw, sn = s.get("cna") or {}, s.get("announcements") or {}, s.get("ptt"), s.get("stocknews") or {}
+    if not (cw.get("n") or aw.get("n_all") or pw or sn.get("id")):
         return []
     out = ["## 台灣新聞與輿論", ""]
     if cw.get("id"):
@@ -657,6 +680,15 @@ def taiwan_news_section(fp: FactPack) -> list[str]:
         if heads:
             out += [f"<details><summary>交給 AI 的中央社標題（{len(heads)} 則）</summary>", ""]
             out += [cna_line({**h, "category": FEED_LABELS.get(h.get("category"), h.get("category"))}) for h in heads]
+            out += ["", "</details>", ""]
+    if sn.get("id"):
+        f = fp.fact(sn["id"])
+        out += [f"- {md(f.text if f else '')} [{sn['id']}](#fact-{sn['id']})", ""]
+        if sn.get("stocks"):
+            out += [f"<details><summary>判斷全球情勢時給 AI 看的個股新聞（{len(sn['stocks'])} 檔）</summary>", ""]
+            for x in sn["stocks"]:
+                out += [f"- {md(x['code'])} {md(x['name'])}（{x['n']} 件，{fact_link(x['id'])}）："
+                        + "；".join(news_item(it) for it in x["items"])]
             out += ["", "</details>", ""]
     if aw.get("id"):
         f = fp.fact(aw["id"])
@@ -674,8 +706,10 @@ def taiwan_news_section(fp: FactPack) -> list[str]:
                  num(x.get("prev_per_day"), 1), f"[{x['id']}](#fact-{x['id']})"] for x in pw.get("stocks") or [] if x.get("id")]
         if rows:
             out += [table(["標的", "標題提到的篇數", "[標的]文看多", "[標的]文看空", "之前每天平均", "事實"], rows), ""]
-    out += ["- 中央社的標題只代表媒體報導了什麼；重大訊息是公司自己的公告（已排除法說會、自結損益、資金貸與等例行公告）；"
-            "PTT 只計算標題的篇數，程式不讀內文、也不把標題交給 AI。三者都是 2026-12-11 才開始收集。", ""]
+    out += ["- 中央社與各家媒體的標題只代表媒體報導了什麼（標題裡法人的獲利預估與目標價是券商的看法，不是公司公布的）；"
+            "重大訊息是公司自己的公告（已排除法說會、自結損益、資金貸與等例行公告）；"
+            "PTT 只計算標題的篇數，程式不讀內文、也不把標題交給 AI。中央社、重大訊息與 PTT 從 2026-12-11 開始收集，"
+            "各家媒體的個股新聞從 2026-12-22 開始。", ""]
     return out
 
 
@@ -777,6 +811,7 @@ def detail_sections(fp: FactPack, output: dict, picks: list[str], judged: dict, 
         out += ["", f"**失效條件：** {md(j.get('invalidation'))}", ""]
         if j.get("watch_next"):
             out += ["**接下來觀察：** " + "；".join(md(w) for w in j["watch_next"]), ""]
+        out += stock_news_lines(fp, str(code))
         if t.get("disposal"):
             d = t["disposal"]
             out += [f"**注意：** 目前是處置股票（{d.get('start_date')} ～ {d.get('end_date')}）。", ""]
@@ -796,6 +831,12 @@ def detail_sections(fp: FactPack, output: dict, picks: list[str], judged: dict, 
                  prob_cell(p.get("prob_up_4w")), prob_cell(rows_by[p["code"]].get("base_rate")), md(p.get("reason"))]
                 for p in sorted(passed, key=lambda p: -(p.get("prob_up_4w") or 0))]
         out += [table(["標的", "產業", "篩選名次", f"{fp.horizon_weeks}週上漲機率", "基準率", "沒有選的理由"], rows), ""]
+        if fp.sections.get("stocknews_targets") is not None:
+            # 沒推薦的也列新聞：使用者 2026-12-22 拿一檔沒被推薦的股票的新聞來問，週報裡只有一句沒選的理由
+            out += ["### 沒推薦的候選最近的新聞", "",
+                    f"每檔最多列 {PASSED_NEWS} 件，點標題看原文；論壇貼文、排行與例行整理、只報漲跌、講的不是這家公司的不算。", ""]
+            for p in sorted(passed, key=lambda p: -(p.get("prob_up_4w") or 0)):
+                out += stock_news_lines(fp, str(p["code"]), f"{md(p['code'])} {md(rows_by[p['code']]['name'])}", PASSED_NEWS)
     return out
 
 
@@ -1144,7 +1185,8 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
             "- arXiv API：只用各分類的論文篇數（中繼資料 CC0）。Thank you to arXiv for use of its open access interoperability."]
     if any(m.source == "finmind" for m in cfg.macro_series) or any(
             st["source"] == "finmind" and st["last_ok"] for st in fp.source_status):
-        out += ["- FinMind（僅供研究參考；原始資料不得轉散布）：台股歷史股價與法人資料、美股指數、美國公債殖利率、原油價格、臺幣匯率"]
+        out += ["- FinMind（僅供研究參考；原始資料不得轉散布）：台股歷史股價與法人資料、美股指數、美國公債殖利率、原油價格、臺幣匯率、"
+                "個股新聞的標題與連結（新聞的著作權屬於各家媒體）"]
     if cfg.s("ptt", "enabled", default=False):
         out += ["- PTT（只使用看板索引頁的每日計數）"]
     return "\n".join(out) + "\n"

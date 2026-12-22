@@ -642,8 +642,9 @@ def news_chart(fp: FactPack, output: dict | None) -> str:
         items.append((f"<b>{esc(code)}</b> {esc(names.get(code, ''))}", SIGN[s["stance"]], s.get("confidence"),
                       f"<b>{num(s.get('confidence'), 2)}</b> {word}",
                       f"{code} {names.get(code, '')}：新聞輿論{word}，信心 {num(s.get('confidence'), 2)}"))
+    media = "各家媒體的個股新聞標題、" if fp.sections.get("stocknews") else ""
     return _stance_chart("news", "新聞輿論：AI 判斷對個股有利或不利", "長條往右＝有利（紅）、往左＝不利（藍）；長度是信心（0 到 1）",
-                         items, "有利", "不利", "依中央社標題、上市櫃重大訊息與 PTT 股票板的篇數判斷；理由與依據在下面的表格。")
+                         items, "有利", "不利", f"依中央社標題、{media}上市櫃重大訊息與 PTT 股票板的篇數判斷；理由與依據在下面的表格。")
 
 
 def build_all(cfg: Config, fp: FactPack, output: dict | None) -> dict[str, str]:

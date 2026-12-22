@@ -13,6 +13,8 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterable
 
+from twanalyst import stocknews
+from twanalyst.stocknews import base_name
 from twanalyst.store import Connection
 
 # 代號要像獨立的一個詞：前後不能是英數字；後面接這些字時多半是數量或年份（2026年、2025元、1800點），不算
@@ -29,38 +31,115 @@ DEFAULT_ROUTINE = [
 ]
 
 
+_HAN = re.compile(r"[一-鿿]")
+# 兩個字的簡稱前面或後面是這些字時，多半真的在講那家公司（「面板廠友達光電」「和椿看好」「威剛等 4 公司」）
+_BEFORE_NAME = re.compile(r"(?:[廠商與]|攜手|聯手|調[升降]|[升降]評|點名|[買賣]超|取得)$")
+_AFTER_NAME = re.compile(
+    r"[股與和及跟等攜擬將獲拿搶看估砸喊宣也董總執法營明今旗遭被逾漲跌在赴]|科技|電子|電機|光電|精密|機械|工業|企業|控股|集團|副總|首次|"
+    r"子公司|合作|打造|目標價|受惠|普通股|擴產|擴廠|產能")
+_AND = frozenset(["", "和", "及", "跟", "與"])   # 兩家公司的名稱連著寫，中間最多隔這個字
+
+
 class StockMatcher:
     """names：代號 → 名稱與別名。aliases：太常見、會和一般用語混淆的簡稱 → 改用來比對的全名（空清單＝不用名稱比對）。
-    名稱比對時長的優先（「長榮航」不會同時算成「長榮」）；代號只比對篩選名單裡的。"""
+    名稱比對時長的優先（「長榮航」不會同時算成「長榮」）；代號只比對篩選名單裡的。
 
-    def __init__(self, names: dict[str, Iterable[str]], aliases: dict[str, list[str]] | None = None):
+    兩個字的簡稱很容易剛好出現在別的詞裡。2026-12-22 查近 11 天的中央社標題：120 次比對有 12 次配錯，例如「新產線」→ 新產、
+    「韓亞航空」→ 亞航、「重大成果」→ 大成、「美國建國」→ 國建、「角力新局」→ 力新。所以兩個字的簡稱要像獨立的一個詞才算：
+    前面或後面是標題的頭尾、標點、空白、數字、英文，或和另一家公司的名稱連著（「廣達和緯創」），或前後接著 _BEFORE_NAME、
+    _AFTER_NAME 的字。全是英文字母與數字的名稱，前後不能再接英文字母或數字。
+    這樣擋不掉的（「…AI 新產線…」前面剛好是空白、「謝裕民」是人名）寫在 traps：含有簡稱、但不是在講那家公司的詞。
+    others：不在篩選名單裡的公司名稱；其中含有名單內簡稱的（長榮航太含有長榮航）也當成 traps。"""
+
+    def __init__(self, names: dict[str, Iterable[str]], aliases: dict[str, list[str]] | None = None,
+                 traps: Iterable[str] = (), others: Iterable[str] = ()):
         aliases = aliases or {}
         self.codes = set(names)
-        self.term_code: dict[str, str] = {}
+        self.term_code: dict[str, str | None] = {}
+        self.spellings: dict[str, set[str]] = {}   # 每檔的所有寫法，包括太常見而不拿來比對的簡稱（about 用）
         for code, ns in names.items():
+            own = self.spellings.setdefault(code, set())
             for n in ns:
                 n = str(n or "").strip()
                 if len(n) < 2:
                     continue
+                own |= {n, stocknews.bare_name(n)}
                 for term in (aliases[n] if n in aliases else [n]):
                     term = str(term).strip()
                     if len(term) >= 2:
                         self.term_code.setdefault(term, code)
+                        own.add(term)
+        known = {t for own in self.spellings.values() for t in own}
+        longer = [t for t in {str(o or "").strip() for o in others} if len(t) > 2 and any(k in t and k != t for k in known)]
+        for t in [*traps, *longer]:   # 比簡稱長，會先被比對到，然後不算任何一家
+            t = str(t).strip()
+            if t and t not in self.term_code:
+                self.term_code[t] = None
         terms = sorted(self.term_code, key=len, reverse=True)
         self._names = re.compile("|".join(re.escape(t) for t in terms)) if terms else None
 
+    def _hits(self, text: str) -> Iterable[tuple[str, str, int, int, bool]]:
+        """（簡稱, 代號, 起, 訖, 算不算）；不算的留著給檢查用。"""
+        ms = [(m.start(), m.end(), m.group(0)) for m in self._names.finditer(text)] if self._names is not None else []
+        for i, (a, b, term) in enumerate(ms):
+            code = self.term_code[term]
+            if code is None:
+                continue
+            beside = (i > 0 and text[ms[i - 1][1]:a] in _AND and self.term_code[ms[i - 1][2]]) or (
+                i + 1 < len(ms) and text[b:ms[i + 1][0]] in _AND and self.term_code[ms[i + 1][2]])
+            yield term, code, a, b, bool(_stands(text, a, b) or (beside and not term.isascii()))
+
     def find(self, text: str) -> list[str]:
+        text = text or ""
         found: list[str] = []
-        if self._names is not None:
-            for m in self._names.finditer(text or ""):
-                c = self.term_code[m.group(0)]
-                if c not in found:
-                    found.append(c)
-        for m in _CODE.finditer(text or ""):
+        for _, c, _, _, ok in self._hits(text):
+            if ok and c not in found:
+                found.append(c)
+        for m in _CODE.finditer(text):
             c = m.group(1)
             if c in self.codes and c not in found and not (c.isdigit() and int(c) in YEARLIKE):
                 found.append(c)
         return found
+
+    def about(self, code: str, title: str) -> bool:
+        """資料來源說這則是這檔的新聞，標題真的在講它嗎？FinMind 的歸類大致是看標題有沒有寫到公司（2026-12-22 查 2,698 則，
+        只有 2 則沒寫到簡稱或代號），所以會配錯：有一則社會新聞裡的綽號剛好含有某家公司的簡稱，就歸給了那家公司。
+
+        find 認得就算。find 不認的（「上銀」「創意」這類一般用語的簡稱，或夾在句子中間的兩個字），既然來源已經歸給這檔，條件放寬成：
+        拿掉別家公司較長的名稱與 name_traps 之後，簡稱還像獨立的一個詞；不像的話，標題要有講到原因（stocknews.REASON）。"""
+        title = title or ""
+        if code in self.find(title):
+            return True
+        told = bool(stocknews.REASON.search(title))
+        own = self.spellings.get(code, set())
+        rest = title
+        for t in sorted((t for t in self._not_mine(code) if any(n in t and n != t for n in own)), key=len, reverse=True):
+            rest = rest.replace(t, "□")
+        for n in own:
+            at = rest.find(n)
+            while at >= 0:
+                if _stands(rest, at, at + len(n)) or (told and not n.isascii()):
+                    return True
+                at = rest.find(n, at + 1)
+        return False
+
+    def without_names(self, text: str) -> str:
+        """拿掉標題裡的公司名稱（不含 traps）：看標題講了什麼事時，名稱本身的字不能算（「某某資安」不等於資安事件）。"""
+        return self._names.sub(lambda m: "" if self.term_code[m.group(0)] else m.group(0), text) if self._names else text
+
+    def _not_mine(self, code: str) -> set[str]:
+        """不屬於這檔的所有名稱：別家公司的，和不算任何一家的。"""
+        return {t for t, c in self.term_code.items() if c != code} | {
+            t for c, own in self.spellings.items() if c != code for t in own}
+
+
+def _stands(text: str, a: int, b: int) -> bool:
+    """text[a:b] 這個名稱在標題裡像不像獨立的一個詞（規則見 StockMatcher）。三個字以上的中文名稱不必看前後。"""
+    left, right = text[max(0, a - 1):a], text[b:b + 1]
+    if text[a:b].isascii():
+        return not re.match(r"[0-9A-Za-z]", left) and not re.match(r"[0-9A-Za-z]", right)
+    return bool(b - a > 2 or not _HAN.match(left) or not _HAN.match(right)
+                or _BEFORE_NAME.search(text[max(0, a - 2):a]) or _AFTER_NAME.match(text, b))
 
 
 def matcher_for(conn: Connection, cfg) -> tuple[StockMatcher, dict[str, str]]:
@@ -69,20 +148,28 @@ def matcher_for(conn: Connection, cfg) -> tuple[StockMatcher, dict[str, str]]:
 
     names: dict[str, list[str]] = {}
     label: dict[str, str] = {}
+
+    def both(name: str) -> list[str]:
+        """簡稱帶註記的（「國巨*」「世芯-KY」），媒體標題通常只寫前面：兩種都比對。2026-12-22 之前只比對帶註記的，
+        所以標題寫「國巨」的新聞從來沒有算到國巨。"""
+        return list(dict.fromkeys([name, base_name(name)]))
+
     for m in universe.member_rows(conn):
         if m.get("name"):
-            names.setdefault(m["code"], []).append(m["name"])
+            names.setdefault(m["code"], []).extend(both(m["name"]))
             label[m["code"]] = m["name"]
     for t in cfg.targets:
-        names.setdefault(t.code, []).extend([t.name, *t.aliases])
+        names.setdefault(t.code, []).extend([*both(t.name), *t.aliases])
         label.setdefault(t.code, t.name)
     held = {h.code for h in cfg.holdings}
     for r in conn.execute("SELECT code, name FROM securities").fetchall():  # 持股的名稱存在這裡
         if r["code"] in held and r["name"] and r["code"] not in names:
-            names[r["code"]] = [r["name"]]
+            names[r["code"]] = both(r["name"])
             label[r["code"]] = r["name"]
+    others = [base_name(r["name"]) for r in conn.execute("SELECT code, name FROM universe WHERE member=0").fetchall()
+              if r["name"] and r["code"] not in names]
     aliases = {str(k): [str(x) for x in (v or [])] for k, v in (cfg.s("news", "ambiguous_names", default={}) or {}).items()}
-    return StockMatcher(names, aliases), label
+    return StockMatcher(names, aliases, cfg.s("news", "name_traps", default=[]) or [], others), label
 
 
 def is_routine(subject: str, patterns: Iterable[str]) -> bool:
@@ -270,6 +357,92 @@ def _short(s: str, n: int) -> str:
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
+def announcement_text(s: dict, name: str, subject_chars: int) -> str:
+    """一檔股票的重大訊息事實（s 是 announcements_week 的 stocks 裡的一筆）。"""
+    items = "；".join(f"{r['ann_date'][5:]} {_short(r['subject'], subject_chars)}"
+                     + (f"（{r['count']} 則）" if r.get("count", 1) > 1 else "")
+                     + (f"〔說明：{r['note']}〕" if r.get("note") else "") for r in s["items"])
+    shown = sum(r.get("count", 1) for r in s["items"])
+    more = f"（另有 {s['n'] - shown} 則未列）" if s["n"] > shown else ""
+    return f"[重大訊息] {s['code']} {name}：{s['n']} 則非例行公告：{items}{more}"
+
+
+def missing_announcements(conn: Connection, cfg, as_of: date, codes: Iterable[str]) -> dict[str, str]:
+    """這幾檔的重大訊息事實（代號 → 文字；沒有非例行公告的不在裡面）。第一次呼叫只列得下公告最多的幾檔
+    （news.announce_max_stocks），候選股自己只有一則時會被擠掉——偏偏那一則可能就是「澄清媒體報導」。"""
+    codes = set(codes)
+    if not codes:
+        return {}
+    chars = int((cfg.s("news", default={}) or {}).get("announce_subject_chars", 80))
+    return {s["code"]: announcement_text(s, s["name"], chars) for s in announcements_week(conn, cfg, as_of, codes)["stocks"]}
+
+
+# ---------- 個股新聞標題（FinMind 彙整的各家媒體，2026-12-22 加入） ----------
+
+def headline_facts(conn: Connection, cfg, as_of: date, add, sections: dict, order: list[str]) -> list[str]:
+    """第一階段的個股新聞事實（C 開頭）：一筆總覽，加上最多 first_max_stocks 檔、每檔幾件標題。
+    order：希望先給 AI 看的順序（比較可能進候選的在前），不在裡面的排在後面。
+    併進 sections 的 news_by_code、news_stocks（AI 可以對這些股票表態）。回傳警示。"""
+    s = lambda key, default: cfg.s("stocknews", key, default=default)  # noqa: E731
+    if not s("enabled", True):
+        return []
+    matcher, label = matcher_for(conn, cfg)
+    wk = stocknews.week(conn, cfg, as_of, label, matcher)
+    if not wk["n_raw"]:
+        return ["個股新聞（stocknews）最近沒有收到任何標題，原因見「資料狀態」表"]
+    stocks = wk["stocks"]
+    # 只有「有講到原因或事件」的股票才值得佔第一次的名額；其餘等進了候選再看
+    told = [c for c in stocks if stocknews.REASON.search(stocks[c][0]["title"])]
+    rank = {c: i for i, c in enumerate(order)}
+    told.sort(key=lambda c: (rank.get(c, len(rank)), -len(stocks[c]), c))
+    chosen = told[:int(s("first_max_stocks", 60))]
+    per = int(s("first_per_stock", 3))
+    lost = "、".join(f"{k} {v}" for k, v in sorted(wk["dropped"].items(), key=lambda kv: -kv[1]))
+    fid = add("C", "stocknews",
+              f"[個股新聞] 各家媒體的標題（FinMind 彙整）：最近 {wk['days']} 天（{wk['first']}～{wk['last']}）收到 {wk['n_raw']:,} 則"
+              + (f"，不算新聞的濾掉（{lost}）" if lost else "")
+              + f"，同一件事合成一件之後，{len(label)} 檔裡 {len(stocks)} 檔有新聞。以下逐檔列出其中 {len(chosen)} 檔，"
+              f"每檔最多 {per} 件（標題講到原因或事件的優先）；括號是媒體，「等 N 家」是有幾家報導同一件事。"
+              "沒有 C 事實的股票＝沒有列出或沒有收到，不代表沒有事")
+    out = []
+    by_code = sections.setdefault("news_by_code", {})
+    for c in chosen:
+        items = stocks[c][:per]
+        cid = add("C", "stocknews", stocknews.stock_text(c, label[c], items, len(stocks[c]), wk["days"]), c)
+        by_code.setdefault(c, []).append(cid)
+        out.append({"code": c, "name": label[c], "id": cid, "n": len(stocks[c]), "items": items})
+    sections["news_stocks"] = [{"code": c, "name": label.get(c, c), "fact_ids": ids}
+                               for c, ids in sorted(by_code.items(), key=lambda kv: (-len(kv[1]), kv[0]))]
+    sections["stocknews"] = {"id": fid, "days": wk["days"], "n_raw": wk["n_raw"], "n_stocks": len(stocks), "n_codes": len(label),
+                             "stocks": out}
+    return []
+
+
+def headline_facts_for(conn: Connection, cfg, as_of: date, add, sections: dict, names: dict[str, str]) -> dict[str, list[str]]:
+    """第二階段：候選、持股、固定追蹤的個股新聞，每檔最多 per_stock 件（第一階段給過的不重複列）。
+    回傳 代號 → 這次新增的事實編號；sections["stocknews_targets"] 存每檔的完整清單，給報告列標題與連結。"""
+    if not cfg.s("stocknews", "enabled", default=True) or not names:
+        return {}
+    per = int(cfg.s("stocknews", "per_stock", default=6))
+    wk = stocknews.week(conn, cfg, as_of, names, matcher_for(conn, cfg)[0])
+    before = {s["code"]: s for s in (sections.get("stocknews") or {}).get("stocks") or []}
+    new: dict[str, list[str]] = {}
+    shown: dict[str, dict] = {}
+    for code, name in names.items():
+        items = wk["stocks"].get(code) or []
+        if not items:
+            continue
+        had = before.get(code)
+        seen = {it["title"] for it in had["items"]} if had else set()
+        top = items[:per]
+        rest = [it for it in top if it["title"] not in seen]
+        if rest:
+            new[code] = [add("C", "stocknews", stocknews.stock_text(code, name, rest, len(items), wk["days"], rest=bool(had)), code)]
+        shown[code] = {"n": len(items), "items": top, "ids": ([had["id"]] if had else []) + new.get(code, [])}
+    sections["stocknews_targets"] = shown
+    return new
+
+
 def global_facts(conn: Connection, cfg, as_of: date, add) -> dict:
     """第一階段的新聞輿論事實，add(prefix, cat, text, code=None) 會回傳事實編號：
       N：中央社標題的總覽；H：中央社標題（標示「中央社」）；B：重大訊息（每檔一筆＋總覽）；R：PTT 股票板的篇數（只有計數）。
@@ -317,14 +490,7 @@ def global_facts(conn: Connection, cfg, as_of: date, add) -> dict:
             text += "。逐檔事實裡〔說明：…〕是公告「說明」欄的原文摘錄（例如被澄清的報導內容與公司的回應、受裁罰的原因）"
         aw["id"] = add("B", "announcement", text)
         for s in aw["stocks"]:
-            items = "；".join(f"{r['ann_date'][5:]} {_short(r['subject'], subj_max)}"
-                             + (f"（{r['count']} 則）" if r.get("count", 1) > 1 else "")
-                             + (f"〔說明：{r['note']}〕" if r.get("note") else "") for r in s["items"])
-            shown = sum(r.get("count", 1) for r in s["items"])
-            more = f"（另有 {s['n'] - shown} 則未列）" if s["n"] > shown else ""
-            s["id"] = add("B", "announcement",
-                          f"[重大訊息] {s['code']} {label.get(s['code'], s['name'])}：{s['n']} 則非例行公告：{items}{more}",
-                          s["code"])
+            s["id"] = add("B", "announcement", announcement_text(s, label.get(s["code"], s["name"]), subj_max), s["code"])
             by_code[s["code"]].append(s["id"])
     out["announcements"] = aw
 

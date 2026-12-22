@@ -5,7 +5,7 @@ from __future__ import annotations
 from twanalyst import store, universe
 from twanalyst.context import Context
 from twanalyst.sources import PartialFailure, cna, gdelt, gpr, macro, mops, ndc, noaa, polymarket, ptt, tpex, twse
-from twanalyst.sources import arxiv, cbc, fed, finmind, gdacs, usgs, who
+from twanalyst.sources import arxiv, cbc, fed, finmind, gdacs, stocknews, usgs, who
 
 SOURCES = {
     # 總經序列（settings.yaml 的 macro_series）：FinMind、紐約聯準銀行、美國勞工統計局、policyuncertainty.com、聯準會理事會。
@@ -27,6 +27,8 @@ SOURCES = {
     "mops": mops.collect,          # 上市櫃重大訊息（只給最近一天，要每天收）
     "finmind": finmind.collect,
     "universe": universe.collect,  # 全市場篩選名單與歷史股價（用 FinMind 補，排在 finmind 之後共用每小時額度）
+    # 個股新聞標題（FinMind，每檔每天一個請求）：排在 finmind、universe 之後，額度先給行情與歷史股價（2026-12-22 加入）
+    "stocknews": stocknews.collect,
     "cna": cna.collect,            # 中央社 RSS（每個分類只有最新 20 則，要常收）
     "ptt": ptt.collect,            # 要用篩選名單比對股票名稱，排在 universe 之後
     "gdelt": gdelt.collect,  # 最慢（每 6 秒一次請求），放最後
@@ -37,6 +39,7 @@ def run_collect(ctx: Context, only: list[str] | None = None, skip: list[str] | N
     unknown = [s for s in (only or []) + (skip or []) if s not in SOURCES]
     if unknown:
         raise ValueError(f"未知的資料來源：{unknown}；可用：{list(SOURCES)}")
+    ctx.full_run = only is None
     results = []
     for name, fn in SOURCES.items():
         if only and name not in only:
@@ -47,7 +50,7 @@ def run_collect(ctx: Context, only: list[str] | None = None, skip: list[str] | N
         if name == "ptt" and not ctx.cfg.s("ptt", "enabled", default=False):
             results.append({"source": name, "status": "skipped", "rows": 0, "message": "未開啟"})
             continue
-        if name == "universe" and not ctx.cfg.s("universe", "enabled", default=True):
+        if name in ("universe", "stocknews") and not ctx.cfg.s(name, "enabled", default=True):
             results.append({"source": name, "status": "skipped", "rows": 0, "message": "未開啟"})
             continue
         ctx.log(f"[{name}] 收集中…")

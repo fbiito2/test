@@ -148,6 +148,13 @@ CREATE TABLE IF NOT EXISTS fetch_log (
   attempt INTEGER,            -- 那一輪的第幾次請求（被擋的也算一次，所以連號＝成功之後緊接著的那個也過了）
   rows INTEGER,
   PRIMARY KEY (source, unit, fetched_at));
+
+CREATE TABLE IF NOT EXISTS stock_news (
+  code TEXT NOT NULL,
+  published TEXT NOT NULL,    -- 媒體發布的時間（UTC，YYYY-MM-DD HH:MM:SS）
+  title TEXT NOT NULL,        -- 原樣存（後面可能帶媒體名稱）；整理在 stocknews.py
+  source TEXT, link TEXT, fetched_at TEXT,
+  PRIMARY KEY (code, published, title));
 """
 
 # 表已經存在時 CREATE TABLE IF NOT EXISTS 不會補新欄位：舊資料庫缺的欄位在連線時補上（表, 欄位, SQLite 型別）
@@ -156,7 +163,7 @@ ADDED_COLUMNS = [("predictions", "role", "TEXT"), ("articles", "category", "TEXT
 
 TABLES = ["series_obs", "prices", "price_events", "revenue", "valuation", "articles", "pm_markets",
           "runs", "reports", "predictions", "universe_prices", "universe", "disposals", "securities", "listings",
-          "announcements", "screen_scores", "fetch_log"]
+          "announcements", "screen_scores", "fetch_log", "stock_news"]
 IDENTITY_TABLES = ["runs", "reports"]  # id 自動編號的表
 
 
@@ -345,6 +352,14 @@ def last_fetches(conn: Connection, source: str) -> dict[str, str]:
     """每個 unit 最後一次成功收到的時間（UTC，ISO 格式）；沒收到過的不在裡面。"""
     return {r["unit"]: str(r["t"]) for r in conn.execute(
         "SELECT unit, MAX(fetched_at) AS t FROM fetch_log WHERE source=? GROUP BY unit", (source,)).fetchall()}
+
+
+def upsert_stock_news(conn: Connection, rows: Sequence[dict]) -> int:
+    conn.executemany(
+        """INSERT INTO stock_news(code, published, title, source, link, fetched_at)
+           VALUES (:code,:published,:title,:source,:link,:fetched_at)
+           ON CONFLICT(code, published, title) DO UPDATE SET source=excluded.source, link=excluded.link""", rows)
+    return len(rows)
 
 
 def upsert_announcements(conn: Connection, rows: Sequence[dict]) -> int:

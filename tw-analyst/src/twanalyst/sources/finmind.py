@@ -202,6 +202,11 @@ class Client:
         self.limit = int(ctx.cfg.s("finmind", "requests_per_hour", default=0) or (560 if self.token else 280))
         ctx.http.set_min_interval(HOST, float(ctx.cfg.s("finmind", "min_interval_seconds", default=1.0)))
 
+    def used(self) -> int:
+        """這個程序最近一小時送了幾次請求。"""
+        now = self.ctx.http.clock()
+        return sum(1 for t in _SENT if now - t < 3600)
+
     def _take(self) -> None:
         http = self.ctx.http
         now = http.clock()

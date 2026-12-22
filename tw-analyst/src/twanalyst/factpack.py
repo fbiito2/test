@@ -13,7 +13,8 @@ build() 一次做完兩個階段（不篩選，只有固定追蹤標的與持股
   I 產業概況（篩選名單內）         D 產業營收                J 過往判斷紀錄
   S 個別標的（價格、估值、營收）   K 篩選名次與因子敏感度    Q 持股部位    L 參考價位
   X 曝險假設與歷史檢驗             E 即將發生的除權息        R PTT 股票板的篇數（只有計數）
-  A 市場關注度（產業、題材、個股的成交是否異常活躍）"""
+  A 市場關注度（產業、題材、個股的成交是否異常活躍）
+  C 個股新聞標題（FinMind 彙整的各家媒體；第一階段列一部分，候選、持股與固定追蹤在第二階段補齊）"""
 
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ import pandas as pd
 
 from twanalyst import holdings as hold
 from twanalyst import attention, domains, journal, progress, screen, signals, store, universe, world
-from twanalyst.news import global_facts as news_facts
+from twanalyst.news import global_facts as news_facts, headline_facts, headline_facts_for, missing_announcements
 from twanalyst.config import MACRO_SOURCE_LABELS, Config, Target
 from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
 from twanalyst.sensitivity import SensitivityResult, run as run_sensitivity
@@ -567,6 +568,9 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
                     att["new_id"] = add("A", "attention", text)
             sections["attention"] = att
 
+    # --- 個股新聞標題（FinMind 彙整的各家媒體）：要先知道哪些股票比較可能進候選，所以排在因子與關注度之後 ---
+    warnings += headline_facts(conn, cfg, as_of, add, sections, news_order(conn, cfg, prep, sections.get("attention") or {}))
+
     # --- 產業營收（全體，以及年增最高與最低的產業） ---
     ind = signals.industry_revenue(conn, [])
     if ind:
@@ -615,6 +619,26 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
     return FactPack(as_of=as_of.isoformat(), generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     horizon_weeks=horizon, benchmark=bench, facts=facts, targets=[], sections=sections,
                     source_status=source_status(conn), warnings=sorted(set(warnings)), previous=prev, track=track)
+
+
+def news_order(conn: Connection, cfg: Config, prep: "screen.Prepared | None", att: dict) -> list[str]:
+    """第一次呼叫 AI 之前，個股新聞先給哪些股票（代號，前面的優先）。
+
+    要給的是可能進候選的，可是篩選要用這次的判斷、判斷還沒有做：先用上一份正式週報的因子展望與產業傾向試算一次名次，
+    前 first_ranked 檔先給；接著是成交異常活躍的（名次一週可以差很多，2026-12-22 查到有一檔是先異常活躍、下一週才排到前面）；
+    其餘照試算的名次。"""
+    if prep is None or not prep.ready:
+        return []
+    outlook = None
+    r = conn.execute("SELECT output_json FROM reports WHERE dry_run=0 AND output_json IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+    if r:
+        last = screen.outlook_from(json.loads(r["output_json"]))
+        outlook = screen.Outlook(factors=last.factors, industries=last.industries) if last else None
+    ranked = [x["code"] for x in screen.run(prep, cfg, outlook).get("all") or []]
+    k = int(cfg.s("stocknews", "first_ranked", default=40))
+    head, rest = ranked[:k], ranked[k:]
+    active = {c for c, a in (att.get("stocks") or {}).items() if a.get("active")} if att.get("ready") else set()
+    return head + [c for c in rest if c in active] + [c for c in rest if c not in active]
 
 
 def _latest_points(conn: Connection, source: str, sid: str, n: int = 13) -> list[tuple[str, float]]:
@@ -750,12 +774,19 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
     att_groups = attention.groups_of(att)
     att_industry = {g["label"]: g["id"] for g in att.get("industries") or [] if g.get("id")}
     att_group_ids = {g["label"]: g["id"] for g in att.get("groups") or [] if g.get("id")}
-    news_ids: dict[str, list[str]] = sections.get("news_by_code") or {}   # 第一階段提到這檔的中央社標題、重大訊息、PTT
+    news_ids: dict[str, list[str]] = sections.get("news_by_code") or {}   # 第一階段提到這檔的中央社標題、個股新聞、重大訊息、PTT
 
     def add(prefix: str, cat: str, text: str, code: str | None = None) -> str:
         fid = ids.next(prefix)
         facts.append(Fact(id=fid, cat=cat, text=text, code=code, stage="stock"))
         return fid
+
+    # 個股新聞與重大訊息：第一階段名額有限，這裡把這次要逐檔評估的補齊（ETF 不補：講 ETF 的多半是大盤整理）
+    stocks_only = {t.code: t.name for t in targets if t.kind != "etf"}
+    more_news = headline_facts_for(conn, cfg, as_of, add, sections, stocks_only)
+    without = [c for c in stocks_only if not any(f.startswith("B") for f in news_ids.get(c, []))]
+    for code, text in missing_announcements(conn, cfg, as_of, without).items():
+        more_news.setdefault(code, []).append(add("B", "announcement", text, code))
 
     codes = [t.code for t in targets]
     series: dict[str, PriceSeries] = universe.series_bulk(conn, codes + ([bench] if bench and bench not in codes else []))
@@ -881,7 +912,7 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
             fid = add("E", "event", f"[事件] {tid} 預計 {ev['date']} {what}{extra}（來源：{ev['source']}）", t.code)
             related.append(fid)
             sections["events"].append({"id": fid, "code": t.code, "name": t.name, **ev})
-        related.extend(news_ids.get(t.code, []))
+        related.extend(news_ids.get(t.code, []) + more_news.get(t.code, []))
         if cfg.s("ptt", "enabled", default=False) and not any(f.startswith("R") for f in news_ids.get(t.code, [])):
             pst = signals.ptt_stats(conn, t.code)
             if pst and pst["recent_avg"] > 0:
