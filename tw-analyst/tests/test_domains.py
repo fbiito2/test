@@ -50,18 +50,23 @@ def test_facts_are_grouped_into_seven_domains(fp, cfg):
         return any(x.startswith(start) for x in t[domain])
 
     # 財經：利率與股市、台股大盤、國發會景氣、財經的新聞主題與因子
-    assert has("finance", "[FRED DGS10]") and has("finance", "[台股]") and has("finance", "[國發會]")
+    assert has("finance", "[FinMind US10Y]") and has("finance", "[台股]") and has("finance", "[國發會]")
+    assert has("finance", "[FinMind US10Y2Y] 美債10年減2年利差") and has("finance", "[紐約聯準銀行 EFFR]")
+    assert has("finance", "[美國勞工統計局 US_CPI]") and has("finance", "[聯準會理事會 USD_BROAD]")
     assert has("finance", "[GDELT] 主題「AI 晶片與資料中心需求」") and has("finance", "[因子 nasdaq]")
     # 政治：地緣風險、政策不確定性指數、政治與衝突的新聞主題、中央社的關稅標題
-    assert has("politics", "[GPR]") and has("politics", "[FRED USEPUINDXD]") and has("politics", "[FRED GEPUCURRENT]")
+    assert has("politics", "[GPR]") and has("politics", "[policyuncertainty.com US_EPU]")
+    assert has("politics", "[policyuncertainty.com GLOBAL_EPU]") and has("politics", "[policyuncertainty.com EMV_NATSEC]")
     assert has("politics", "[GDELT] 主題「戰爭與武裝衝突」") and has("politics", "[GDELT] 主題「台海情勢」")
     assert has("politics", "[因子 gprd]") and has("politics", "[因子 trade_policy]")
     assert any("美國宣布新一輪關稅措施" in x for x in t["politics"])
     # 天災與氣候、疫情、輿論、流行、科學
     assert has("climate", "[NOAA] 聖嬰指數") and has("climate", "[GDELT] 主題「天災與極端天氣」") and has("climate", "[因子 oni]")
-    assert has("epidemic", "[FRED INFECTDISEMVTRACKD]") and has("epidemic", "[GDELT] 主題「疫情與公共衛生」")
+    assert has("epidemic", "[policyuncertainty.com EMV_INFECT]") and has("epidemic", "[GDELT] 主題「疫情與公共衛生」")
     assert has("epidemic", "[因子 infect]")
-    assert has("opinion", "[FRED UMCSENT]") and has("opinion", "[PTT 股票板] 2026-12-07") and has("opinion", "[GDELT] 主題「抗議")
+    # 輿論：2026-12-21 起沒有消費者信心指數了（原本經 FRED 取；密西根大學自己的檔案，使用條款沒有寫清楚個人能不能用）
+    assert has("opinion", "[PTT 股票板] 2026-12-07") and has("opinion", "[GDELT] 主題「抗議")
+    assert not any("消費者信心" in x for x in t["opinion"])
     assert t["trends"] == [x for x in t["trends"] if "消費與流行" in x] and len(t["trends"]) == 1
     assert has("science", "[GDELT] 主題「科學與技術突破」")
     # 只提到股票、沒有關鍵詞的中央社標題算財經；逐檔的重大訊息與 PTT 逐檔篇數不在任何一類（那是個股新聞輿論用的）
@@ -209,8 +214,9 @@ def test_report_without_the_table_and_bad_settings(fp, cfg):
     assert f"| **流行**（{len(by_domain(fp)['trends'])} 筆事實） | （AI 沒有寫這一類） |" in md
     # 設定檔的面向寫錯：啟動時就講清楚
     for name, text in (("themes", "themes:\n  - {key: x, label: X, query: 'x', domain: sports}\n"),
-                       ("exposure", "factors:\n  bad: {label: x, source: fred, series: X, transform: diff, agg: last, domain: sports}\n"),
-                       ("settings", "fred_series:\n  - {id: X, label: x, unit: '', transform: diff, freq: daily, domain: sports}\n"),
+                       ("exposure", "factors:\n  bad: {label: x, source: gpr, series: X, transform: diff, agg: last, domain: sports}\n"),
+                       ("settings", "macro_series:\n  - {id: X, source: epu, dataset: us_daily, label: x, unit: '', "
+                                    "transform: diff, freq: daily, domain: sports}\n"),
                        ("settings", "news: {cna_term_domains: {sports: ['棒球']}}\n")):
         (cfg.config_dir / "themes.local.yaml").unlink(missing_ok=True)
         (cfg.config_dir / "exposure.local.yaml").unlink(missing_ok=True)

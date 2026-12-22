@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from twanalyst import store, universe
 from twanalyst.context import Context
-from twanalyst.sources import PartialFailure, cna, fred, gdelt, gpr, mops, ndc, noaa, polymarket, ptt, tpex, twse
+from twanalyst.sources import PartialFailure, cna, gdelt, gpr, macro, mops, ndc, noaa, polymarket, ptt, tpex, twse
 from twanalyst.sources import arxiv, cbc, fed, finmind, gdacs, usgs, who
 
 SOURCES = {
-    "fred": fred.collect,
+    # 總經序列（settings.yaml 的 macro_series）：FinMind、紐約聯準銀行、美國勞工統計局、policyuncertainty.com、聯準會理事會。
+    # 2026-12-21 起取代 fred（FRED 拒絕腳本下載，使用條款也不准用腳本擷取、不准存進資料庫）。
+    "macro": macro.collect,
     "gpr": gpr.collect,
     "polymarket": polymarket.collect,
     "ndc": ndc.collect,            # 國發會景氣指標（月）

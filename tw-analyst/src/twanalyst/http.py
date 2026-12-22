@@ -28,8 +28,8 @@ class HttpClient:
                  session: requests.Session | None = None,
                  max_retries: int = 4, backoff_base: float = 5.0):
         self.session = session or requests.Session()
-        # User-Agent 以 requests 預設值開頭、再加上工具名稱：實測 FRED 對開頭不認得的 User-Agent 不回應（逾時），
-        # 而 python-requests/x.y 開頭可正常取得資料。
+        # User-Agent 以 requests 預設值開頭、再加上工具名稱（照實寫，不假裝成瀏覽器）。這個寫法是 2026-12 初為了 FRED 定的
+        # （當時它對開頭不認得的 User-Agent 不回應）；2026-12-21 起已經不向 FRED 取資料，其他來源用這個寫法都正常。
         self.session.headers["User-Agent"] = f"{requests.utils.default_user_agent()} {user_agent}".strip()
         self.timeout = timeout
         self.sleep = sleep

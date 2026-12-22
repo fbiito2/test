@@ -8,7 +8,6 @@
 |---|---|---|
 | `twse_*.json` | 臺灣證券交易所 OpenAPI（openapi.twse.com.tw），2026-11～12 | 政府資料開放授權條款；資料來源：臺灣證券交易所 |
 | `tpex_*.json` | 證券櫃檯買賣中心 OpenAPI（www.tpex.org.tw/openapi），2026-11～12 | 政府資料開放授權條款；資料來源：證券櫃檯買賣中心 |
-| `fred_DGS10.csv` | FRED, Federal Reserve Bank of St. Louis（DGS10；原始來源：Board of Governors of the Federal Reserve System (US)） | FRED 標示為 Public Domain: Citation Requested（引用時註明出處） |
 | `gpr_daily_sample.csv`、`gpr_monthly_sample.csv` | Caldara, Dario and Matteo Iacoviello (2022), "Measuring Geopolitical Risk," American Economic Review, April, 112(4), pp.1194-1225；matteoiacoviello.com | Creative Commons BY |
 | `gdelt_timeline*.json` | The GDELT Project DOC 2.0 API（只有每日篇數與語氣數值） | 依 GDELT 開放資料條款，註明出處 |
 

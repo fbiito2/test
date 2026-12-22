@@ -8,7 +8,7 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
-from twanalyst.config import FredSeries
+from twanalyst.config import MacroSeries
 from twanalyst.store import Connection, read_df
 
 
@@ -75,11 +75,20 @@ def monthly_stats(s: pd.Series, transform: str, as_of: date) -> dict | None:
             "stale_days": (as_of - last_ts.date()).days}
 
 
-def fred_stats(conn: Connection, fs: FredSeries, as_of: date, lookback_weeks: int) -> dict | None:
-    s = load_series(conn, "fred", fs.id)
-    if fs.freq == "monthly":
-        return monthly_stats(s, fs.transform, as_of)
-    return daily_stats(s, fs.transform, as_of, lookback_weeks, fs.smooth_days)
+def macro_series(conn: Connection, ms: MacroSeries) -> pd.Series:
+    """一個總經序列（settings.yaml 的 macro_series）。有 minus 的不存在資料庫裡，當場用兩個序列相減：
+    兩邊都有值的日子才算（例如美債 10 年減 2 年利差）。"""
+    if ms.minus:
+        a, b = (load_series(conn, ms.source, sid) for sid in ms.minus)
+        return (a - b).dropna().rename(ms.id)
+    return load_series(conn, ms.source, ms.id)
+
+
+def macro_stats(conn: Connection, ms: MacroSeries, as_of: date, lookback_weeks: int) -> dict | None:
+    s = macro_series(conn, ms)
+    if ms.freq == "monthly":
+        return monthly_stats(s, ms.transform, as_of)
+    return daily_stats(s, ms.transform, as_of, lookback_weeks, ms.smooth_days)
 
 
 def gpr_stats(conn: Connection, as_of: date, lookback_weeks: int) -> dict:

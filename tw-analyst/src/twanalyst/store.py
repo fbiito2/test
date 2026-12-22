@@ -2,8 +2,10 @@
 設定 TWANALYST_DATABASE_URL（postgresql://...）則改用 PostgreSQL，見 pg.py。
 
 series_obs 是通用時間序列表，source / series_id 命名規則：
-  fred       <FRED 代號>                       例：DGS10
-  gpr        GPRD、GPRD_ACT、GPRD_THREAT（日）；GPR、GPRT、GPRA、GPRC_TWN、GPRC_CHN、GPRC_USA（月，日期為月初）
+  finmind／nyfed／bls／epu／frb  總經序列（settings.yaml 的 macro_series）：series_id 是自己取的 id，例：finmind US10Y、
+             nyfed EFFR、bls US_CPI、epu US_EPU、frb USD_BROAD（月資料的日期記在當月 1 日；見 sources/macro.py）。
+             資料庫裡 source＝fred 的列是 2026-12-21 以前向 FRED 收的，程式已經不讀
+  gpr       GPRD、GPRD_ACT、GPRD_THREAT（日）；GPR、GPRT、GPRA、GPRC_TWN、GPRC_CHN、GPRC_USA（月，日期為月初）
   gdelt      <主題>:count、<主題>:norm、<主題>:tone
   polymarket <market id>                        值為 Yes 機率（每次收集存一筆，用來算週變化）
   twse       TAIEX、TradeValue
@@ -17,6 +19,11 @@ series_obs 是通用時間序列表，source / series_id 命名規則：
 新聞與公告：
   articles       GDELT 主題標題（theme＝主題代號）與中央社 RSS（theme＝cna，category＝RSS 分類，summary＝導言）
   announcements  上市櫃公司重大訊息（證交所／櫃買 OpenAPI，每天只給最近一天，要每天收）
+
+收集紀錄：
+  fetch_log      一個請求成功收到的時間（2026-12-21 起，目前只有 GDELT 用：unit＝<主題>:volraw／artlist／tone，每成功一次加一列）。
+                 series_obs 沒有記「什麼時候收的」，而 GDELT 有時一整天都不給前一天的資料：用這張表判斷今天收過了沒有，
+                 也用 run_at＋attempt 看「成功之後緊接著送的那個請求過了沒有」（見 sources/gdelt.py）
 
 權重檢討：
   screen_scores  每份正式週報的整份篩選（每檔五項分數與總分），期滿後補上之後的還原報酬（見 weights.py）
@@ -133,6 +140,14 @@ CREATE TABLE IF NOT EXISTS screen_scores (
   rank INTEGER, score REAL, macro REAL, industry REAL, news REAL, momentum REAL, revenue REAL,
   outcome_return REAL, scored_at TEXT,
   PRIMARY KEY (report_id, code));
+
+CREATE TABLE IF NOT EXISTS fetch_log (
+  source TEXT NOT NULL, unit TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,   -- 收到回應的時間（UTC）
+  run_at TEXT,                -- 那一輪收集開始的時間（UTC），同一輪的列這一欄相同
+  attempt INTEGER,            -- 那一輪的第幾次請求（被擋的也算一次，所以連號＝成功之後緊接著的那個也過了）
+  rows INTEGER,
+  PRIMARY KEY (source, unit, fetched_at));
 """
 
 # 表已經存在時 CREATE TABLE IF NOT EXISTS 不會補新欄位：舊資料庫缺的欄位在連線時補上（表, 欄位, SQLite 型別）
@@ -141,7 +156,7 @@ ADDED_COLUMNS = [("predictions", "role", "TEXT"), ("articles", "category", "TEXT
 
 TABLES = ["series_obs", "prices", "price_events", "revenue", "valuation", "articles", "pm_markets",
           "runs", "reports", "predictions", "universe_prices", "universe", "disposals", "securities", "listings",
-          "announcements", "screen_scores"]
+          "announcements", "screen_scores", "fetch_log"]
 IDENTITY_TABLES = ["runs", "reports"]  # id 自動編號的表
 
 
@@ -315,6 +330,21 @@ def upsert_articles(conn: Connection, rows: Sequence[dict]) -> int:
              summary=COALESCE(excluded.summary, articles.summary)""",
         [{"category": None, "summary": None, **r} for r in rows])
     return len(rows)
+
+
+def log_fetch(conn: Connection, source: str, unit: str, run_at: str, attempt: int, rows: int,
+              fetched_at: str | None = None) -> None:
+    """記下一個請求成功收到的時間（fetch_log；fetched_at 不給就是現在）。"""
+    conn.execute(
+        "INSERT INTO fetch_log(source, unit, fetched_at, run_at, attempt, rows) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT(source, unit, fetched_at) DO UPDATE SET run_at=excluded.run_at, attempt=excluded.attempt, "
+        "rows=excluded.rows", (source, unit, fetched_at or utcnow(), run_at, attempt, rows))
+
+
+def last_fetches(conn: Connection, source: str) -> dict[str, str]:
+    """每個 unit 最後一次成功收到的時間（UTC，ISO 格式）；沒收到過的不在裡面。"""
+    return {r["unit"]: str(r["t"]) for r in conn.execute(
+        "SELECT unit, MAX(fetched_at) AS t FROM fetch_log WHERE source=? GROUP BY unit", (source,)).fetchall()}
 
 
 def upsert_announcements(conn: Connection, rows: Sequence[dict]) -> int:

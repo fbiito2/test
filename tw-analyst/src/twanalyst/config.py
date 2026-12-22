@@ -19,8 +19,13 @@ MARKETS = {"twse", "tpex"}
 KINDS = {"stock", "etf"}
 TRANSFORMS = {"diff", "pct", "level"}
 AGGS = {"last", "mean", "sum"}
+# 總經序列（settings.yaml 的 macro_series）可以用的來源：名稱也是資料庫 series_obs.source（見 sources/macro.py）。
+# 2026-12-21 起不再用 FRED：它的網站拒絕腳本下載，使用條款也不准用腳本擷取、不准把內容存進資料庫。
+MACRO_SOURCE_LABELS = {"finmind": "FinMind", "nyfed": "紐約聯準銀行", "bls": "美國勞工統計局",
+                       "epu": "policyuncertainty.com", "frb": "聯準會理事會"}
+MACRO_SOURCES = set(MACRO_SOURCE_LABELS)
 # 因子的 source 對應資料庫 series_obs.source（見 store.py）。
-FACTOR_SOURCES = {"fred", "gpr", "finmind", "twse", "tpex", "gdelt", "polymarket", "ptt", "ndc", "noaa"}
+FACTOR_SOURCES = {"gpr", "finmind", "twse", "tpex", "gdelt", "polymarket", "ptt", "ndc", "noaa"} | MACRO_SOURCES
 
 
 class ConfigError(ValueError):
@@ -94,12 +99,17 @@ class Group:
 
 
 @dataclass(frozen=True)
-class FredSeries:
-    id: str
+class MacroSeries:
+    """一個總經序列（美國與全球的利率、指數、物價、新聞指數）。資料庫的 series_obs 用（source, id）找它。"""
+    id: str                   # 自己取的代號（不是任何來源的代號），例：US10Y
     label: str
     unit: str
     transform: str
     freq: str
+    source: str = ""          # 向誰收（MACRO_SOURCES）
+    dataset: str = ""         # 那個來源的哪一份資料（各來源自己的名字，見 sources/ 下各模組的說明）
+    key: str = ""             # 那份資料裡的哪一個序列（代號或欄名）
+    minus: tuple[str, str] | None = None   # 不向來源收：用同一個來源的兩個序列相減（被減數, 減數），例如 10 年減 2 年利差
     smooth_days: int | None = None
     domain: str = "finance"   # 面向（見 domains.py）
 
@@ -115,7 +125,7 @@ class Factor:
     scale: float = 1.0  # 先把原始序列乘上這個數，例如 1e-8 把「元」換成「億元」
     short: str = ""     # 圖表欄位用的短名稱；沒填就用 label
     ffill: bool = False  # 月資料：沒有新資料的週沿用上一筆（週變化是 0），一直延伸到最近一週
-    # 序列的日期往後移幾天再算週變化。FRED 的月指數（政策不確定性、新聞指數等）把整個月的值記在當月 1 日，
+    # 序列的日期往後移幾天再算週變化。月指數（政策不確定性、新聞指數等）把整個月的值記在當月 1 日，
     # 實際要到下個月初才公布：不往後移的話，會把「還不知道的數字」算進那個月的週報酬關係裡。
     lag_days: int = 0
     domain: str = "finance"   # 面向（見 domains.py）
@@ -137,7 +147,7 @@ class Config:
     settings: dict
     targets: list[Target]
     themes: list[Theme]
-    fred_series: list[FredSeries]
+    macro_series: list[MacroSeries]
     factors: dict[str, Factor]
     hypotheses: list[Hypothesis]
     warnings: list[str] = field(default_factory=list)
@@ -254,6 +264,49 @@ def parse_groups(items: Any, theme_keys: set[str], warnings: list[str]) -> list[
     return out
 
 
+def parse_macro_series(items: Any) -> list[MacroSeries]:
+    """settings.yaml 的 macro_series。每個序列寫向誰收（source）與收哪一個（dataset、key），或寫 minus 用兩個序列相減。"""
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise ConfigError("macro_series 必須是清單")
+    out: list[MacroSeries] = []
+    seen: set[str] = set()
+    for i, s in enumerate(items):
+        if not isinstance(s, dict) or not str(s.get("id") or "").strip():
+            raise ConfigError(f"macro_series 第 {i + 1} 筆：每筆要有 id")
+        sid = str(s["id"]).strip()
+        where = f"macro_series {sid}"
+        if sid in seen:
+            raise ConfigError(f"{where}：id 重複")
+        seen.add(sid)
+        if s.get("transform") not in {"diff", "pct"} or s.get("freq") not in {"daily", "monthly"}:
+            raise ConfigError(f"{where}：transform 需為 diff/pct，freq 需為 daily/monthly")
+        if s.get("source") not in MACRO_SOURCES:
+            raise ConfigError(f"{where}：source 需為 {sorted(MACRO_SOURCES)}")
+        minus = s.get("minus")
+        if minus is not None:
+            if not isinstance(minus, list) or len(minus) != 2:
+                raise ConfigError(f"{where}：minus 要寫成兩個序列的 id，例如 [US10Y, US2Y]")
+            minus = (str(minus[0]).strip(), str(minus[1]).strip())
+        try:
+            dom = domains.check(s.get("domain"), where)
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+        out.append(MacroSeries(id=sid, label=str(s.get("label") or sid), unit=str(s.get("unit", "")),
+                               transform=s["transform"], freq=s["freq"], source=s["source"],
+                               dataset=str(s.get("dataset") or "").strip(), key=str(s.get("key") or "").strip(),
+                               minus=minus, smooth_days=int(s["smooth_days"]) if s.get("smooth_days") else None,
+                               domain=dom))
+    by_id = {m.id: m for m in out}
+    for m in out:
+        for ref in m.minus or ():
+            other = by_id.get(ref)
+            if other is None or other.minus or other.source != m.source or other.freq != m.freq:
+                raise ConfigError(f"macro_series {m.id}：minus 的 {ref} 要是同一個來源、同樣頻率、而且自己不是相減出來的序列")
+    return out
+
+
 def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
                 reports_dir: Path | None = None) -> Config:
     config_dir = Path(config_dir or PROJECT_ROOT / "config")
@@ -301,17 +354,10 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
     if not targets:
         raise ConfigError("watchlist 沒有任何標的")
 
-    fred = []
-    for s in settings.get("fred_series") or []:
-        if s.get("transform") not in {"diff", "pct"} or s.get("freq") not in {"daily", "monthly"}:
-            raise ConfigError(f"fred_series {s.get('id')}：transform 需為 diff/pct，freq 需為 daily/monthly")
-        try:
-            dom = domains.check(s.get("domain"), f"fred_series {s.get('id')}")
-        except ValueError as e:
-            raise ConfigError(str(e)) from e
-        fred.append(FredSeries(id=str(s["id"]), label=str(s["label"]), unit=str(s.get("unit", "")),
-                               transform=s["transform"], freq=s["freq"],
-                               smooth_days=int(s["smooth_days"]) if s.get("smooth_days") else None, domain=dom))
+    macro = parse_macro_series(settings.get("macro_series"))
+    if settings.get("fred_series"):
+        warnings.append("settings 的 fred_series 已經停用、不會讀（2026-12-21 起不再向 FRED 取資料）；"
+                        "要的序列請改寫在 macro_series，寫法見 config/settings.yaml")
 
     factors: dict[str, Factor] = {}
     for key, f in (ex.get("factors") or {}).items():
@@ -363,5 +409,5 @@ def load_config(config_dir: Path | None = None, data_dir: Path | None = None,
         warnings.append(f"benchmark {bench} 不在觀察清單中，報告將不計算相對表現")
 
     return Config(config_dir=config_dir, data_dir=data_dir, reports_dir=reports_dir, settings=settings,
-                  targets=targets, themes=themes, fred_series=fred, factors=factors,
+                  targets=targets, themes=themes, macro_series=macro, factors=factors,
                   hypotheses=hypotheses, warnings=warnings, holdings=holdings, groups=groups)

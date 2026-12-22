@@ -98,7 +98,7 @@ def _sample(conn):
         {"code": "2330", "date": "2026-12-08", "close": 1010.5, "ref_next": None, "source": "twse_openapi"},
         {"code": "6488", "date": "2026-12-08", "close": 500.0, "ref_next": 498.0, "source": "tpex_openapi"},
     ])
-    store.upsert_series(conn, "fred", "DGS10", [("2026-12-07", 4.1), ("2026-12-08", float("nan"))])
+    store.upsert_series(conn, "finmind", "US10Y", [("2026-12-07", 4.1), ("2026-12-08", float("nan"))])
     store.upsert_revenue(conn, [
         {"code": "2330", "ym": "2026-11", "industry": "半導體業", "revenue": 3.0e11, "last_year_revenue": 2.5e11},
         {"code": "2317", "ym": "2026-11", "industry": "其他電子業", "revenue": 6.0e11, "last_year_revenue": 6.2e11},
@@ -109,7 +109,7 @@ def _sample(conn):
 QUERIES = [
     ("SELECT date, close, ref_next, source FROM prices WHERE code=? AND close>0 ORDER BY date", ("2330",)),
     ("SELECT date, close, ref_next, source FROM prices WHERE code=? AND close>0 ORDER BY date", ("6488",)),
-    ("SELECT date, value FROM series_obs WHERE source=? AND series_id=? ORDER BY date", ("fred", "DGS10")),
+    ("SELECT date, value FROM series_obs WHERE source=? AND series_id=? ORDER BY date", ("finmind", "US10Y")),
     ("SELECT industry, revenue, last_year_revenue FROM revenue WHERE ym=? ORDER BY code", ("2026-11",)),
     ("SELECT SUM(revenue) AS r, SUM(last_year_revenue) AS l, COUNT(*) AS n FROM revenue WHERE ym=?", ("2026-11",)),
     ("SELECT SUM(revenue) AS r, COUNT(*) AS n FROM revenue WHERE ym=?", ("1999-01",)),
@@ -139,11 +139,11 @@ def test_nan_and_bool_are_stored_like_sqlite(conn):
 
 @needs_pg
 def test_a_failed_statement_does_not_break_the_connection(conn):
-    store.upsert_series(conn, "fred", "DGS10", [("2026-12-07", 4.1)])
+    store.upsert_series(conn, "finmind", "US10Y", [("2026-12-07", 4.1)])
     with pytest.raises(Exception):
         conn.execute("INSERT INTO series_obs(source, series_id, date, value) VALUES (?,?,?,?)",
-                      ("fred", "DGS10", "2026-12-09", "不是數字"))
-    store.record_run(conn, "fred", store.utcnow(), "error", 0, "下一個指令照常執行")
+                      ("finmind", "US10Y", "2026-12-09", "不是數字"))
+    store.record_run(conn, "macro", store.utcnow(), "error", 0, "下一個指令照常執行")
     assert conn.execute("SELECT COUNT(*) FROM series_obs").fetchone()[0] == 1
     assert conn.execute("SELECT status FROM runs").fetchone()["status"] == "error"
 

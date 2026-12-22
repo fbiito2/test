@@ -214,7 +214,7 @@ def test_prepare_drops_factors_it_cannot_use(conn, cfg):
     populate(conn, cfg)
     populate_universe(conn, cfg)
     conn.execute("DELETE FROM series_obs WHERE source='gpr' AND series_id='GPRD' AND date < '2026-06-01'")
-    conn.execute("UPDATE series_obs SET value=20 WHERE source='fred' AND series_id='VIXCLS'")
+    conn.execute("UPDATE series_obs SET value=20 WHERE source='finmind' AND series_id='VIX'")
     conn.commit()
     prep = screen.prepare(conn, cfg, AS_OF)
     assert prep.dropped == [f"{cfg.factors['gprd'].label}（歷史不到 52 週）", f"{cfg.factors['vix'].label}（期間內沒有變化）"]

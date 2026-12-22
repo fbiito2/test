@@ -7,7 +7,7 @@ from conftest import FIXTURES, load_fixture
 from twanalyst import store
 from twanalyst.context import TAIPEI
 from twanalyst.news import StockMatcher
-from twanalyst.sources import finmind, fred, gdelt, gpr, polymarket, ptt, tpex, twse
+from twanalyst.sources import finmind, gdelt, gpr, polymarket, ptt, tpex, twse
 
 
 # ---------- 證交所（真實片段） ----------
@@ -81,19 +81,7 @@ def test_tpex_exright_and_peratio():
     assert len(pe) == 1 and pe[0]["code"] == "6488" and pe[0]["source"] == "tpex_openapi"
 
 
-# ---------- FRED、GPR、GDELT（真實片段） ----------
-
-def test_fred_csv_skips_missing():
-    rows = fred.parse_csv(load_fixture("fred_DGS10.csv"), "DGS10")
-    assert ("2026-10-12", None) not in rows and len(rows) == 9
-    assert rows[0] == ("2026-10-05", 5.31)
-
-
-def test_fred_header_mismatch():
-    import pytest
-    with pytest.raises(ValueError):
-        fred.parse_csv("DATE,VALUE\n2020-01-01,1\n", "DGS10")
-
+# ---------- GPR、GDELT（真實片段）；總經序列各來源的測試在 test_macro.py ----------
 
 def test_gpr_parsers_via_stata_roundtrip(tmp_path):
     daily = pd.read_csv(FIXTURES / "gpr_daily_sample.csv", parse_dates=["date"])

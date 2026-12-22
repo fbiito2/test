@@ -6,7 +6,7 @@
 build() 一次做完兩個階段（不篩選，只有固定追蹤標的與持股），給 factpack 指令與測試用。
 
 編號前綴：
-  M 總經與風險指標（FRED、GPR、國發會景氣指標、NOAA 聖嬰指數）、官方政策聲明（聯準會、中央銀行）
+  M 總經與風險指標（settings.yaml 的 macro_series、GPR、國發會景氣指標、NOAA 聖嬰指數）、官方政策聲明（聯準會、中央銀行）
   G 全球事件（地震、災害警報、疫情通報、科學預印本數量）
   N 新聞主題（GDELT）與中央社標題總覽   H 新聞標題（GDELT、中央社）   B 上市櫃重大訊息
   P 預測市場（Polymarket）         T 台股大盤                F 因子（篩選用的總經變數）
@@ -26,7 +26,7 @@ import pandas as pd
 from twanalyst import holdings as hold
 from twanalyst import attention, domains, journal, progress, screen, signals, store, universe, world
 from twanalyst.news import global_facts as news_facts
-from twanalyst.config import Config, Target
+from twanalyst.config import MACRO_SOURCE_LABELS, Config, Target
 from twanalyst.prices import MIN_BASE_RATE_WINDOWS, PriceSeries, base_rate, price_series
 from twanalyst.sensitivity import SensitivityResult, run as run_sensitivity
 from twanalyst.signals import finite
@@ -223,10 +223,17 @@ class _Ids:
 # ---------- 組裝 ----------
 
 
+# 已經停用的來源：runs 表裡還留著以前的紀錄，但不再列進「資料狀態」（不然會一直顯示它最後一次的失敗）。
+# fred：2026-12-21 起不再向 FRED 取資料，原本的序列改由 macro 向各個原始來源收（見 sources/macro.py）。
+RETIRED_SOURCES = {"fred"}
+
+
 def source_status(conn: Connection) -> list[dict]:
     rows = conn.execute("SELECT source, MAX(finished_at) AS last_run FROM runs GROUP BY source ORDER BY source").fetchall()
     out = []
     for r in rows:
+        if r["source"] in RETIRED_SOURCES:
+            continue
         last = conn.execute("SELECT status, message FROM runs WHERE source=? ORDER BY id DESC LIMIT 1",
                             (r["source"],)).fetchone()
         ok = conn.execute("SELECT MAX(finished_at) AS t FROM runs WHERE source=? AND status IN ('ok','partial')",
@@ -327,11 +334,12 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
         facts.append(Fact(id=fid, cat=cat, text=text, code=code))
         return fid
 
-    # --- 總經（FRED） ---
-    for fs in cfg.fred_series:
-        st = signals.fred_stats(conn, fs, as_of, lookback)
+    # --- 總經（美國與全球的利率、指數、物價、新聞指數；每個序列的來源寫在 settings.yaml 的 macro_series） ---
+    for fs in cfg.macro_series:
+        tag = f"{MACRO_SOURCE_LABELS.get(fs.source, fs.source)} {fs.id}"
+        st = signals.macro_stats(conn, fs, as_of, lookback)
         if not st:
-            warnings.append(f"FRED {fs.id} 沒有資料")
+            warnings.append(f"{tag} 沒有資料")
             continue
         if fs.freq == "daily":
             text = (f"{fs.label}：{level_text(st['last'], fs.unit)}（{st['last_date']}）；"
@@ -352,8 +360,8 @@ def build_global(conn: Connection, cfg: Config, as_of: date, prep: "screen.Prepa
                     f"較去年同期 {vs(st['chg_12m'], st['yago'], '去年同月')}")
             if st["stale_days"] > 100:
                 text += f"（注意：最新一期距今 {st['stale_days']} 天）"
-        fid = add("M", "macro", f"[FRED {fs.id}] {text}")
-        sections["macro"].append({"id": fid, "series": fs.id, "label": fs.label, "unit": fs.unit,
+        fid = add("M", "macro", f"[{tag}] {text}")
+        sections["macro"].append({"id": fid, "series": fs.id, "source": fs.source, "label": fs.label, "unit": fs.unit,
                                   "freq": fs.freq, "transform": fs.transform, **st})
 
     # --- 地緣政治風險（GPR） ---
@@ -945,7 +953,7 @@ def add_stocks(fp: FactPack, conn: Connection, cfg: Config, as_of: date, targets
             text += r.verdict
         if finite(r.latest_factor_change):
             # 那週的資料不完整時要講清楚（週加總的因子只加了幾天，比整週的標準差小是正常的）。
-            # 兩種情況：這週還沒過完；或那週已過，但來源只更新到週中（例如 FRED 的布蘭特油價）。
+            # 兩種情況：這週還沒過完；或那週已過，但來源只更新到週中（例如布蘭特油價會晚幾天）。
             upto = ""
             if r.latest_obs and r.latest_week and r.latest_obs < r.latest_week:
                 upto = f"，資料只到 {r.latest_obs}"

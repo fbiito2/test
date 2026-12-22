@@ -26,7 +26,7 @@ lookback_weeks: 156         # 基準率與歷史敏感度使用的週數（約 3
 min_weeks_for_sensitivity: 52
 neutral_band: [0.45, 0.55]  # 機率落在此區間標為「中性」，不列入命中率
 
-# 實際送出的 User-Agent 為「python-requests/版本 + 這個字串」（FRED 不回應開頭不認得的 User-Agent）
+# 實際送出的 User-Agent 為「python-requests/版本 + 這個字串」
 user_agent: "tw-analyst/0.1 (personal research tool)"
 
 gdelt:
@@ -45,6 +45,16 @@ gdelt:
   # 每個請求只試一次，被擋的排到最後面等一下再試，一直試到 max_minutes；當天收過的不重收。
   max_retries: 0              # 同一個請求原地重試幾次（0＝不原地重試，交給上面的輪流再試）
   retry_wait_seconds: 15      # 被擋之後等幾秒再送下一個請求
+  # 2026-12-21（看 12-13～12-21 的紀錄：2,751 次請求過 514 個，每天都是 16～20%）：成功之後緊接著送的那個請求幾乎都被擋
+  # （同一輪裡相鄰兩個成功的標題請求 89 對，緊接著就過的只有 2 對）。min_interval_seconds 是從上一個請求「送出」起算，
+  # 一個請求本身就要十秒上下，所以成功後下一個等於馬上送出。現在成功後也從收到回應起再等 success_wait_seconds。
+  # 要等多久才夠沒有量過（只知道馬上送不行、隔約 25 秒可以），先照 GDELT 要求的間隔；有沒有用看 fetch_log 表
+  # （同一輪裡 attempt 連號＝成功之後緊接著的那個也過了）。
+  success_wait_seconds: 6     # 成功之後等幾秒再送下一個請求（0＝不等）
+  # 2026-12-21：12-18、12-19 兩天 GDELT 回的新聞量一整天都沒有前一天的資料，程式原本規定「有昨天的才算收到」，
+  # 所以 20 個新聞量每一輪都排最前面重問（兩天 174 個成功的請求裡 118 個是白問的），標題與語氣被擠到當天最後幾輪。
+  # 現在今天收到過的就先不再問；今天該收的都收完了，才回頭重問資料還落後的，而且同一個至少隔 recheck_hours 小時。
+  recheck_hours: 6            # 收到了但資料還沒到該有的那一天：隔幾小時才回頭重問（0＝當天不重問）
   max_minutes: 20             # 每次收集最多試幾分鐘（0＝不限）
   stop_after_failures: 12     # 連續這麼多次被擋或沒回應就停止這次收集（0＝不停）
 
@@ -240,33 +250,50 @@ polymarket:
   max_markets_per_query: 6
   max_markets_per_event: 2    # 多選項事件（例如「降息幾次」）只留成交量最大的幾個，並略過機率 < 1% 的選項
 
-# FRED 序列（daily：看週/月變化；monthly：看最新一期與年增）
-# domain（選填）：這個序列屬於哪個面向（「各面向判讀」用）——finance 財經（沒寫就是它）、politics 政治、climate 天災與氣候、
-# epidemic 疫情、opinion 輿論、trends 流行、science 科學與技術。
-fred_series:
-  - {id: DGS10,        label: "美國10年期公債殖利率", unit: "%",        transform: diff, freq: daily}
-  - {id: DGS2,         label: "美國2年期公債殖利率",  unit: "%",        transform: diff, freq: daily}
-  - {id: T10Y2Y,       label: "美債10年減2年利差",    unit: "百分點",   transform: diff, freq: daily}
-  - {id: DFF,          label: "聯邦資金有效利率",     unit: "%",        transform: diff, freq: daily}
-  - {id: VIXCLS,       label: "VIX 波動率指數",       unit: "點",       transform: diff, freq: daily}
-  - {id: NASDAQCOM,    label: "那斯達克綜合指數",     unit: "點",       transform: pct,  freq: daily}
-  - {id: DCOILBRENTEU, label: "布蘭特原油價格",       unit: "美元/桶",  transform: pct,  freq: daily}
-  - {id: DTWEXBGS,     label: "美元廣義貿易加權指數", unit: "指數",     transform: pct,  freq: daily}
-  - {id: DEXTAUS,      label: "美元兌新台幣（台幣/美元）", unit: "TWD", transform: pct, freq: daily}
-  - {id: USEPUINDXD,   label: "美國經濟政策不確定性（7日平均）", unit: "指數", transform: diff, freq: daily, smooth_days: 7, domain: politics}
-  - {id: CPIAUCSL,     label: "美國 CPI（季調）",     unit: "指數",     transform: pct,  freq: monthly}
-  - {id: UNRATE,       label: "美國失業率",           unit: "%",        transform: diff, freq: monthly}
-  - {id: PAYEMS,       label: "美國非農就業人數",     unit: "千人",     transform: diff, freq: monthly}
-  - {id: INDPRO,       label: "美國工業生產指數",     unit: "指數",     transform: pct,  freq: monthly}
+# 總經序列：美國與全球的利率、指數、物價、就業、新聞指數（收集用 collect --only macro；程式在 src/twanalyst/sources/macro.py）。
+#
+# 2026-12-21 起不再向 FRED 取資料（原本這裡是 fred_series）。2026-12-20 查證：FRED 的網站從 12 月中起拒絕腳本下載
+# （HTTP 403）；它的使用條款寫明不可用腳本擷取資料、未經書面同意不可把內容存進資料庫；官方 API 另外禁止儲存、禁止用在
+# AI 相關的開發。所以每個序列改向原始來源或條款允許的來源取，也不要改去申請 FRED 的金鑰。
+#
+# 每個序列：
+#   id         自己取的代號（資料庫用 source＋id 找這個序列；exposure.yaml 的因子也用它）
+#   source     向誰收：finmind（FinMind 的免費資料集）、nyfed（紐約聯邦準備銀行）、bls（美國勞工統計局）、
+#              epu（policyuncertainty.com）、frb（聯準會理事會的統計發布檔）
+#   dataset    那個來源的哪一份資料；key＝那份資料裡的哪一個序列（代號或欄名）。各來源的寫法見 sources/ 下同名的程式
+#   minus      不向來源收，用同一個來源的兩個序列相減：[被減數的 id, 減數的 id]
+#   freq       daily：看週／月變化；monthly：看最新一期、上月與去年同月（日期記在當月 1 日）
+#   domain     （選填）這個序列屬於哪個面向（「各面向判讀」用）——finance 財經（沒寫就是它）、politics 政治、
+#              climate 天災與氣候、epidemic 疫情、opinion 輿論、trends 流行、science 科學與技術
+# 2026-12-21 沒有接回來的：密西根大學消費者信心（它的檔案抓得到，但使用條款沒有寫清楚個人能不能用，先不收）。
+macro:
+  start: "2019-01-01"         # 只存這一天之後的資料（基準率與歷史敏感度只用最近 3 年）
+  min_interval_seconds: 2.0   # 向 policyuncertainty.com、federalreserve.gov 下載檔案時，每個請求至少隔幾秒
+macro_series:
+  - {id: US10Y,     source: finmind, dataset: GovernmentBondsYield, key: "United States 10-Year", label: "美國10年期公債殖利率", unit: "%", transform: diff, freq: daily}
+  - {id: US2Y,      source: finmind, dataset: GovernmentBondsYield, key: "United States 2-Year",  label: "美國2年期公債殖利率",  unit: "%", transform: diff, freq: daily}
+  - {id: US10Y2Y,   source: finmind, minus: [US10Y, US2Y], label: "美債10年減2年利差（兩個殖利率相減）", unit: "百分點", transform: diff, freq: daily}
+  - {id: EFFR,      source: nyfed,   dataset: effr, label: "聯邦資金有效利率", unit: "%", transform: diff, freq: daily}
+  - {id: VIX,       source: finmind, dataset: USStockPrice, key: "^VIX",  label: "VIX 波動率指數",   unit: "點", transform: diff, freq: daily}
+  - {id: NASDAQ,    source: finmind, dataset: USStockPrice, key: "^IXIC", label: "那斯達克綜合指數", unit: "點", transform: pct,  freq: daily}
+  - {id: BRENT,     source: finmind, dataset: CrudeOilPrices, key: Brent, label: "布蘭特原油價格", unit: "美元/桶", transform: pct, freq: daily}
+  # 美元廣義指數：聯準會理事會每週一公布到上週五，所以週六出週報時最新一筆是上週五的。
+  # frb 的兩個序列取自聯準會的打包檔；檔案裡的公告寫這種打包檔 2027-03-31 停止提供，在那之前要改從發布頁取（見 sources/frb.py）
+  - {id: USD_BROAD, source: frb,     dataset: h10, key: "JRXWTFB_N.B", label: "美元廣義貿易加權指數", unit: "指數", transform: pct, freq: daily}
+  - {id: USDTWD,    source: finmind, dataset: TaiwanExchangeRate, key: USD, label: "美元兌新台幣（即期買賣中間價，台幣/美元）", unit: "TWD", transform: pct, freq: daily}
+  - {id: US_EPU,    source: epu,     dataset: us_daily, label: "美國經濟政策不確定性（7日平均）", unit: "指數", transform: diff, freq: daily, smooth_days: 7, domain: politics}
+  - {id: US_CPI,    source: bls,     key: CUSR0000SA0,   label: "美國 CPI（季調）",   unit: "指數", transform: pct,  freq: monthly}
+  - {id: US_UNRATE, source: bls,     key: LNS14000000,   label: "美國失業率",         unit: "%",    transform: diff, freq: monthly}
+  - {id: US_PAYROLLS, source: bls,   key: CES0000000001, label: "美國非農就業人數",   unit: "千人", transform: diff, freq: monthly}
+  - {id: US_INDPRO, source: frb,     dataset: g17, key: "IP.B50001.S", label: "美國工業生產指數", unit: "指數", transform: pct, freq: monthly}
   # 2026-12-13 加入：不是財經價格的指數（使用者要用政治、疫情、民心等全球因素判斷，不只財經）。
   # 「股市波動新聞指數」（Equity Market Volatility Tracker）＝美國報紙談股市波動的文章裡，提到這個類別的比例換算成的指數。
-  # 月指數記在當月 1 日、下個月才公布（2026-12-13 看到的最新一期是 11 月；消費者信心在 FRED 上再晚一個月，最新是 10 月）。
-  - {id: GEPUCURRENT,        label: "全球經濟政策不確定性指數",             unit: "指數", transform: diff, freq: monthly, domain: politics}
-  - {id: EMVTRADEPOLEMV,     label: "股市波動新聞指數：貿易政策",           unit: "指數", transform: diff, freq: monthly, domain: politics}
-  - {id: EMVNATSEC,          label: "股市波動新聞指數：國家安全政策",       unit: "指數", transform: diff, freq: monthly, domain: politics}
-  - {id: EMVELECTGOVRN,      label: "股市波動新聞指數：選舉與政治治理",     unit: "指數", transform: diff, freq: monthly, domain: politics}
-  - {id: INFECTDISEMVTRACKD, label: "股市波動新聞指數：傳染病（7日平均）", unit: "指數", transform: diff, freq: daily, smooth_days: 7, domain: epidemic}
-  - {id: UMCSENT,            label: "美國密西根大學消費者信心",             unit: "指數", transform: diff, freq: monthly, domain: opinion}
+  # 月指數記在當月 1 日、下個月才公布（2026-12-21 看到的最新一期是 11 月）。
+  - {id: GLOBAL_EPU,    source: epu, dataset: global, key: GEPU_current, label: "全球經濟政策不確定性指數", unit: "指數", transform: diff, freq: monthly, domain: politics}
+  - {id: EMV_TRADE,     source: epu, dataset: emv, key: "Trade Policy EMV Tracker",                       label: "股市波動新聞指數：貿易政策",       unit: "指數", transform: diff, freq: monthly, domain: politics}
+  - {id: EMV_NATSEC,    source: epu, dataset: emv, key: "National Security Policy EMV Tracker",           label: "股市波動新聞指數：國家安全政策",   unit: "指數", transform: diff, freq: monthly, domain: politics}
+  - {id: EMV_ELECTIONS, source: epu, dataset: emv, key: "Elections and Political Governance EMV Tracker", label: "股市波動新聞指數：選舉與政治治理", unit: "指數", transform: diff, freq: monthly, domain: politics}
+  - {id: EMV_INFECT,    source: epu, dataset: infect_daily, label: "股市波動新聞指數：傳染病（7日平均）", unit: "指數", transform: diff, freq: daily, smooth_days: 7, domain: epidemic}
 
 # 常駐排程（twanalyst schedule 使用，例如在 NAS 的容器裡；用系統排程就不必理會）。
 # 時間是台北時間；days 用 mon tue wed thu fri sat sun，可寫範圍 mon-fri 或逗號分隔；args 是 twanalyst 的參數。

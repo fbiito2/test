@@ -1,4 +1,5 @@
-"""FinMind（https://finmindtrade.com/）：台股歷史股價、除權息／分割／面額變更／減資參考價、大盤法人與融資。
+"""FinMind（https://finmindtrade.com/）：台股歷史股價、除權息／分割／面額變更／減資參考價、大盤法人與融資；
+2026-12-21 起加上美國與國際的總經序列（美股指數、美國公債殖利率、原油、臺幣匯率，見下面的 parse_macro）。
 
 token 是選用的（環境變數 FINMIND_TOKEN）。注意事項（依 FinMind 文件與實測）：
 - 流量限制：沒帶 token 每小時 300 次請求，註冊並驗證信箱後帶 token 是 600 次。本模組用到的資料集沒帶 token 也拿得到
@@ -122,6 +123,61 @@ def parse_futures_total_oi(rows: list[dict]) -> list[tuple[str, float]]:
             continue
         total[r["date"]] = total.get(r["date"], 0.0) + float(r["open_interest"])
     return sorted(total.items())
+
+
+# ---------- 美國與國際的總經序列（settings.yaml 的 macro_series 裡 source: finmind 的；由 sources/macro.py 呼叫） ----------
+# 2026-12-21 加入，取代原本向 FRED 取的那斯達克、VIX、美債殖利率、布蘭特油價、美元兌臺幣。都是不用付費的資料集
+# （2026-12-21 實測帶 token 拿得到 2019 年起的每日資料）。dataset → 要取的欄位：
+#   USStockPrice          美股與指數的每日行情，data_id 例：^IXIC（那斯達克綜合指數）、^VIX；取收盤 Close
+#   GovernmentBondsYield  各國公債殖利率，data_id 例：United States 10-Year；取 value
+#   CrudeOilPrices        原油價格，data_id 例：Brent；取 price（2026-12-20 看到的最新一筆是 12-15，晚幾個交易日）
+#   TaiwanExchangeRate    外幣兌臺幣（欄位是現金與即期的買入、賣出價），data_id＝幣別（USD）；取即期買入與賣出的中間價
+MACRO_FIELDS = {"USStockPrice": "Close", "GovernmentBondsYield": "value", "CrudeOilPrices": "price",
+                "TaiwanExchangeRate": None}
+
+
+def parse_macro(dataset: str, rows: list[dict]) -> list[tuple[str, float]]:
+    if dataset not in MACRO_FIELDS:
+        raise ValueError(f"FinMind 的 dataset 需為 {sorted(MACRO_FIELDS)}")
+    out: dict[str, float] = {}
+    for r in rows:
+        if dataset == "TaiwanExchangeRate":
+            buy, sell = r.get("spot_buy"), r.get("spot_sell")
+            if buy is None or sell is None or float(buy) <= 0 or float(sell) <= 0:  # 沒有報價時是 -99
+                continue
+            v = (float(buy) + float(sell)) / 2
+        else:
+            raw = r.get(MACRO_FIELDS[dataset])
+            if raw is None:
+                continue
+            v = float(raw)
+            if dataset != "GovernmentBondsYield" and v <= 0:  # 價格與指數不會是 0 以下；殖利率可以是負的
+                continue
+        out[str(r["date"])[:10]] = v
+    return sorted(out.items())
+
+
+def fetch_macro(ctx: Context, entries: list, start: str) -> tuple[dict[str, list[tuple[str, float]]], list[str]]:
+    """每個序列一個請求，從資料庫最後一筆往前兩週收起（沒有資料就從 start）。回傳（{序列 id: 資料列}, 錯誤）。"""
+    from twanalyst.sources import resume_from
+
+    client = Client(ctx)
+    out: dict[str, list[tuple[str, float]]] = {}
+    errors: list[str] = []
+    try:
+        for ms in entries:
+            try:
+                if ms.dataset not in MACRO_FIELDS or not ms.key:
+                    raise ValueError(f"dataset 需為 {sorted(MACRO_FIELDS)}，並用 key 指定 data_id")
+                begin = resume_from(ctx.conn, ms.source, ms.id, start)
+                out[ms.id] = parse_macro(ms.dataset, client.get(ms.dataset, data_id=ms.key, start_date=begin))
+            except QuotaExceeded:
+                raise
+            except Exception as e:  # 單一序列失敗不影響其他序列
+                errors.append(f"{ms.id}: {e}")
+    except QuotaExceeded as e:
+        errors.append(str(e))
+    return out, errors
 
 
 def _next_start(last: str | None, default: str) -> str:

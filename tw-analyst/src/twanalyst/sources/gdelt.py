@@ -1,7 +1,8 @@
 """GDELT DOC 2.0 API：全球新聞熱度（timelinevolraw）、語氣（timelinetone）與代表性標題（artlist）。
 文件：https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/ ；限制：每 5 秒最多 1 次請求。這個 API 沒有金鑰或 token。
-實際上大部分請求會被回 429（2026-12-13 實測 12 個只過 2 個），所以每次收集只收得到一部分：
-collect() 每次從最久沒更新的接著收、被擋的等一下再試，排程每 2 小時收一次（見 pending_units 與 collect）。"""
+實際上大部分請求會被回 429（2026-12-13 實測 12 個只過 2 個；12-13～12-21 共 2,751 次過 514 個，每天都是 16～20%），
+所以每次收集只收得到一部分：collect() 每次從最久沒更新的接著收、被擋的等一下再試，排程每 2 小時收一次
+（見 pending_units 與 collect）。每個成功的請求在 fetch_log 表記一列（什麼時候、那一輪的第幾次請求）。"""
 
 from __future__ import annotations
 
@@ -107,16 +108,29 @@ KIND_LABEL = {"volraw": "新聞量", "artlist": "標題", "tone": "語氣"}
 TONE_EVERY_DAYS = 3   # 語氣幾天收一次
 
 
-def pending_units(conn, themes: list, today_utc: datetime) -> list[tuple]:
-    """這次要收的（主題, 種類），最久沒更新的排最前面；今天已經收到的不重收。
+def _when(ts: str) -> datetime:
+    t = datetime.fromisoformat(ts)
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def pending_units(conn, themes: list, today_utc: datetime, recheck_hours: float = 6.0) -> list[tuple]:
+    """這次要收的（主題, 種類），最久沒更新的排最前面；今天已經收到的不重收。順序是固定的，沒有用亂數。
 
     2026-12-13 之前每次都從第一個主題開始、連續被限流就停。GDELT 大約每 5 個請求只放行 1 個（其餘回 429），
     所以排在後面的主題永遠輪不到：10 個主題裡 7 個從來沒有資料，使用者的全球新聞幾乎沒有被分析到。
-    現在每次從最久沒更新的接著收；一樣久的先收新聞量、再收標題、最後收語氣。"""
+    現在每次從最久沒更新的接著收；一樣久的先收新聞量、再收標題、最後收語氣。
+
+    2026-12-21：「收到了沒有」原本只看資料庫裡的資料到哪一天（新聞量要有昨天的）。12-18、12-19（UTC）兩天 GDELT 回的
+    新聞量序列一整天都沒有前一天，所以 20 個新聞量收到了也不算、每一輪都排在最前面重問：兩天頭 23 輪 174 個成功的請求裡
+    118 個是白問的（看 runs 表：每個成功寫 140 筆的就是新聞量，收到之後下一輪的「要收」又加回來），標題與語氣被擠到
+    當天最後幾輪才收齊。現在今天收到過的（fetch_log）就先不排進來；今天該收的都收完了，才回頭重問資料還落後的，
+    而且同一個至少隔 recheck_hours 小時（0＝當天不重問）。還是要回頭問，是因為 12-15 那天前一天的新聞量是
+    UTC 03:00 之後、05:00 之前才出現的（那天頭兩輪有 15 個也是白問，第三輪起就算數了）。"""
     series_last = {r["series_id"]: r["d"] or "" for r in conn.execute(
         "SELECT series_id, MAX(date) AS d FROM series_obs WHERE source='gdelt' GROUP BY series_id").fetchall()}
     art_last = {r["theme"]: str(r["t"] or "")[:10] for r in conn.execute(
         "SELECT theme, MAX(fetched_at) AS t FROM articles GROUP BY theme").fetchall()}
+    got_at = store.last_fetches(conn, "gdelt")
     day = today_utc.date()
     # 夠新就不收：標題要今天收過；新聞量要有昨天的（時間序列只到昨天，今天的還不完整）；
     # 語氣變得慢、報告看的是 7 天平均，3 天收一次就夠——每天能成功的請求有限，省下來給新聞量和標題
@@ -125,14 +139,23 @@ def pending_units(conn, themes: list, today_utc: datetime) -> list[tuple]:
     last_of = {"volraw": lambda key: series_last.get(f"{key}:count", ""),
                "artlist": lambda key: art_last.get(key, ""),
                "tone": lambda key: series_last.get(f"{key}:tone", "")}
-    units = []
+    recheck_before = today_utc - timedelta(hours=recheck_hours) if recheck_hours else None
+    units, behind = [], []
     for i, th in enumerate(themes):
         for k, kind in enumerate(KINDS):
             last = last_of[kind](th.key)
-            if last < fresh[kind]:
-                units.append((last, k, i, th, kind))
-    units.sort(key=lambda u: u[:3])
-    return [(th, kind) for _, _, _, th, kind in units]
+            if last >= fresh[kind]:
+                continue
+            got = got_at.get(f"{th.key}:{kind}", "")
+            if got[:10] >= day.isoformat():
+                # 今天收到過，但 GDELT 給的資料還沒到該有的那一天：先不問，隔夠久的留到最後
+                if recheck_before is not None and _when(got) <= recheck_before:
+                    behind.append((got, k, i, th, kind))
+                continue
+            units.append((last, k, i, th, kind))
+    chosen = units or behind    # 今天該收的都收完了，才回頭重問資料還落後的（最久沒問的先）
+    chosen.sort(key=lambda u: u[:3])
+    return [(th, kind) for _, _, _, th, kind in chosen]
 
 
 def _fetch(ctx: Context, th, kind: str, now: datetime, span: str, art_span: str, art_max: int) -> tuple[int, str]:
@@ -155,15 +178,24 @@ def collect(ctx: Context) -> int:
 
     2026-12-13 實測（12 個請求只成功 2 個，隔 6、30、60 秒再試都一樣會被擋，隔了十幾個小時的第一個請求也被擋）：
     能不能過和隔多久沒有看得出來的關係，所以不在同一個請求上愈等愈久，改成照 GDELT 自己要求的間隔
-    （每 5 秒最多 1 次，這裡更慢）一直試到時間上限，成功幾個算幾個，沒收到的下次接著收。"""
+    （每 5 秒最多 1 次，這裡更慢）一直試到時間上限，成功幾個算幾個，沒收到的下次接著收。
+
+    2026-12-21（看 12-13～12-21 的紀錄）：唯一看得出和間隔有關的是「成功之後緊接著送的那個」幾乎都被擋——同一輪裡
+    相鄰兩個成功的標題請求 89 對，緊接著就過的只有 2 對（照其他請求約兩成的過關率應該有十幾對），中間被擋 1 個才過的
+    有 13 對。原因在送出的時機：min_interval_seconds 是從上一個請求「送出」起算，而一個請求本身就要十秒上下，所以成功後
+    下一個等於馬上送出；被擋之後則會先等 retry_wait_seconds。現在成功後也從收到回應起等 success_wait_seconds 再送。
+    要等多久才夠沒有量過（只知道馬上送不行、隔約 25 秒可以），先照 GDELT 要求的間隔；每個成功的請求在 fetch_log
+    記下是那一輪的第幾次請求，看連號的比例就知道有沒有用。"""
     g = lambda key, default: ctx.cfg.s("gdelt", key, default=default)  # noqa: E731
     ctx.http.set_min_interval(HOST, float(g("min_interval_seconds", 6)))
     span, art_span, art_max = g("timeline_timespan", "3m"), g("artlist_timespan", "7d"), int(g("artlist_max", 8))
     minutes = float(g("max_minutes", 20))
     wait = float(g("retry_wait_seconds", 15))
+    success_wait = float(g("success_wait_seconds", 6))
     stop_after = int(g("stop_after_failures", 12))
     now = datetime.now(timezone.utc)
-    queue = deque(pending_units(ctx.conn, list(ctx.cfg.themes), now))
+    run_at = now.replace(microsecond=0).isoformat()
+    queue = deque(pending_units(ctx.conn, list(ctx.cfg.themes), now, float(g("recheck_hours", 6))))
     planned = len(queue)
     if not planned:
         ctx.log("  GDELT：今天的都收過了")
@@ -186,6 +218,7 @@ def collect(ctx: Context) -> int:
         try:
             # 每個請求成功就先寫入並 commit：不在等待網路時佔住資料庫寫入鎖，中途停下來也保留已經收到的部分。
             rows, size = _fetch(ctx, th, kind, now, span, art_span, art_max)
+            store.log_fetch(ctx.conn, "gdelt", f"{th.key}:{kind}", run_at, attempts, rows)
             ctx.conn.commit()
         except Exception as e:
             ctx.conn.rollback()
@@ -206,6 +239,8 @@ def collect(ctx: Context) -> int:
         streak = 0
         got.append(f"{th.key} {KIND_LABEL[kind]}")
         ctx.log(f"  GDELT {th.key} {KIND_LABEL[kind]}：{size}（第 {attempts} 次請求）")
+        if queue and success_wait:
+            ctx.http.sleep(success_wait)
     left = len(queue)
     summary = f"要收 {planned} 個請求，試了 {attempts} 次，收到 {len(got)} 個"
     if left:

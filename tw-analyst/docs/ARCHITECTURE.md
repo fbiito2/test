@@ -11,7 +11,7 @@ flowchart TD
     subgraph SRC["資料來源（twanalyst collect）"]
         TW["證交所、櫃買中心 OpenAPI<br/>全市場當日行情、估值、月營收、<br/>處置股、上櫃三大法人"]
         FM["FinMind<br/>歷史股價、除權息、<br/>大盤法人與融資"]
-        MAC["FRED、GPR、國發會、NOAA<br/>美國利率與總經、地緣政治風險、<br/>政策不確定性與傳染病等新聞指數、<br/>國內景氣指標、聖嬰指數"]
+        MAC["FinMind、紐約聯準銀行、美國勞工統計局、<br/>policyuncertainty.com、聯準會理事會、<br/>GPR、國發會、NOAA<br/>美國利率與總經、地緣政治風險、<br/>政策不確定性與傳染病等新聞指數、<br/>國內景氣指標、聖嬰指數"]
         NEWS["GDELT<br/>20 個全球新聞主題的熱度、語氣、標題<br/>（財經 10 個；政治、戰爭、天災、疫情、<br/>輿論、流行、科學 10 個）"]
         OFF["聯準會、中央銀行<br/>FOMC 聲明、利率預測、<br/>理監事會議決議（原文）"]
         EVT["USGS、GDACS、WHO、arXiv<br/>地震、災害警報、疫情通報、<br/>論文篇數"]
@@ -107,9 +107,9 @@ flowchart LR
 | | `collect.py` | 依序執行各來源；單一來源失敗不影響其他來源，結果記在 `runs` 表 |
 | 收集 | `sources/twse.py`、`sources/tpex.py` | 證交所、櫃買中心 OpenAPI（當日快照） |
 | | `sources/finmind.py` | 歷史股價、除權息／分割／減資參考價、大盤法人與融資 |
-| | `sources/fred.py`、`sources/gpr.py` | 美國利率與總經序列、地緣政治風險指數 |
+| | `sources/macro.py`（向 `finmind.py`、`nyfed.py`、`bls.py`、`epu.py`、`frb.py` 收）、`sources/gpr.py` | 美國與全球的利率、指數、物價、就業、新聞指數（`settings.yaml` 的 `macro_series`；2026-12-21 起取代 FRED）、地緣政治風險指數 |
 | | `sources/ndc.py`、`sources/noaa.py` | 國發會景氣指標及燈號（月）、NOAA 聖嬰指數 ONI（月） |
-| | `sources/gdelt.py` | 新聞主題的熱度、語氣與代表性標題（主題定義在 `config/themes.yaml`）。大部分請求會被限流：每個「主題 × 新聞量／標題／語氣」是一個請求，從最久沒更新的收起，被擋的排到後面再試，到時間上限為止 |
+| | `sources/gdelt.py` | 新聞主題的熱度、語氣與代表性標題（主題定義在 `config/themes.yaml`）。大部分請求會被限流：每個「主題 × 新聞量／標題／語氣」是一個請求，從最久沒更新的收起，被擋的排到後面再試，到時間上限為止；成功之後也等一下再送，今天收到過的不每一輪重問（2026-12-21 起，成功的請求記在 `fetch_log` 表） |
 | | `sources/cna.py`、`sources/mops.py` | 中央社 RSS 的標題與導言；上市櫃重大訊息（證交所、櫃買 OpenAPI，只給最近一個發言日） |
 | | `sources/fed.py`、`sources/cbc.py` | 聯準會的 FOMC 聲明全文、經濟預測中位數、新聞稿標題；中央銀行的理監事會議決議全文、新聞稿標題 |
 | | `sources/usgs.py`、`sources/gdacs.py`、`sources/who.py`、`sources/arxiv.py` | 地震（台灣周邊規模 5 以上、全球 6.5 以上）、橘色以上的災害警報、WHO 疫情通報的標題、五個科學分類的論文篇數 |
@@ -141,7 +141,7 @@ flowchart LR
 
 | 表 | 內容 | 誰寫入 |
 |---|---|---|
-| `series_obs` | 所有時間序列（來源、序列代號、日期、數值）：FRED、GPR、國發會、NOAA、GDELT 熱度與語氣、PTT 篇數、Polymarket 機率、arXiv 論文篇數、大盤成交、櫃買指數、三大法人、融資 | 各來源 |
+| `series_obs` | 所有時間序列（來源、序列代號、日期、數值）：總經序列（來源是 finmind／nyfed／bls／epu／frb；`fred` 的列是 2026-12-21 以前收的，已經不讀）、GPR、國發會、NOAA、GDELT 熱度與語氣、PTT 篇數、Polymarket 機率、arXiv 論文篇數、大盤成交、櫃買指數、三大法人、融資 | 各來源 |
 | `universe_prices` | 全市場上市櫃公司每日收盤價、成交股數、成交金額 | 證交所／櫃買的當日行情；歷史由 `universe.py` 向 FinMind 補 |
 | `universe` | 篩選名單：產業、平均成交金額、名次、是否為成員、歷史補到哪一天 | `universe.py` |
 | `prices` | 追蹤標的（固定追蹤、持股、還沒驗證的判斷）的完整日價 | FinMind；證交所／櫃買的當日行情 |
@@ -163,7 +163,7 @@ flowchart LR
 
 | 檔案 | 內容 |
 |---|---|
-| `config/settings.yaml` | 模型、資料庫連線、排程、FRED 序列、請求間隔、預測期間、全市場篩選（`universe`、`screen`）、市場關注度（`attention`）、新聞輿論事實（`news`、`ptt`、`cna`、`gdelt`） |
+| `config/settings.yaml` | 模型、資料庫連線、排程、總經序列（`macro_series`）、請求間隔、預測期間、全市場篩選（`universe`、`screen`）、市場關注度（`attention`）、新聞輿論事實（`news`、`ptt`、`cna`、`gdelt`） |
 | `config/watchlist.yaml` | 固定追蹤的標的（預設只有 0050） |
 | `config/exposure.yaml` | 傳導變數（因子）與曝險假設 |
 | `config/themes.yaml` | GDELT 新聞主題與查詢語法 |
@@ -179,7 +179,7 @@ flowchart LR
 - **個股新聞（2026-12-11 加入，進篩選分數）**：`news.py` 用篩選名單、追蹤標的與持股的簡稱與代號，比對最近 7 天的中央社標題、重大訊息與 PTT 計數，寫成 N（中央社總覽）、H（標題）、B（非例行公告）、R（PTT 篇數）事實，並記下每檔股票有哪些事實。第一次呼叫時 AI 可以對這些股票表態（利多／利空 × 信心），每個表態都要引用那檔股票自己的事實，`screen.outlook_from` 只收有引用的，換成總分裡的「個股新聞」一項；`validate` 也會檢查。
 - **新聞面（全球主題）**：`themes.yaml` 定義主題與查詢語法，`sources/gdelt.py` 收熱度、語氣與標題，事實包裡是 N（熱度與語氣）和 H（標題）。GDELT 會限流，所以另有一筆 N 事實「[GDELT] 收集狀況」列出哪些主題沒有資料或資料舊，週報也照樣列出：沒有資料不能被讀成沒有事。
 - **不只財經（2026-12-13 加入）**：使用者要的是用全球的政治、氣候、輿論、流行、科學等各種因素判斷台股。接法有兩種：
-  - 進「總經契合」的因子（`exposure.yaml`）：全球經濟政策不確定性、股市波動新聞指數的貿易政策／選舉與治理／傳染病四個（FRED）。月指數下個月才公布，用 `lag_days` 把日期往後移到實際知道的那一週。
+  - 進「總經契合」的因子（`exposure.yaml`）：全球經濟政策不確定性、股市波動新聞指數的貿易政策／選舉與治理／傳染病四個（policyuncertainty.com）。月指數下個月才公布，用 `lag_days` 把日期往後移到實際知道的那一週。
   - 交給 AI 的事實：聯準會與中央銀行的聲明原文（M）、地震／災害警報／疫情通報／論文篇數（G）、GDELT 的 10 個非財經主題（N、H）、中央社用非財經關鍵詞選到的標題（H）。第一次呼叫的提示詞（`synthesize.GLOBAL_RULES` 第 13 條）要求 AI 把這幾類逐一看過，有明確傳導路徑的才寫進情境、傳導、因子展望與產業傾向——這三張表再進篩選分數。
   - 最弱的是「流行」：只有 GDELT 的一個主題。維基百科瀏覽量與 Google Trends 還沒有接（前者要在請求裡放聯絡方式，後者要申請）。
 - **七類都要交代（各面向的判讀，2026-12-13 加入）**：多收資料之後，AI 還是可以只挑財經的寫，原本的輸出格式與檢查都發現不了。所以：

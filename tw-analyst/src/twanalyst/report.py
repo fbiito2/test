@@ -703,6 +703,39 @@ def world_section(fp: FactPack) -> list[str]:
     return out
 
 
+def macro_credits(cfg: Config, fp: FactPack) -> list[str]:
+    """總經序列各來源要求的出處與聲明（只列 settings.yaml 的 macro_series 實際用到的來源；FinMind 另外列）。
+
+    英文的聲明是各來源指定的文字，不要翻譯或改寫：
+    - 紐約聯準銀行對利率資料要求附上那一段（它的範本用方括號留了資料名稱、發布者、sanction／endorse 給使用者填）。
+    - 美國勞工統計局要求寫明「BLS.gov cannot vouch…」那一句，並註明取得資料的日期。
+    - policyuncertainty.com 是 CC BY 4.0；資料檔裡寫要標示作者、論文與網站。"""
+    used = {m.source for m in cfg.macro_series}
+    got = next((st["last_ok"] for st in fp.source_status if st["source"] == "macro" and st["last_ok"]), None)
+    out = []
+    if "nyfed" in used:
+        out.append("- Federal Reserve Bank of New York（markets.newyorkfed.org）：Effective Federal Funds Rate (EFFR)。"
+                   "The Effective Federal Funds Rate (EFFR) is subject to the Terms of Use posted at newyorkfed.org. "
+                   "The New York Fed is not responsible for publication of the EFFR by tw-analyst, "
+                   "does not sanction or endorse any particular republication, and has no liability for your use.")
+    if "bls" in used:
+        out.append("- U.S. Bureau of Labor Statistics（Public Data API）：消費者物價指數、失業率、非農就業人數；"
+                   f"取得時間（UTC）：{got or '還沒有收集成功過'}。"
+                   "BLS.gov cannot vouch for the data or analyses derived from these data after the data have been "
+                   "retrieved from BLS.gov.")
+    if "frb" in used:
+        out.append("- Board of Governors of the Federal Reserve System：H.10 Foreign Exchange Rates、"
+                   "G.17 Industrial Production and Capacity Utilization（federalreserve.gov，公有領域）")
+    if "epu" in used:
+        out.append("- Economic Policy Uncertainty（www.PolicyUncertainty.com，Creative Commons Attribution 4.0）："
+                   "Baker, Bloom & Davis, \"Measuring Economic Policy Uncertainty\"；"
+                   "Davis, Steven J., 2016, \"An Index of Global Economic Policy Uncertainty,\" Macroeconomic Review, October；"
+                   "\"Policy News and Stock Market Volatility\" by Scott Baker, Nicholas Bloom, Steven J. Davis and "
+                   "Kyle Kost, 2019；\"The Unprecedented Stock Market Reaction to COVID-19\" by Scott R. Baker, "
+                   "Nick Bloom, Steven J. Davis, Kyle Kost, Marco Sammon, and Tasaneeya Viratyosin")
+    return out
+
+
 def domestic_section(fp: FactPack) -> list[str]:
     dom = fp.sections.get("domestic") or []
     if not dom:
@@ -1092,9 +1125,9 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
     out += ["## 附錄：事實清單", ""]
     out += [f"- <a id=\"fact-{f.id}\"></a>**{f.id}** {md(f.text)}" for f in fp.facts]
     out += ["", "## 資料來源與授權", "",
-            "- 臺灣證券交易所 OpenAPI、證券櫃檯買賣中心 OpenAPI（依政府資料開放授權條款使用，資料來源：臺灣證券交易所、證券櫃檯買賣中心）",
-            "- FRED, Federal Reserve Bank of St. Louis",
-            "- Caldara, Dario and Matteo Iacoviello (2022), \"Measuring Geopolitical Risk,\" American Economic Review, "
+            "- 臺灣證券交易所 OpenAPI、證券櫃檯買賣中心 OpenAPI（依政府資料開放授權條款使用，資料來源：臺灣證券交易所、證券櫃檯買賣中心）"]
+    out += macro_credits(cfg, fp)
+    out += ["- Caldara, Dario and Matteo Iacoviello (2022), \"Measuring Geopolitical Risk,\" American Economic Review, "
             "April, 112(4), pp.1194-1225；資料取自 matteoiacoviello.com（Creative Commons BY）",
             "- The GDELT Project（DOC 2.0 API）",
             "- Polymarket（Gamma API）",
@@ -1108,11 +1141,10 @@ def render(cfg: Config, fp: FactPack, output: dict | None, synth: SynthesisResul
             "- U.S. Geological Survey 地震目錄（earthquake.usgs.gov，公有領域）",
             "- GDACS 全球災害警報與協調系統（© European Union，CC BY 4.0；資訊僅供參考）",
             "- World Health Organization, Disease Outbreak News：只用標題（CC BY-NC-SA 3.0 IGO）",
-            "- arXiv API：只用各分類的論文篇數（中繼資料 CC0）。Thank you to arXiv for use of its open access interoperability.",
-            "- 政策不確定性與股市波動新聞指數：Baker, Bloom & Davis（policyuncertainty.com），經 FRED 取得；"
-            "消費者信心：University of Michigan，經 FRED 取得"]
-    if any(st["source"] == "finmind" and st["last_ok"] for st in fp.source_status):
-        out += ["- FinMind（僅供研究參考；原始資料不得轉散布）"]
+            "- arXiv API：只用各分類的論文篇數（中繼資料 CC0）。Thank you to arXiv for use of its open access interoperability."]
+    if any(m.source == "finmind" for m in cfg.macro_series) or any(
+            st["source"] == "finmind" and st["last_ok"] for st in fp.source_status):
+        out += ["- FinMind（僅供研究參考；原始資料不得轉散布）：台股歷史股價與法人資料、美股指數、美國公債殖利率、原油價格、臺幣匯率"]
     if cfg.s("ptt", "enabled", default=False):
         out += ["- PTT（只使用看板索引頁的每日計數）"]
     return "\n".join(out) + "\n"

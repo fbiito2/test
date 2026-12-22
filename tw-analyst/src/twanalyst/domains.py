@@ -64,12 +64,12 @@ def index(cfg, sections: dict) -> list[dict]:
             by[domain].append(str(fid))
 
     theme_dom = {t.key: getattr(t, "domain", DEFAULT) for t in cfg.themes}
-    fred_dom = {s.id: getattr(s, "domain", DEFAULT) for s in cfg.fred_series}
+    macro_dom = {s.id: getattr(s, "domain", DEFAULT) for s in cfg.macro_series}
     factor_dom = {k: getattr(f, "domain", DEFAULT) for k, f in cfg.factors.items()}
     terms = term_domains(cfg.settings)
 
     for m in sections.get("macro") or []:
-        put(fred_dom.get(m.get("series"), DEFAULT), m.get("id"))
+        put(macro_dom.get(m.get("series"), DEFAULT), m.get("id"))
     for r in sections.get("risk") or []:
         put(SOURCE_DOMAIN["gpr"], r.get("id"))
     for d in sections.get("domestic") or []:

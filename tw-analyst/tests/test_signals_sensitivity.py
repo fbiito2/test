@@ -38,7 +38,7 @@ def test_monthly_stats_yoy():
 
 
 def test_monthly_stats_does_not_bridge_missing_month():
-    # 仿 FRED CPI 缺一個月：上月缺值時「較上月」應為無法計算，而不是拿兩個月前比較
+    # 仿美國 CPI 缺一個月（2025 年 10 月沒有公布）：上月缺值時「較上月」應為無法計算，而不是拿兩個月前比較
     idx = pd.date_range("2024-09-01", "2025-12-01", freq="MS").drop(pd.Timestamp("2025-11-01"))
     s = pd.Series(np.arange(len(idx), dtype=float) + 100, index=idx)
     st = signals.monthly_stats(s, "pct", date(2026, 1, 15))
@@ -92,8 +92,8 @@ def test_sensitivity_end_to_end(conn, cfg):
     rng = np.random.default_rng(2)
     days = pd.bdate_range("2023-01-02", "2026-12-04")
     nasdaq = 10000 * np.cumprod(1 + rng.normal(0, 0.01, len(days)))
-    store.upsert_series(conn, "fred", "NASDAQCOM", [(d.strftime("%Y-%m-%d"), float(v)) for d, v in zip(days, nasdaq)])
-    f = Factor("nasdaq", "那斯達克週報酬", "fred", "NASDAQCOM", "pct", "last")
+    store.upsert_series(conn, "finmind", "NASDAQ", [(d.strftime("%Y-%m-%d"), float(v)) for d, v in zip(days, nasdaq)])
+    f = Factor("nasdaq", "那斯達克週報酬", "finmind", "NASDAQ", "pct", "last")
     xw = factor_weekly(conn, f)
     # 合成標的：週報酬 = 1.5 × 那斯達克週報酬 + 雜訊，換算成日價格（每週五一筆）
     weekly = (1 + 1.5 * xw + rng.normal(0, 0.005, len(xw))).cumprod() * 100
@@ -130,8 +130,8 @@ def test_factor_data_reports_last_observation_of_latest_week(conn):
     assert list(x.index.date) == [date(2026, 12, 4), date(2026, 12, 11)]
     assert list(x) == pytest.approx([500.0, 300.0]) and last == "2026-12-09"
     # 前一週沒資料時最新一週的變化算不出來；回報的日期跟著回到最後一個算得出變化的那週
-    g = Factor("lvl", "水準", "fred", "X", "diff", "last")
-    store.upsert_series(conn, "fred", "X", [("2026-11-20", 1.0), ("2026-11-27", 2.0), ("2026-12-09", 5.0)])
+    g = Factor("lvl", "水準", "finmind", "X", "diff", "last")
+    store.upsert_series(conn, "finmind", "X", [("2026-11-20", 1.0), ("2026-11-27", 2.0), ("2026-12-09", 5.0)])
     x, last = factor_data(conn, g)
     assert list(x.index.date) == [date(2026, 11, 27)] and last == "2026-11-27"
 

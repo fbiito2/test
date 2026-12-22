@@ -43,8 +43,9 @@ def walk(rng, n, start, vol, drift=0.0):
     return start * np.cumprod(1 + rng.normal(drift, vol, n))
 
 
-# 2026-12-13 加進 settings.yaml 的 FRED 新聞指數：合成資料另外產生（見 populate 的最後），原本的合成資料維持原樣
-NEWS_INDEXES = {"GEPUCURRENT", "EMVTRADEPOLEMV", "EMVNATSEC", "EMVELECTGOVRN", "INFECTDISEMVTRACKD", "UMCSENT"}
+# 2026-12-13 加進 settings.yaml 的新聞指數：合成資料另外產生（見 populate 的最後），原本的合成資料維持原樣。
+# 2026-12-21 總經序列改接來源（不再用 FRED）之後 id 換了、消費者信心拿掉；順序沒變，所以合成的數字和以前一樣。
+NEWS_INDEXES = {"GLOBAL_EPU", "EMV_TRADE", "EMV_NATSEC", "EMV_ELECTIONS", "EMV_INFECT"}
 
 
 def populate(conn, cfg) -> None:
@@ -56,15 +57,17 @@ def populate(conn, cfg) -> None:
         store.upsert_series(conn, source, sid, [(ds(d), float(v)) for d, v in zip(idx, values)])
 
     nasdaq = walk(rng, n, 12000, 0.012, 0.0004)
-    put("fred", "NASDAQCOM", nasdaq)
+    put("finmind", "NASDAQ", nasdaq)
     months = pd.date_range("2022-01-01", "2026-10-01", freq="MS")
-    for fs in cfg.fred_series:
-        if fs.id == "NASDAQCOM" or fs.id in NEWS_INDEXES:
+    for fs in cfg.macro_series:
+        if fs.id == "NASDAQ" or fs.id in NEWS_INDEXES:
             continue
         if fs.freq == "daily":
-            put("fred", fs.id, walk(rng, n, 50, 0.005))
+            values = walk(rng, n, 50, 0.005)
+            if not fs.minus:   # 相減出來的序列（10 年減 2 年利差）不存；亂數照抽，後面的合成資料才和以前一樣
+                put(fs.source, fs.id, values)
         else:
-            put("fred", fs.id, [100 + 0.3 * i for i in range(len(months))], months)
+            put(fs.source, fs.id, [100 + 0.3 * i for i in range(len(months))], months)
     put("gpr", "GPRD", walk(rng, n, 120, 0.03))
     for sid in ("GPR", "GPRC_TWN", "GPRC_CHN", "GPRC_USA"):
         put("gpr", sid, walk(rng, len(months), 1.0, 0.05), months)
@@ -105,7 +108,7 @@ def populate(conn, cfg) -> None:
     store.upsert_valuation(conn, tpex.parse_peratio(load_fixture("tpex_peratio.json"), codes))
     store.upsert_events(conn, [{"code": "2330", "date": "2026-12-17", "kind": "cash_dividend",
                                 "source": "twse_twt48u", "cash_amount": 5.0}])
-    for src in ("fred", "gpr", "gdelt"):
+    for src in ("macro", "gpr", "gdelt"):
         store.record_run(conn, src, "2026-12-08T00:00:00+00:00", "ok", 10)
 
     # 國發會景氣指標與聖嬰指數（月資料，日期是公布之後的月初）。用另一個亂數產生器：上面的合成資料維持原樣
@@ -115,16 +118,16 @@ def populate(conn, cfg) -> None:
         put("ndc", sid, start + np.cumsum(mrng.normal(0, 1.5, len(mdays))), mdays)
     put("noaa", "ONI", np.cumsum(mrng.normal(0, 0.3, len(mdays))), mdays)
 
-    # 2026-12-13 加的新聞指數（政策不確定性、貿易政策、選舉、傳染病、消費者信心）：也用另一個亂數產生器。
+    # 2026-12-13 加的新聞指數（政策不確定性、貿易政策、國家安全、選舉、傳染病）：也用另一個亂數產生器。
     # 月指數每個月要不一樣——上面那種每個序列都相同的直線，拿來當因子會完全共線、迴歸算不出來。
     wrng = np.random.default_rng(17)
     wmonths = pd.date_range("2019-01-01", "2026-11-01", freq="MS")   # 月指數記在當月 1 日，最新一期是上個月
-    for fs in cfg.fred_series:
+    for fs in cfg.macro_series:
         if fs.id in NEWS_INDEXES:
             if fs.freq == "daily":
-                put("fred", fs.id, 10 + np.abs(np.cumsum(wrng.normal(0, 0.5, n))))
+                put(fs.source, fs.id, 10 + np.abs(np.cumsum(wrng.normal(0, 0.5, n))))
             else:
-                put("fred", fs.id, 100 + np.cumsum(wrng.normal(0, 3.0, len(wmonths))), wmonths)
+                put(fs.source, fs.id, 100 + np.cumsum(wrng.normal(0, 3.0, len(wmonths))), wmonths)
 
     # 台灣新聞輿論：中央社標題、重大訊息、PTT 篇數都只提到固定追蹤的台積電（它不會進候選，候選名單不受影響）
     store.upsert_articles(conn, [{"theme": "cna", "url": "https://www.cna.com.tw/news/afe/202612080001.aspx",
@@ -165,7 +168,7 @@ def populate_universe(conn, cfg, disposed: str | None = None, surge: str | None 
     rng = np.random.default_rng(11)
     days = pd.bdate_range(UNIVERSE_START, END)
     nq = pd.Series({r["date"]: r["value"] for r in conn.execute(
-        "SELECT date, value FROM series_obs WHERE source='fred' AND series_id='NASDAQCOM'").fetchall()})
+        "SELECT date, value FROM series_obs WHERE source='finmind' AND series_id='NASDAQ'").fetchall()})
     nq.index = pd.to_datetime(nq.index)
     nret = nq.pct_change().reindex(days).fillna(0.0).to_numpy()
     codes = universe_codes()

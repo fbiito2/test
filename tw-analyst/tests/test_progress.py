@@ -30,7 +30,7 @@ def populate_snapshots(conn) -> list[pd.Timestamp]:
                                 "source": "tpex_openapi"} for i, d in enumerate(days[-30:])])
     long_days = pd.bdate_range("2023-01-02", "2026-12-08")
     nasdaq = 12000 * np.cumprod(1 + rng.normal(0.0004, 0.012, len(long_days)))
-    store.upsert_series(conn, "fred", "NASDAQCOM", [(ds(d), float(v)) for d, v in zip(long_days, nasdaq)])
+    store.upsert_series(conn, "finmind", "NASDAQ", [(ds(d), float(v)) for d, v in zip(long_days, nasdaq)])
     conn.commit()
     return list(days)
 

@@ -392,7 +392,10 @@ def test_everything_reaches_the_fact_pack_the_prompt_and_the_report(cfg, conn):
     today = datetime.now(world.TAIPEI).date()
     fp = factpack.build_global(conn, cfg, today, None)
     policy, events = fp.sections["policy"], fp.sections["world"]
-    assert [p["source"] for p in policy] == ["fed", "fed", "fed", "fed", "cbc", "cbc"]
+    # 聯準會的假資料日期是寫死的：聲明與預測 2026-12-09、會議紀錄 11-18。「其他新聞稿標題」只列最近 fed_title_days 天的，
+    # 所以實際的今天超過 12-18 之後就沒有那一筆——該有幾筆用今天的日期算，不寫死（2026-12-21 起這個測試曾因此失敗）
+    titles = (today - date(2026, 11, 18)).days <= int(cfg.s("world", "fed_title_days"))
+    assert [p["source"] for p in policy] == ["fed"] * (4 if titles else 3) + ["cbc", "cbc"]
     assert [e["source"] for e in events] == ["usgs", "gdacs", "who", "arxiv"]
     g = [f for f in fp.facts if f.id.startswith("G")]
     assert len(g) == 4 and all(f.cat == "world" and f.stage == "global" for f in g)
@@ -434,13 +437,15 @@ def test_non_financial_themes_and_factors_are_configured(cfg):
             assert 0 <= depth <= 1, t.key
         outside = "".join(seg.split(")")[-1] for seg in t.query.split("("))
         assert depth == 0 and " OR " not in outside, t.key
-    ids = [s.id for s in cfg.fred_series]
-    for sid in ("GEPUCURRENT", "EMVTRADEPOLEMV", "EMVNATSEC", "EMVELECTGOVRN", "INFECTDISEMVTRACKD", "UMCSENT"):
-        assert sid in ids
+    # 2026-12-21 起這些指數直接向 policyuncertainty.com 取（不再經 FRED）；消費者信心拿掉了
+    by_id = {s.id: s for s in cfg.macro_series}
+    for sid in ("GLOBAL_EPU", "EMV_TRADE", "EMV_NATSEC", "EMV_ELECTIONS", "EMV_INFECT", "US_EPU"):
+        assert by_id[sid].source == "epu"
+    assert not any("消費者信心" in s.label for s in cfg.macro_series)
     f = cfg.factors
-    assert (f["global_epu"].series, f["global_epu"].lag_days, f["global_epu"].ffill) == ("GEPUCURRENT", 40, True)
+    assert (f["global_epu"].series, f["global_epu"].lag_days, f["global_epu"].ffill) == ("GLOBAL_EPU", 40, True)
     assert f["trade_policy"].lag_days == f["elections"].lag_days == 40 and f["infect"].lag_days == 0
-    assert all(f[k].source == "fred" and f[k].series in ids for k in ("global_epu", "trade_policy", "elections", "infect"))
+    assert all(f[k].source == "epu" and f[k].series in by_id for k in ("global_epu", "trade_policy", "elections", "infect"))
     assert "lifehealth" in cfg.settings["cna"]["feeds"]
     assert {"選舉", "疫情", "量子", "抗議", "熱賣", "洪水"} <= set(cfg.settings["news"]["cna_terms"])
 
@@ -448,7 +453,7 @@ def test_non_financial_themes_and_factors_are_configured(cfg):
 def test_monthly_index_is_shifted_to_when_it_was_published(conn, cfg):
     # 月指數記在當月 1 日、下個月才公布：不往後移的話，11 月的數字會算進 11 月第一週的報酬關係裡（當時還不知道）
     f = cfg.factors["global_epu"]
-    store.upsert_series(conn, "fred", "GEPUCURRENT", [("2026-09-01", 280.0), ("2026-10-01", 286.0), ("2026-11-01", 308.0)])
+    store.upsert_series(conn, "epu", "GLOBAL_EPU", [("2026-09-01", 280.0), ("2026-10-01", 286.0), ("2026-11-01", 308.0)])
     conn.commit()
     x, last = sensitivity.factor_data(conn, f, date(2026, 12, 13))
     moved = {pd.Timestamp("2026-11-13"): 6.0, pd.Timestamp("2026-12-11"): 22.0}     # 10-01＋40 天＝11-10；11-01＋40 天＝12-11
@@ -458,12 +463,12 @@ def test_monthly_index_is_shifted_to_when_it_was_published(conn, cfg):
     early, _ = sensitivity.factor_data(conn, f, date(2026, 12, 9))
     assert early.index[-1] == pd.Timestamp("2026-12-04") and early.iloc[-1] == 0 and 22.0 not in set(early)
     # 不移（lag_days=0）的話，變化落在月初那一週
-    plain = Factor(key="x", label="x", source="fred", series="GEPUCURRENT", transform="diff", agg="last", ffill=True)
+    plain = Factor(key="x", label="x", source="epu", series="GLOBAL_EPU", transform="diff", agg="last", ffill=True)
     y, _ = sensitivity.factor_data(conn, plain, date(2026, 12, 13))
     assert y[pd.Timestamp("2026-11-06")] == 22.0
     from conftest import with_local
     with pytest.raises(ConfigError):
-        with_local(cfg, "exposure", "factors:\n  bad: {label: x, source: fred, series: X, transform: diff, agg: last, lag_days: -3}\n")
+        with_local(cfg, "exposure", "factors:\n  bad: {label: x, source: epu, series: X, transform: diff, agg: last, lag_days: -3}\n")
 
 
 def test_polymarket_dns_block_is_reported_plainly(cfg, conn):
